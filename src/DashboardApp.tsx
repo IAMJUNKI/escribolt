@@ -6394,7 +6394,7 @@ export default function DashboardApp() {
     stopRecordModeCaptureRef.current = stopRecordModeCapture;
 
     useEffect(() => {
-        const handleRecordModeCommandFromTray = (_event: any, payload: any = {}) => {
+        const handleRecordModeCommandFromTray = (payload: any = {}) => {
             const action = payload?.action === 'stop' ? 'stop' : 'start';
             if (action === 'stop') {
                 stopRecordModeCaptureRef.current();
@@ -6406,10 +6406,18 @@ export default function DashboardApp() {
             });
         };
 
-        ipcRenderer.on('record-mode:command-from-tray', handleRecordModeCommandFromTray);
+        const bridge = window.__escriboltRecordModeCommandBridge;
+        if (bridge && typeof bridge.register === 'function') {
+            return bridge.register(handleRecordModeCommandFromTray);
+        }
+
+        const handleIpcRecordModeCommandFromTray = (_event: any, payload: any = {}) => {
+            handleRecordModeCommandFromTray(payload);
+        };
+        ipcRenderer.on('record-mode:command-from-tray', handleIpcRecordModeCommandFromTray);
         ipcRenderer.send('record-mode:command-listener-ready');
         return () => {
-            ipcRenderer.removeListener('record-mode:command-from-tray', handleRecordModeCommandFromTray);
+            ipcRenderer.removeListener('record-mode:command-from-tray', handleIpcRecordModeCommandFromTray);
         };
     }, []);
 

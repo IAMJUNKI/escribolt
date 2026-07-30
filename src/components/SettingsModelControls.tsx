@@ -155,7 +155,12 @@ export function AgentModelSettingsRows({ settings, proModelOptions, updateSettin
 
     return (
         <>
-            <SettingsRow title="Agent model" description="Choose the model used for chat and assistant responses.">
+            <SettingsRow
+                title="Agent model"
+                description={isLocalMode && settings.model !== 'gemma'
+                    ? 'Qwen runs on this Mac. First use downloads about 4 GB and can take several minutes.'
+                    : 'Choose the model used for chat and assistant responses.'}
+            >
                 {isLocalMode ? (
                     <select
                         className={selectClass}
@@ -220,7 +225,12 @@ export function SummaryModelSettingsRows({ settings, proModelOptions, updateSett
 
     return (
         <>
-            <SettingsRow title="Summary model" description="Choose the model used to summarize recordings and long ask threads.">
+            <SettingsRow
+                title="Summary model"
+                description={isLocalMode && settings.model !== 'gemma'
+                    ? 'Qwen runs on this Mac. First use downloads about 4 GB and can take several minutes.'
+                    : 'Choose the model used to summarize recordings and long ask threads.'}
+            >
                 {isLocalMode ? (
                     <select
                         className={selectClass}

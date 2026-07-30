@@ -1,6 +1,6 @@
 {
   "name": "escribolt",
-  "version": "1.1.2",
+  "version": "1.1.5",
   "private": true,
   "author": "IAMJUNKI",
   "license": "AGPL-3.0-or-later",
@@ -38,7 +38,8 @@
     "react-start": "react-scripts start",
     "build": "react-scripts build",
     "pydeps": "venv/bin/python -m pip install -r requirements.txt && venv/bin/python -m pip install --no-deps mlx-audio-plus==0.1.8",
-    "test": "react-scripts test",
+    "test": "react-scripts test --testPathIgnorePatterns=/src/main/",
+    "test:main": "node --test src/main/*.test.js src/main/**/*.test.js",
     "eject": "react-scripts eject",
     "pyserver": "venv/bin/python -m uvicorn backend.main:app --port 8000",
     "pyserver:dev": "venv/bin/python -m uvicorn backend.main:app --reload --port 8000"

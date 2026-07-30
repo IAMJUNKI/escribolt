@@ -2,6 +2,9 @@ import asyncio
 import base64
 import json as json_mod
 import os
+import re
+import secrets
+import socket
 import subprocess
 import tempfile
 import time
@@ -11,6 +14,7 @@ from threading import Lock, Thread
 from typing import TYPE_CHECKING, Optional
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from .recorder import AudioRecorder
@@ -102,11 +106,82 @@ _local_stt_status = {
     "completedAt": None,
     "durationMs": None,
 }
+_local_llm_warmup_lock = Lock()
+_local_llm_warmup_thread = None
+_local_llm_status = {
+    "status": "idle",
+    "available": False,
+    "warming": False,
+    "message": "Local AI model has not been loaded in this app session yet.",
+    "stage": "idle",
+    "model": "mlx-community/Qwen2.5-7B-Instruct-4bit",
+    "runtimeImported": False,
+    "modelLoaded": False,
+    "startedAt": None,
+    "completedAt": None,
+    "durationMs": None,
+}
 
 # Shared state
 _last_audio_file = None
 _last_mode = None
 _current_language = None  # None = auto-detect
+
+# --- Auth token (P0-2) ---
+# Electron generates a 32-byte hex secret at startup, passes it via the
+# ESCRIBOLT_BACKEND_AUTH_TOKEN env var, and includes it as X-Escribolt-Token
+# on every backend request. In dev mode (env var absent and no token file),
+# auth is permissive so `npm run pyserver:dev` still works for contributors.
+_BACKEND_TOKEN_PATH = os.path.expanduser("~/.escribolt/backend.token")
+_BACKEND_AUTH_TOKEN: Optional[str] = None
+_AUTH_BYPASS_PATHS = {"/runtime/health", "/runtime/health/", "/docs", "/openapi.json", "/redoc"}
+_AUTH_TOKEN_RE = re.compile(r"^[a-f0-9]{64}$", re.IGNORECASE)
+_ALLOWED_AUDIO_DIRS: tuple = ()  # populated at startup with realpath-resolved dirs
+
+
+def _bootstrap_auth_token() -> Optional[str]:
+    """Resolve the auth token from env or disk; fall back to generating one.
+
+    Returns the active token, or None if auth is disabled (dev mode, no env,
+    no file). The token is always written to disk when generated, so a
+    separately-started dev server can pick it up.
+    """
+    global _BACKEND_AUTH_TOKEN
+    env_token = os.environ.get("ESCRIBOLT_BACKEND_AUTH_TOKEN", "").strip()
+    if env_token and _AUTH_TOKEN_RE.match(env_token):
+        _BACKEND_AUTH_TOKEN = env_token
+        print("[auth] Backend auth token loaded from ESCRIBOLT_BACKEND_AUTH_TOKEN env var.")
+        return _BACKEND_AUTH_TOKEN
+    try:
+        with open(_BACKEND_TOKEN_PATH, "r", encoding="utf-8") as f:
+            disk_token = f.read().strip()
+        if _AUTH_TOKEN_RE.match(disk_token):
+            _BACKEND_AUTH_TOKEN = disk_token
+            print(f"[auth] Backend auth token loaded from {_BACKEND_TOKEN_PATH}.")
+            return _BACKEND_AUTH_TOKEN
+    except OSError:
+        pass
+    print(
+        "[auth] No auth token configured (no env var, no token file). "
+        "Backend is running in permissive dev mode; set ESCRIBOLT_BACKEND_AUTH_TOKEN "
+        "or write ~/.escribolt/backend.token to enable authentication."
+    )
+    _BACKEND_AUTH_TOKEN = None
+    return None
+
+
+def _is_safe_audio_path(path_str: str) -> bool:
+    """True if path resolves (after symlink resolution) inside an allowed dir."""
+    if not path_str or not isinstance(path_str, str):
+        return False
+    try:
+        real = os.path.realpath(path_str)
+    except (OSError, ValueError):
+        return False
+    for allowed in _ALLOWED_AUDIO_DIRS:
+        if real == allowed or real.startswith(allowed + os.sep):
+            return True
+    return False
 
 class ActionResponse(BaseModel):
     status: str
@@ -114,6 +189,7 @@ class ActionResponse(BaseModel):
     text: str = ""
     message: str = ""
     audio_file: Optional[str] = None
+    error_code: Optional[str] = None
     paste_error: Optional[str] = None
 
 class RecordingRequest(BaseModel):
@@ -290,7 +366,7 @@ def start_local_stt_warmup(background=True):
             status="warming",
             available=False,
             warming=True,
-            message="Preparing local speech runtime for this app session. If the model is already cached, this should only load weights and run the warm-up pass.",
+            message="Preparing local speech for this app session. If the model is already installed, this usually takes 10-40 seconds while MLX loads weights and runs a warm-up pass.",
             stage="starting",
             engine=LOCAL_STT_ENGINE,
             model=LOCAL_STT_MODEL,
@@ -318,6 +394,150 @@ def get_enhancer():
         from .enhancer import Enhancer
         enhancer = Enhancer()
     return enhancer
+
+
+def get_local_llm_model_path():
+    if enhancer is not None and getattr(enhancer, "model_path", None):
+        return enhancer.model_path
+    return _local_llm_status.get("model") or "mlx-community/Qwen2.5-7B-Instruct-4bit"
+
+
+def _enhancer_runtime_flags():
+    runtime_imported = False
+    model_loaded = False
+    if enhancer is not None:
+        runtime_imported = bool(getattr(enhancer, "_load_fn", None) is not None)
+        is_model_loaded = getattr(enhancer, "is_model_loaded", None)
+        model_loaded = bool(is_model_loaded()) if callable(is_model_loaded) else bool(
+            getattr(enhancer, "model", None) is not None and getattr(enhancer, "tokenizer", None) is not None
+        )
+    return {
+        "runtimeImported": runtime_imported,
+        "modelLoaded": model_loaded,
+    }
+
+
+def get_local_llm_runtime_status():
+    flags = _enhancer_runtime_flags()
+    with _local_llm_warmup_lock:
+        status = dict(_local_llm_status)
+
+    status.update(flags)
+    status["model"] = get_local_llm_model_path()
+    if status.get("status") != "error" and flags["modelLoaded"]:
+        status["status"] = "ready"
+        status["available"] = True
+        status["warming"] = False
+        status["stage"] = "ready"
+        status["message"] = "Local AI model is ready."
+    elif status.get("status") == "ready" and not flags["modelLoaded"]:
+        status["status"] = "idle"
+        status["available"] = False
+        status["warming"] = False
+        status["stage"] = "idle"
+        status["message"] = "Local AI model has not been loaded in this app session yet."
+    return status
+
+
+def _set_local_llm_status(**updates):
+    with _local_llm_warmup_lock:
+        _local_llm_status.update(updates)
+        return dict(_local_llm_status)
+
+
+def local_llm_error_message(error: Exception) -> str:
+    detail = str(error).strip() or type(error).__name__
+    if detail.lower().startswith("local ai"):
+        return detail
+    return f"Local AI model unavailable: {detail}"
+
+
+def _run_local_llm_warmup():
+    started = time.monotonic()
+    model_path = get_local_llm_model_path()
+
+    def report_warmup_status(stage, message):
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+        _set_local_llm_status(
+            status="warming",
+            available=False,
+            warming=True,
+            message=message,
+            stage=stage,
+            model=model_path,
+            durationMs=elapsed_ms,
+        )
+        print(f"[runtime-local-llm] warmup stage={stage} elapsed_ms={elapsed_ms} message={message}")
+
+    begin_model_activity()
+    try:
+        runtime = get_enhancer()
+        runtime.load_model(on_status=report_warmup_status)
+        duration_ms = round((time.monotonic() - started) * 1000.0, 2)
+        flags = _enhancer_runtime_flags()
+        _set_local_llm_status(
+            status="ready",
+            available=True,
+            warming=False,
+            message="Local AI model is ready.",
+            stage="ready",
+            model=get_local_llm_model_path(),
+            completedAt=round(time.time(), 3),
+            durationMs=duration_ms,
+            **flags,
+        )
+        print(f"[runtime-local-llm] warmup status=ready duration_ms={duration_ms}")
+    except Exception as error:
+        message = local_llm_error_message(error)
+        duration_ms = round((time.monotonic() - started) * 1000.0, 2)
+        _set_local_llm_status(
+            status="error",
+            available=False,
+            warming=False,
+            message=message,
+            stage="error",
+            model=model_path,
+            completedAt=round(time.time(), 3),
+            durationMs=duration_ms,
+        )
+        print(f"[runtime-local-llm] warmup status=error duration_ms={duration_ms} message={message}")
+    finally:
+        end_model_activity()
+
+
+def start_local_llm_warmup(background=True):
+    global _local_llm_warmup_thread
+    current = get_local_llm_runtime_status()
+    if current.get("status") == "ready" and current.get("available") is True:
+        return current
+
+    with _local_llm_warmup_lock:
+        if _local_llm_status.get("status") == "warming":
+            return {
+                **dict(_local_llm_status),
+                **_enhancer_runtime_flags(),
+                "model": get_local_llm_model_path(),
+            }
+        _local_llm_status.update(
+            status="warming",
+            available=False,
+            warming=True,
+            message="Checking local AI model cache before summary generation.",
+            stage="checking-cache",
+            model=get_local_llm_model_path(),
+            startedAt=round(time.time(), 3),
+            completedAt=None,
+            durationMs=None,
+        )
+
+    if background:
+        thread = Thread(target=_run_local_llm_warmup, name="local-llm-warmup", daemon=True)
+        _local_llm_warmup_thread = thread
+        thread.start()
+        return get_local_llm_runtime_status()
+
+    _run_local_llm_warmup()
+    return get_local_llm_runtime_status()
 
 
 def get_current_rss_mb():
@@ -442,6 +662,12 @@ async def _memory_snapshot_loop():
 @app.on_event("startup")
 async def on_startup():
     global _resource_sweeper_task, _memory_snapshot_task
+    _bootstrap_auth_token()
+    global _ALLOWED_AUDIO_DIRS
+    _ALLOWED_AUDIO_DIRS = (
+        os.path.realpath(tempfile.gettempdir()),
+        os.path.realpath(os.path.expanduser("~/.escribolt/recordings")),
+    )
     if MODEL_IDLE_UNLOAD_SECONDS <= 0:
         print("[main] Idle model unloading disabled (ESCRIBOLT_MODEL_IDLE_UNLOAD_SECONDS <= 0).")
     elif _resource_sweeper_task is None:
@@ -498,6 +724,7 @@ def release_models():
 
 
 @app.get("/runtime/health")
+@app.get("/runtime/health/")
 def runtime_health():
     return {
         "status": "ok",
@@ -508,34 +735,8 @@ def runtime_health():
     }
 
 
-class RuntimeBootstrapRequest(BaseModel):
-    download_missing_assets: bool = True
-    warm_tts: bool = False
-    warm_local_stt: bool = False
-    warm_local_stt_background: bool = True
-
-
 class LocalSttWarmupRequest(BaseModel):
     background: bool = True
-
-
-@app.post("/runtime/bootstrap")
-async def runtime_bootstrap(req: RuntimeBootstrapRequest = RuntimeBootstrapRequest()):
-    local_stt = (
-        start_local_stt_warmup(background=req.warm_local_stt_background)
-        if req.warm_local_stt
-        else get_local_stt_runtime_status()
-    )
-    return {
-        "status": "ok",
-        "ok": True,
-        "downloadedCount": 0,
-        "missingCount": 0,
-        "assets": [],
-        "warmedTts": False,
-        "warmError": "",
-        "localStt": local_stt,
-    }
 
 
 @app.get("/runtime/local-stt/status")
@@ -557,6 +758,25 @@ def warm_local_stt_runtime(req: LocalSttWarmupRequest = LocalSttWarmupRequest())
     }
 
 
+@app.get("/runtime/local-llm/status")
+@app.post("/runtime/local-llm/status")
+def local_llm_runtime_status():
+    return {
+        "status": "ok",
+        "ok": True,
+        "localLlm": get_local_llm_runtime_status(),
+    }
+
+
+@app.post("/runtime/local-llm/warm")
+def warm_local_llm_runtime(req: LocalSttWarmupRequest = LocalSttWarmupRequest()):
+    return {
+        "status": "ok",
+        "ok": True,
+        "localLlm": start_local_llm_warmup(background=req.background),
+    }
+
+
 @app.get("/runtime/memory_logs")
 def memory_logs(limit: int = 120):
     safe_limit = max(1, min(2000, int(limit)))
@@ -570,6 +790,25 @@ def memory_logs(limit: int = 120):
         "count": len(events),
         "events": events,
     }
+
+
+@app.middleware("http")
+async def require_local_auth(request: Request, call_next):
+    """Reject any request lacking a valid X-Escribolt-Token (P0-2).
+
+    In dev mode (no token configured), this middleware is a no-op so
+    `npm run pyserver:dev` continues to work for contributors.
+    """
+    expected = _BACKEND_AUTH_TOKEN
+    if not expected or request.url.path in _AUTH_BYPASS_PATHS:
+        return await call_next(request)
+    provided = request.headers.get("x-escribolt-token", "")
+    if not provided or not secrets.compare_digest(provided, expected):
+        return JSONResponse(
+            status_code=401,
+            content={"status": "error", "message": "unauthorized"},
+        )
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -629,8 +868,10 @@ def start_recording(req: RecordingRequest = RecordingRequest()):
     audio_file = recorder.record()
     if not audio_file:
         error = recorder.get_last_error() or {}
+        error_code = error.get("code") or "recording_failed"
         message = error.get("message") or "Recording failed or no speech detected"
-        return {"status": "error", "mode": mode, "message": message}
+        print(f"[dictation] No audio captured: {error_code} - {message}")
+        return {"status": "error", "mode": mode, "message": message, "error_code": error_code}
 
     _last_audio_file = audio_file
     return {
@@ -685,8 +926,17 @@ async def start_recording_stream():
                         chunk_queue.put(("audio_chunk", chunk_bytes)),
                         loop,
                     )
-                # Get saved file path
-                if recorder.speech_chunks:
+                error = recorder.get_last_error()
+                if error:
+                    asyncio.run_coroutine_threadsafe(
+                        chunk_queue.put(("recording_error", error)),
+                        loop,
+                    )
+                    print(
+                        "[dictation] No audio captured: "
+                        f"{error.get('code') or 'recording_failed'} - {error.get('message') or 'Recording failed'}"
+                    )
+                else:
                     audio_file_result[0] = os.path.abspath(recorder.output_filename)
             except Exception as e:
                 asyncio.run_coroutine_threadsafe(
@@ -709,6 +959,15 @@ async def start_recording_stream():
                 break
             elif event_type == "error":
                 payload = json_mod.dumps({"event": "error", "message": data})
+                yield f"data: {payload}\n\n"
+                break
+            elif event_type == "recording_error":
+                payload = json_mod.dumps({
+                    "event": "recording_done",
+                    "audio_file": None,
+                    "error_code": (data or {}).get("code") or "recording_failed",
+                    "message": (data or {}).get("message") or "Recording failed or no speech detected",
+                })
                 yield f"data: {payload}\n\n"
                 break
             elif event_type == "audio_chunk":
@@ -765,6 +1024,19 @@ def set_model(req: ModelRequest):
             print(f"[main] Failed to unload previous enhancer model: {error}")
 
     enhancer = Enhancer(model_path=req.model_path)
+    _set_local_llm_status(
+        status="idle",
+        available=False,
+        warming=False,
+        message="Local AI model has not been loaded in this app session yet.",
+        stage="idle",
+        model=req.model_path,
+        runtimeImported=False,
+        modelLoaded=False,
+        startedAt=None,
+        completedAt=None,
+        durationMs=None,
+    )
     # Model will load lazily on first local completion request
     return {"status": "ok", "model": req.model_path}
 
@@ -838,13 +1110,35 @@ async def stream_summary(req: LocalCompletionRequest):
             queue = asyncio.Queue()
             loop = asyncio.get_event_loop()
 
+            def report_local_llm_status(stage, message):
+                _set_local_llm_status(
+                    status="warming",
+                    available=False,
+                    warming=True,
+                    message=message,
+                    stage=stage,
+                    model=get_local_llm_model_path(),
+                    **_enhancer_runtime_flags(),
+                )
+
             def generate_to_queue():
                 try:
                     # Buffer small chunks in the backend to reduce SSE packet overhead
                     buffer = []
                     last_emit = time.time()
                     
-                    for chunk in enhancer_instance.stream_completion(messages=messages, max_tokens=max_tokens):
+                    for chunk in enhancer_instance.stream_completion(messages=messages, max_tokens=max_tokens, on_status=report_local_llm_status):
+                        if get_local_llm_runtime_status().get("available") is not True:
+                            _set_local_llm_status(
+                                status="ready",
+                                available=True,
+                                warming=False,
+                                message="Local AI model is ready.",
+                                stage="ready",
+                                model=get_local_llm_model_path(),
+                                completedAt=round(time.time(), 3),
+                                **_enhancer_runtime_flags(),
+                            )
                         buffer.append(chunk)
                         
                         # Emit every 5 chunks or every 100ms
@@ -1680,29 +1974,68 @@ async def chat_stream_endpoint(req: ChatStreamRequest):
                     try:
                         buffer = []
                         last_emit = time.time()
+
+                        def report_local_llm_status(stage, message):
+                            is_ready = stage == "model-loaded"
+                            _set_local_llm_status(
+                                status="ready" if is_ready else "warming",
+                                available=is_ready,
+                                warming=not is_ready,
+                                message=message,
+                                stage="ready" if is_ready else stage,
+                                model=get_local_llm_model_path(),
+                                **_enhancer_runtime_flags(),
+                            )
+                            asyncio.run_coroutine_threadsafe(
+                                queue.put(("progress", {"step": "model-setup", "message": message})),
+                                loop,
+                            )
                         
-                        for chunk in enhancer_instance.stream_completion(messages=messages, max_tokens=max_tokens):
+                        for chunk in enhancer_instance.stream_completion(
+                            messages=messages,
+                            max_tokens=max_tokens,
+                            on_status=report_local_llm_status,
+                        ):
                             buffer.append(chunk)
                             if len(buffer) >= 5 or (time.time() - last_emit > 0.1):
                                 combined = "".join(buffer)
                                 if combined:
-                                    asyncio.run_coroutine_threadsafe(queue.put(combined), loop)
+                                    asyncio.run_coroutine_threadsafe(queue.put(("chunk", combined)), loop)
                                 buffer = []
                                 last_emit = time.time()
                                 
                         if buffer:
-                            asyncio.run_coroutine_threadsafe(queue.put("".join(buffer)), loop)
+                            asyncio.run_coroutine_threadsafe(queue.put(("chunk", "".join(buffer))), loop)
+                    except Exception as error:
+                        message = local_llm_error_message(error)
+                        _set_local_llm_status(
+                            status="error",
+                            available=False,
+                            warming=False,
+                            message=message,
+                            stage="error",
+                            model=get_local_llm_model_path(),
+                            completedAt=round(time.time(), 3),
+                        )
+                        asyncio.run_coroutine_threadsafe(queue.put(("error", message)), loop)
                     finally:
                         asyncio.run_coroutine_threadsafe(queue.put(None), loop)
                         
                 task = asyncio.create_task(asyncio.to_thread(generate_to_queue))
                 
                 while True:
-                    chunk = await queue.get()
-                    if chunk is None:
+                    item = await queue.get()
+                    if item is None:
                         yield f"data: {json_mod.dumps({'event': 'done'})}\n\n"
                         break
-                    yield f"data: {json_mod.dumps({'event': 'chunk', 'text': chunk})}\n\n"
+                    event_type, value = item
+                    if event_type == "progress":
+                        yield f"data: {json_mod.dumps({'event': 'progress', **value})}\n\n"
+                    elif event_type == "error":
+                        yield f"data: {json_mod.dumps({'event': 'error', 'message': value})}\n\n"
+                        break
+                    else:
+                        yield f"data: {json_mod.dumps({'event': 'chunk', 'text': value})}\n\n"
                     
                 await task
             finally:
@@ -1763,11 +2096,6 @@ async def chat_stream_endpoint(req: ChatStreamRequest):
         return StreamingResponse(event_stream_byok(), media_type="text/event-stream")
 
 
-
-from fastapi.responses import StreamingResponse
-
-import socket
-import json as json_mod
 
 def call_escribolt_companion(command: str, payload: dict) -> dict:
     socket_path = os.path.expanduser("~/.escribolt/escribolt-companion-cli.sock")
@@ -2085,8 +2413,16 @@ def transcribe_file(req: TranscribeFileRequest):
     """
     Transcribe a specific audio file path without clipboard side effects.
     Used by Record Mode batch processing.
+
+    The audio_path is restricted to a small allowlist of directories
+    (system temp dir + ~/.escribolt/recordings) to prevent path traversal
+    and unintended local file reads. Combined with the auth middleware
+    (P0-2), only the local Electron renderer can reach this endpoint at
+    all; the path allowlist is defense in depth.
     """
-    if not req.audio_path or not os.path.exists(req.audio_path):
+    if not req.audio_path or not _is_safe_audio_path(req.audio_path):
+        return {"status": "error", "mode": "record", "message": "Audio file not found"}
+    if not os.path.exists(req.audio_path):
         return {"status": "error", "mode": "record", "message": "Audio file not found"}
 
     begin_model_activity()

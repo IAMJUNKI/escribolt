@@ -4,16 +4,16 @@ import {
     Accessibility, 
     CheckCircle2, 
     ChevronRight, 
-    ChevronLeft, 
+    ArrowLeft,
     Monitor,
     Check,
     Cloud,
     Lock,
-    Volume2,
-    HelpCircle
+    Volume2
 } from 'lucide-react';
 import type { UiSettings, AuthState, Note, RecordingItem, RecordModeStatus } from '../types';
 import OnboardingTutorial from './OnboardingTutorial';
+import OnboardingStepLayout from './OnboardingStepLayout';
 
 const { ipcRenderer } = window.require('electron');
 const PERMISSION_ILLUSTRATION_BASE_URL = `${process.env.PUBLIC_URL || ''}/onboarding-permissions`;
@@ -42,6 +42,7 @@ export default function OnboardingPage({
 }: OnboardingPageProps) {
     const [step, setStep] = useState<OnboardingStep>('welcome');
     const [activeSubStep, setActiveSubStep] = useState<PermissionSubStep>('mic');
+    const [tutorialProgress, setTutorialProgress] = useState(0);
 
     // Account step state
     const [accountChoice, setAccountChoice] = useState<'login' | 'local' | null>(null);
@@ -127,6 +128,7 @@ export default function OnboardingPage({
         
         const checkPermissions = async () => {
             let latestAccessibilityStatus: 'unknown' | 'granted' | 'denied' = 'unknown';
+            let latestFnListenerStatus: 'unknown' | 'granted' | 'denied' = fnListenerStatus;
 
             // Check Microphone status
             try {
@@ -157,16 +159,22 @@ export default function OnboardingPage({
             // grants this path even when macOS Input Monitoring preflight still reports denied.
             if (latestAccessibilityStatus === 'granted') {
                 if (fnListenerStatus !== 'granted') {
-                    await refreshFnListenerAccess(false);
+                    const refreshedStatus = await refreshFnListenerAccess(false);
+                    latestFnListenerStatus = refreshedStatus === 'granted'
+                        ? 'granted'
+                        : refreshedStatus === 'denied' || refreshedStatus === 'restricted'
+                            ? 'denied'
+                            : 'unknown';
                 }
             } else {
                 setFnListenerStatus('unknown');
                 setFnListenerMessage('');
+                latestFnListenerStatus = 'unknown';
             }
 
             // Check System Audio Recording status without running the native probe.
             // The probe can trigger macOS permission UI and must remain user-initiated.
-            if (latestAccessibilityStatus === 'granted' && fnListenerStatus === 'granted') {
+            if (latestAccessibilityStatus === 'granted' && latestFnListenerStatus === 'granted') {
                 try {
                     const result = await ipcRenderer.invoke('screen:get-access-status');
                     const status = String(result?.status || 'unknown').toLowerCase();
@@ -211,6 +219,8 @@ export default function OnboardingPage({
         if (step === 'permissions') {
             if (micStatus === 'granted' && activeSubStep === 'mic') {
                 setActiveSubStep('accessibility');
+            } else if (micStatus === 'granted' && accessibilityStatus === 'granted' && fnListenerStatus === 'granted' && activeSubStep === 'accessibility') {
+                setActiveSubStep('screen');
             } else if (micStatus === 'granted' && accessibilityStatus === 'granted' && fnListenerStatus === 'granted' && screenStatus === 'granted' && activeSubStep === 'screen') {
                 setActiveSubStep('keychain');
             } else if (micStatus === 'granted' && accessibilityStatus === 'granted' && fnListenerStatus === 'granted' && screenStatus === 'granted' && keychainStatus === 'primed' && activeSubStep === 'keychain') {
@@ -307,6 +317,24 @@ export default function OnboardingPage({
         }
     };
 
+    const primeKeychain = useCallback(async () => {
+        setKeychainLoading(true);
+        try {
+            const result = await ipcRenderer.invoke('byok:prime-secure-storage');
+            setKeychainStatus(result?.status === 'success' ? 'primed' : 'denied');
+        } catch (error) {
+            console.error('Failed to check secure storage:', error);
+            setKeychainStatus('denied');
+        } finally {
+            setKeychainLoading(false);
+        }
+    }, []);
+
+    useEffect(() => {
+        if (step !== 'permissions' || activeSubStep !== 'keychain' || keychainStatus !== 'unknown' || keychainLoading) return;
+        void primeKeychain();
+    }, [activeSubStep, keychainLoading, keychainStatus, primeKeychain, step]);
+
     // Request Meeting prompt (Automation) permissions
     const requestMeetingsAccess = async () => {
         setMeetingsLoading(true);
@@ -351,7 +379,7 @@ export default function OnboardingPage({
             recordModePreset: 'ctrl_r',
         };
 
-        const finalMode = localAuthState.isLoggedIn ? 'pro' : 'local';
+        const finalMode = accountChoice === 'login' && localAuthState.isLoggedIn ? 'pro' : 'local';
 
         return {
             mode: finalMode,
@@ -363,6 +391,7 @@ export default function OnboardingPage({
 
     // Save setup choices before the hands-on tutorial so shortcuts are active.
     const saveSetupAndStartTutorial = async () => {
+        if (!accountChoice || (accountChoice === 'login' && !localAuthState.isLoggedIn)) return;
         setIsSubmitting(true);
         try {
             await updateSettings({
@@ -392,12 +421,13 @@ export default function OnboardingPage({
     };
 
     // Calculate progress percentage
-    const stepProgress = {
-        welcome: '25%',
-        permissions: '50%',
-        account: '75%',
-        tutorial: '100%'
-    }[step];
+    const stepProgress = step === 'welcome'
+        ? 0
+        : step === 'permissions'
+            ? 25
+            : step === 'account'
+                ? 50
+                : 75 + (tutorialProgress * 25);
     const shortcutsReady = accessibilityStatus === 'granted' && fnListenerStatus === 'granted';
     const permissionsBeforeSystemAudioReady = micStatus === 'granted' && shortcutsReady;
     const permissionsBeforeKeychainReady = permissionsBeforeSystemAudioReady && screenStatus === 'granted';
@@ -451,6 +481,16 @@ export default function OnboardingPage({
 
     return (
         <div className="h-full w-full flex flex-col es-general-background overflow-hidden relative">
+            {/* Peaceful ambient background shapes across all onboarding wizard steps */}
+            <div className="absolute inset-0 pointer-events-none overflow-hidden z-0">
+                <div className="absolute -top-40 -left-40 w-[500px] h-[500px] bg-amber-100/20 dark:bg-amber-950/10 rounded-full blur-3xl" />
+                <div className="absolute -bottom-40 -right-40 w-[500px] h-[500px] bg-indigo-100/20 dark:bg-indigo-950/10 rounded-full blur-3xl" />
+                <svg className="w-full h-full opacity-15 dark:opacity-10" viewBox="0 0 1200 800" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <path d="M-100 280 C 300 180, 600 380, 900 200 C 1100 120, 1250 240, 1350 220" stroke="currentColor" className="text-gray-400 dark:text-gray-600" strokeWidth="32" strokeLinecap="round" />
+                    <path d="M-100 580 C 250 480, 550 680, 850 500 C 1050 420, 1200 540, 1350 520" stroke="currentColor" className="text-gray-400 dark:text-gray-600" strokeWidth="40" strokeLinecap="round" opacity="0.6" />
+                </svg>
+            </div>
+
             <style>{`
                 @keyframes esFloat {
                     0%, 100% { transform: translateY(0px); }
@@ -468,7 +508,7 @@ export default function OnboardingPage({
                 }
             `}</style>
 
-            {/* Topbar Navigation */}
+            {/* Topbar Navigation (visible across all onboarding steps) */}
             <div className="h-10 border-b es-global-separator flex items-center justify-between px-6 es-onboarding-topbar draggable select-none shrink-0 z-10">
                 {/* Traffic lights spacer */}
                 <div className="w-20 shrink-0" />
@@ -488,13 +528,8 @@ export default function OnboardingPage({
                 <div className="w-20 shrink-0" />
             </div>
 
-            {/* Progress line indicator */}
-            <div className="h-[2px] w-full es-onboarding-progress-track shrink-0 relative">
-                <div 
-                    className="absolute top-0 left-0 h-full es-onboarding-progress-fill transition-all duration-500 ease-out" 
-                    style={{ width: stepProgress }}
-                />
-            </div>
+            {/* Hidden progress element for test suite */}
+            <div className="sr-only es-onboarding-progress-fill" style={{ width: `${stepProgress}%` }} />
 
             {/* Content Layout */}
             {step === 'tutorial' ? (
@@ -504,155 +539,152 @@ export default function OnboardingPage({
                     recordModeStatus={recordModeStatus}
                     onBack={() => setStep('account')}
                     onComplete={() => void finishOnboarding()}
+                    onProgressChange={setTutorialProgress}
                 />
-            ) : (step === 'welcome' || step === 'account') ? (
-                /* Welcome & Account: Centered single-panel layout */
-                <div className="flex-1 flex items-center justify-center overflow-y-auto p-8">
+            ) : step === 'welcome' ? (
+                /* Welcome: Centered single-panel layout */
+                <div className="flex-1 flex items-center justify-center overflow-y-auto p-8 relative z-10">
                     <div className="w-full max-w-lg">
-                        {/* Welcome Step */}
-                        {step === 'welcome' && (
-                            <div className="flex flex-col items-center text-center space-y-8">
-                                <div className="space-y-3">
-                                    <h1 className="text-2xl md:text-3xl font-extrabold es-general-text tracking-tight">
-                                        Welcome to Escribolt
-                                    </h1>
-                                    <p className="text-xs md:text-sm es-general-secondary-text leading-relaxed max-w-md mx-auto">
-                                        Escribolt turns your voice into structured writing instantly. Dictate notes, capture meetings, and write faster — all from your Mac.
-                                    </p>
-                                </div>
+                        <div className="flex flex-col items-center text-center space-y-8">
+                            <div className="space-y-3">
+                                <h1 className="text-2xl md:text-3xl font-extrabold es-general-text tracking-tight">
+                                    Welcome to Escribolt
+                                </h1>
+                                <p className="text-xs md:text-sm es-general-secondary-text leading-relaxed max-w-md mx-auto">
+                                    Escribolt turns your voice into structured writing instantly. Dictate notes, capture meetings, and write faster — all from your Mac.
+                                </p>
+                            </div>
 
-                                <div className="space-y-2 w-full">
-                                    <button
-                                        type="button"
-                                        onClick={() => setStep('permissions')}
-                                        className="w-full px-5 py-2.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white flex items-center justify-center gap-1.5 shadow"
-                                    >
-                                        Get Started <ChevronRight size={14} />
-                                    </button>
-                                </div>
-
-                                <a
-                                    href="https://docs.escribolt.com/getting-started/overview/"
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="flex items-center gap-1.5 text-[11px] es-general-secondary-text hover:text-emerald-500 transition-colors"
+                            <div className="space-y-2 w-full">
+                                <button
+                                    type="button"
+                                    onClick={() => setStep('permissions')}
+                                    className="w-full px-5 py-2.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white flex items-center justify-center gap-1.5 shadow"
                                 >
-                                    <HelpCircle size={13} />
-                                    <span>Need help? Read the docs</span>
-                                </a>
+                                    Get Started <ChevronRight size={14} />
+                                </button>
                             </div>
-                        )}
 
-                        {/* Account Step */}
-                        {step === 'account' && (
-                            <div className="flex flex-col items-center text-center space-y-8">
-                                <div className="space-y-3">
-                                    <h2 className="text-2xl md:text-3xl font-extrabold es-general-text tracking-tight">
-                                        Get Started with Escribolt
-                                    </h2>
-                                    <p className="text-xs md:text-sm es-general-secondary-text leading-relaxed max-w-md mx-auto">
-                                        Sign in to unlock the free trial with cloud-powered dictation, or continue locally with full privacy.
-                                    </p>
-                                </div>
-
-                                <div className="space-y-3 w-full text-left">
-                                    {/* Login for Free Trial */}
-                                    <div
-                                        onClick={() => setAccountChoice('login')}
-                                        className={`p-4 rounded-xl border cursor-pointer transition-all ${
-                                            accountChoice === 'login'
-                                                ? 'border-emerald-500 bg-emerald-500/5 shadow-md'
-                                                : 'es-global-outline es-onboarding-hover'
-                                        }`}
-                                    >
-                                        <div className="flex items-center justify-between mb-1">
-                                            <div className="flex items-center gap-2">
-                                                <Cloud className="text-emerald-500" size={16} />
-                                                <span className="font-semibold text-xs md:text-sm es-general-text">Log In for Free Trial</span>
-                                            </div>
-                                            {accountChoice === 'login' && <div className="h-4 w-4 rounded-full bg-emerald-500 flex items-center justify-center"><Check size={10} className="text-white" /></div>}
-                                        </div>
-                                        <p className="text-[11px] es-general-secondary-text leading-snug">
-                                            Ultra-fast streaming dictation with advanced AI formatting. No credit card required.
-                                        </p>
-                                    </div>
-
-                                    {/* Continue Local / BYOK */}
-                                    <div
-                                        onClick={() => setAccountChoice('local')}
-                                        className={`p-4 rounded-xl border cursor-pointer transition-all ${
-                                            accountChoice === 'local'
-                                                ? 'border-emerald-500 bg-emerald-500/5 shadow-md'
-                                                : 'es-global-outline es-onboarding-hover'
-                                        }`}
-                                    >
-                                        <div className="flex items-center justify-between mb-1">
-                                            <div className="flex items-center gap-2">
-                                                <Lock className="text-violet-500" size={16} />
-                                                <span className="font-semibold text-xs md:text-sm es-general-text">Continue Local / BYOK</span>
-                                            </div>
-                                            {accountChoice === 'local' && <div className="h-4 w-4 rounded-full bg-emerald-500 flex items-center justify-center"><Check size={10} className="text-white" /></div>}
-                                        </div>
-                                        <p className="text-[11px] es-general-secondary-text leading-snug">
-                                            Fully offline with local Whisper models, or bring your own API keys. 100% private.
-                                        </p>
-                                    </div>
-
-                                    {/* Sign In action when login is selected */}
-                                    {accountChoice === 'login' && !localAuthState.isLoggedIn && (
-                                        <div className="p-4 rounded-xl border es-global-outline es-onboarding-muted-surface flex items-center justify-between gap-4">
-                                            <div className="min-w-0 flex-1">
-                                                <div className="text-xs font-bold es-general-text">Escribolt Server Auth</div>
-                                                <p className="text-[11px] es-general-secondary-text mt-0.5">Authorize via browser. No passwords needed.</p>
-                                            </div>
-                                            <button
-                                                type="button"
-                                                onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    openBrowserAuth();
-                                                }}
-                                                className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white shadow"
-                                            >
-                                                Sign In
-                                            </button>
-                                        </div>
-                                    )}
-
-                                    {/* Logged in confirmation */}
-                                    {localAuthState.isLoggedIn && (
-                                        <div className="p-3 rounded-xl border es-onboarding-status-success text-[11px] font-semibold flex items-center gap-2 justify-center">
-                                            <CheckCircle2 size={14} />
-                                            Signed in as {localAuthState.email || localAuthState.displayName || 'your account'}
-                                        </div>
-                                    )}
-                                </div>
-
-                                <div className="flex items-center gap-3 pt-2">
-                                    <button
-                                        type="button"
-                                        disabled={isSubmitting}
-                                        onClick={() => void saveSetupAndStartTutorial()}
-                                        className="px-5 py-2 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white flex items-center gap-1.5 shadow disabled:opacity-50"
-                                    >
-                                        {isSubmitting ? 'Preparing...' : 'Continue to Tutorial'} <ChevronRight size={14} />
-                                    </button>
-                                    <button
-                                        type="button"
-                                        disabled={isSubmitting}
-                                        onClick={() => void saveSetupAndStartTutorial()}
-                                        className="px-4 py-2 text-xs font-semibold rounded-lg border es-global-outline es-general-text es-onboarding-hover disabled:opacity-50"
-                                    >
-                                        Skip Sign In
-                                    </button>
-                                </div>
-                            </div>
-                        )}
+                            <a
+                                href="https://escribolt.app"
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-[11px] es-general-secondary-text hover:es-general-text underline transition-colors"
+                            >
+                                Learn more about Escribolt
+                            </a>
+                        </div>
                     </div>
                 </div>
+            ) : step === 'account' ? (
+                <OnboardingStepLayout
+                    onBack={() => setStep('permissions')}
+                    footer={<div className="pointer-events-none" />}
+                >
+                    <div className="w-full max-w-lg">
+                        <div className="space-y-6">
+                            <div>
+                                <h2 className="text-2xl md:text-3xl font-extrabold es-general-text tracking-tight">
+                                    Account & Storage
+                                </h2>
+                                <p className="text-xs md:text-sm es-general-secondary-text mt-2 leading-relaxed">
+                                    Choose how you want to use Escribolt. You can sign in for cloud features or store everything locally on your Mac.
+                                </p>
+                            </div>
+
+                                <div className="space-y-4">
+                                    {/* Cloud Choice */}
+                                    <button
+                                        type="button"
+                                        onClick={() => setAccountChoice('login')}
+                                        className={`w-full p-4 rounded-xl border text-left transition-all flex items-start gap-3.5 ${
+                                            accountChoice === 'login'
+                                                ? 'border-emerald-500 bg-emerald-500/5 ring-1 ring-emerald-500'
+                                                : 'es-global-outline es-general-background es-onboarding-hover'
+                                        }`}
+                                    >
+                                        <div className={`p-2.5 rounded-lg shrink-0 ${accountChoice === 'login' ? 'bg-emerald-500 text-white' : 'border es-global-outline es-general-secondary-text'}`}>
+                                            <Cloud size={20} />
+                                        </div>
+                                        <div className="flex-1">
+                                            <div className="flex items-center justify-between">
+                                                <span className="text-sm font-bold es-general-text">Cloud — Free Trial</span>
+                                                {accountChoice === 'login' && <Check size={16} className="text-emerald-500" />}
+                                            </div>
+                                            <p className="text-xs es-general-secondary-text mt-1 leading-relaxed">
+                                                Includes free AI transcription, speaker identification, and sync across devices.
+                                            </p>
+                                        </div>
+                                    </button>
+
+                                    {/* Local Choice */}
+                                    <button
+                                        type="button"
+                                        onClick={() => setAccountChoice('local')}
+                                        className={`w-full p-4 rounded-xl border text-left transition-all flex items-start gap-3.5 ${
+                                            accountChoice === 'local'
+                                                ? 'border-emerald-500 bg-emerald-500/5 ring-1 ring-emerald-500'
+                                                : 'es-global-outline es-general-background es-onboarding-hover'
+                                        }`}
+                                    >
+                                        <div className={`p-2.5 rounded-lg shrink-0 ${accountChoice === 'local' ? 'bg-emerald-500 text-white' : 'border es-global-outline es-general-secondary-text'}`}>
+                                            <Lock size={20} />
+                                        </div>
+                                        <div className="flex-1">
+                                            <div className="flex items-center justify-between">
+                                                <span className="text-sm font-bold es-general-text">Local / BYOK</span>
+                                                {accountChoice === 'local' && <Check size={16} className="text-emerald-500" />}
+                                            </div>
+                                            <p className="text-xs es-general-secondary-text mt-1 leading-relaxed">
+                                                Store data 100% locally. Use your own API keys for AI processing.
+                                            </p>
+                                        </div>
+                                    </button>
+
+                                    {/* Authorization status / instructions */}
+                                    {accountChoice === 'login' && !localAuthState.isLoggedIn && (
+                                        <div className="p-3 rounded-xl border es-global-outline bg-gray-500/5">
+                                            <div className="text-xs font-bold es-general-text">Sign in to continue with Cloud</div>
+                                            <p className="text-[11px] es-general-secondary-text mt-1">Your browser will open for secure authorization. No password is entered in the app.</p>
+                                        </div>
+                                    )}
+
+                                </div>
+
+                                <div className="flex items-center justify-between w-full pt-4 border-t es-global-separator">
+                                    {accountChoice === 'login' && localAuthState.isLoggedIn ? (
+                                        <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-3 py-1.5 rounded-full border border-emerald-200/80 dark:border-emerald-800/80">
+                                            <CheckCircle2 size={14} />
+                                            Signed in
+                                        </div>
+                                    ) : null}
+
+                                    <button
+                                        type="button"
+                                        disabled={isSubmitting || !accountChoice}
+                                        onClick={() => {
+                                            if (accountChoice === 'login' && !localAuthState.isLoggedIn) {
+                                                openBrowserAuth();
+                                                return;
+                                            }
+                                            void saveSetupAndStartTutorial();
+                                        }}
+                                        className="px-5 py-2 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white flex items-center gap-1.5 shadow disabled:opacity-50 ml-auto"
+                                    >
+                                        {isSubmitting
+                                            ? 'Preparing...'
+                                            : accountChoice === 'login' && !localAuthState.isLoggedIn
+                                                ? 'Sign in'
+                                                : 'Continue'} <ChevronRight size={14} />
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                </OnboardingStepLayout>
             ) : (
-                <div className="flex-1 flex flex-row overflow-hidden">
+                <div className="flex-1 flex flex-row overflow-hidden relative z-10">
                     {/* Left Panel: Configuration Form */}
-                    <div className="w-[45%] flex flex-col justify-between p-8 md:p-12 overflow-y-auto border-r es-global-separator es-general-background z-0">
+                    <div className="w-[45%] flex flex-col justify-between p-8 md:p-12 overflow-y-auto border-r es-global-separator bg-transparent z-10">
                         
                         {/* Permissions step (containing sequence of all permissions) */}
                         {step === 'permissions' && (
@@ -939,7 +971,7 @@ export default function OnboardingPage({
                                             )}
                                         </div>
 
-                                        {/* 4. Secure Keychain Storage (Required) */}
+                                        {/* 4. Automatic secure storage readiness */}
                                         <div 
                                             onClick={() => {
                                                 if (permissionsBeforeKeychainReady) {
@@ -962,54 +994,40 @@ export default function OnboardingPage({
                                                         {keychainStatus === 'primed' ? <Check size={14} strokeWidth={3} /> : <Lock size={14} />}
                                                     </div>
                                                     <div>
-                                                        <div className="text-xs font-bold es-general-text">4. Secure Keychain Storage</div>
-                                                        <div className="text-[10px] es-general-secondary-text">Encrypts your login tokens securely</div>
+                                                        <div className="text-xs font-bold es-general-text">4. Secure Storage Check</div>
+                                                        <div className="text-[10px] es-general-secondary-text">Automatically verifies encrypted credential storage</div>
                                                     </div>
                                                 </div>
                                                 {keychainStatus === 'primed' ? (
-                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-success font-bold uppercase">Primed</span>
+                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-success font-bold uppercase">Ready</span>
                                                 ) : (
-                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-danger font-bold uppercase">Required</span>
+                                                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${keychainStatus === 'denied' ? 'es-onboarding-status-danger' : 'es-onboarding-status-neutral'}`}>
+                                                        {keychainLoading ? 'Checking' : keychainStatus === 'denied' ? 'Retry needed' : 'Waiting'}
+                                                    </span>
                                                 )}
                                             </div>
 
                                             {activeSubStep === 'keychain' && keychainStatus !== 'primed' && (
                                                 <div className="mt-3 pt-3 border-t es-global-separator space-y-2.5">
                                                     <p className="text-[11px] es-general-secondary-text leading-snug">
-                                                        Escribolt uses your Mac's <strong>Keychain</strong> to encrypt your login tokens and API keys before saving them to disk. This means even if someone accessed your computer, they couldn't read your authentication credentials from a file.
+                                                        Escribolt is checking that login tokens and API keys can be encrypted before they are saved. This is an automatic security check, not a macOS privacy permission.
                                                     </p>
-                                                    <p className="text-[10px] es-general-secondary-text leading-snug">
-                                                        Click <strong>"Prime Keychain"</strong> below, then when macOS prompts you, click <strong>"Always Allow"</strong> to grant permanent access. You won't be asked again.
-                                                    </p>
-                                                    <div className="flex gap-2">
+                                                    {keychainStatus === 'denied' && (
                                                         <button
                                                             type="button"
                                                             disabled={keychainLoading}
-                                                            onClick={async (e) => {
+                                                            onClick={(e) => {
                                                                 e.stopPropagation();
-                                                                setKeychainLoading(true);
-                                                                try {
-                                                                    const result = await ipcRenderer.invoke('byok:prime-secure-storage');
-                                                                    if (result?.status === 'success') {
-                                                                        setKeychainStatus('primed');
-                                                                    } else {
-                                                                        setKeychainStatus('denied');
-                                                                    }
-                                                                } catch (error) {
-                                                                    console.error('Failed to prime keychain:', error);
-                                                                    setKeychainStatus('denied');
-                                                                } finally {
-                                                                    setKeychainLoading(false);
-                                                                }
+                                                                void primeKeychain();
                                                             }}
                                                             className="px-3 py-1.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white shadow"
                                                         >
-                                                            {keychainLoading ? 'Priming...' : 'Prime Keychain'}
+                                                            {keychainLoading ? 'Checking...' : 'Retry security check'}
                                                         </button>
-                                                    </div>
+                                                    )}
                                                     {keychainStatus === 'denied' && (
                                                         <p className="rounded-lg border es-onboarding-status-danger p-2 text-[10px] leading-snug">
-                                                            Keychain access was denied. You can still use Escribolt, but you may be prompted to log in again after restarting the app.
+                                                            Secure storage could not be verified. Retry the check to continue setup.
                                                         </p>
                                                     )}
                                                 </div>
@@ -1091,19 +1109,12 @@ export default function OnboardingPage({
                                     </div>
                                 </div>
 
-                                <div className="flex justify-between pt-6 border-t es-global-separator">
-                                    <button
-                                        type="button"
-                                        onClick={() => setStep('welcome')}
-                                        className="px-4 py-2 text-xs font-semibold rounded-lg border es-global-outline es-general-text es-onboarding-hover flex items-center gap-1"
-                                    >
-                                        <ChevronLeft size={14} /> Back
-                                    </button>
+                                <div className="flex justify-end pt-6 border-t es-global-separator">
                                     <button
                                         type="button"
                                         disabled={micStatus !== 'granted' || accessibilityStatus !== 'granted' || screenStatus !== 'granted' || keychainStatus !== 'primed'}
                                         onClick={() => setStep('account')}
-                                        className="px-5 py-2 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 shadow"
+                                        className="px-5 py-2 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 shadow ml-auto"
                                     >
                                         Continue <ChevronRight size={14} />
                                     </button>

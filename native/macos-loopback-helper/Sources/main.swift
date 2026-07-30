@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import ScreenCaptureKit
 import CoreMedia
+import CoreGraphics
 import Darwin
 
 enum HelperError: LocalizedError {
@@ -25,8 +26,9 @@ enum HelperError: LocalizedError {
 }
 
 struct HelperArguments {
-    let systemOutputPath: String
+    let systemOutputPath: String?
     let microphoneOutputPath: String?
+    let preflightOnly: Bool
     let probeOnly: Bool
 }
 
@@ -446,9 +448,19 @@ func argumentValue(arguments: [String], for flag: String) -> String? {
 }
 
 func parseHelperArguments(arguments: [String]) -> HelperArguments? {
+    let preflightOnly = arguments.contains("--preflight-system-audio")
     let probeOnly = arguments.contains("--probe") || arguments.contains("--permission-probe")
     let systemOutputPath = argumentValue(arguments: arguments, for: "--output-system")
         ?? argumentValue(arguments: arguments, for: "--output")
+    if preflightOnly {
+        return HelperArguments(
+            systemOutputPath: nil,
+            microphoneOutputPath: nil,
+            preflightOnly: true,
+            probeOnly: false
+        )
+    }
+
     guard let systemOutputPath, !systemOutputPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         return nil
     }
@@ -458,6 +470,7 @@ func parseHelperArguments(arguments: [String]) -> HelperArguments? {
     return HelperArguments(
         systemOutputPath: systemOutputPath,
         microphoneOutputPath: cleanMicPath?.isEmpty == false ? cleanMicPath : nil,
+        preflightOnly: false,
         probeOnly: probeOnly
     )
 }
@@ -491,7 +504,18 @@ guard let helperArguments = parseHelperArguments(arguments: args) else {
     exit(64)
 }
 
-let systemOutputURL = URL(fileURLWithPath: helperArguments.systemOutputPath).standardizedFileURL
+if helperArguments.preflightOnly {
+    let granted = CGPreflightScreenCaptureAccess()
+    print("{\"status\":\"\(granted ? "granted" : "not-determined")\",\"granted\":\(granted ? "true" : "false")}")
+    exit(0)
+}
+
+guard let systemOutputPath = helperArguments.systemOutputPath else {
+    fputs("{\"status\":\"error\",\"message\":\"\(escapedForJSON(HelperError.missingOutputPath.localizedDescription))\"}\n", stderr)
+    exit(64)
+}
+
+let systemOutputURL = URL(fileURLWithPath: systemOutputPath).standardizedFileURL
 let microphoneOutputURL = helperArguments.microphoneOutputPath.map { URL(fileURLWithPath: $0).standardizedFileURL }
 let recorder = LoopbackRecorder(systemOutputURL: systemOutputURL, microphoneOutputURL: microphoneOutputURL)
 installSignalHandlers(for: recorder)

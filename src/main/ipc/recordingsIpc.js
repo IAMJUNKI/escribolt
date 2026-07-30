@@ -1,0 +1,295 @@
+const fs = require('fs');
+const path = require('path');
+
+function getAllRecordings({
+  getSortedRecordings,
+  hasStoredAuthJwt,
+} = {}) {
+  return {
+    status: 'success',
+    recordings: getSortedRecordings(),
+    isAuthenticated: hasStoredAuthJwt(),
+  };
+}
+
+async function importAudioFile({
+  dialog,
+  getParentWindow = () => null,
+  transcribeImportedAudioFile,
+  probeAudioDurationMs,
+  getFfmpegBinaryPath = () => null,
+  addRecordingEntry,
+} = {}) {
+  try {
+    const parentWindow = getParentWindow();
+    const pickerResult = await dialog.showOpenDialog(parentWindow || undefined, {
+      title: 'Import Audio File',
+      buttonLabel: 'Transcribe',
+      properties: ['openFile'],
+      filters: [
+        {
+          name: 'Audio',
+          extensions: ['wav', 'mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'webm', 'mp4'],
+        },
+        { name: 'All files', extensions: ['*'] },
+      ],
+    });
+
+    if (!pickerResult || pickerResult.canceled || !Array.isArray(pickerResult.filePaths) || !pickerResult.filePaths[0]) {
+      return { status: 'cancelled' };
+    }
+
+    const audioPath = pickerResult.filePaths[0];
+    const transcription = await transcribeImportedAudioFile(audioPath);
+    const transcriptText = String(transcription && transcription.text ? transcription.text : '').trim();
+    if (!transcriptText) {
+      return { status: 'error', message: 'No transcript text was produced for this file.' };
+    }
+
+    const fileStats = await fs.promises.stat(audioPath).catch(() => null);
+    const durationMs = await probeAudioDurationMs(audioPath, { ffmpegBinaryPath: getFfmpegBinaryPath() });
+    const recording = addRecordingEntry({
+      transcript: transcriptText,
+      route: {
+        ...(transcription.route || {}),
+        source: 'file-upload',
+      },
+      stats: {
+        chunkCount: 1,
+        totalBytes: Number(fileStats && fileStats.size ? fileStats.size : 0),
+        durationMs,
+        source: 'file-upload',
+        fileName: path.basename(audioPath),
+      },
+    });
+
+    return {
+      status: 'success',
+      recording,
+    };
+  } catch (error) {
+    return {
+      status: 'error',
+      message: error && error.message ? error.message : 'Failed to import and transcribe audio file',
+    };
+  }
+}
+
+function updateRecordingMetadataHandler(payload = {}, {
+  updateRecordingMetadata,
+} = {}) {
+  const recordingId = payload.id;
+  if (!recordingId || typeof recordingId !== 'string') {
+    return { status: 'error', message: 'Recording id is required' };
+  }
+  const updated = updateRecordingMetadata(recordingId, payload);
+  if (!updated) {
+    return { status: 'error', message: 'Recording not found' };
+  }
+  return {
+    status: 'success',
+    recording: updated,
+  };
+}
+
+function updateRecordingTranscriptHandler(payload = {}, {
+  updateRecordingTranscript,
+} = {}) {
+  const recordingId = payload.id;
+  if (!recordingId || typeof recordingId !== 'string') {
+    return { status: 'error', message: 'Recording id is required' };
+  }
+  const updated = updateRecordingTranscript(recordingId, payload.transcript || '');
+  if (!updated) {
+    return { status: 'error', message: 'Recording not found' };
+  }
+  return { status: 'success', recording: updated };
+}
+
+function createLinkedNoteHandler(payload = {}, {
+  createLinkedNoteFromRecording,
+} = {}) {
+  const recordingId = payload.id;
+  if (!recordingId || typeof recordingId !== 'string') {
+    return { status: 'error', message: 'Recording id is required' };
+  }
+  const linked = createLinkedNoteFromRecording(recordingId);
+  if (!linked) {
+    return { status: 'error', message: 'Recording not found' };
+  }
+  return { status: 'success', ...linked };
+}
+
+function linkRecordingToNoteHandler(payload = {}, {
+  linkRecordingToNote,
+} = {}) {
+  const recordingId = typeof payload.id === 'string' ? payload.id : '';
+  const noteId = typeof payload.noteId === 'string' ? payload.noteId : '';
+  if (!recordingId || !noteId) {
+    return { status: 'error', message: 'Recording id and note id are required' };
+  }
+  const linked = linkRecordingToNote(recordingId, noteId);
+  if (!linked) {
+    return { status: 'error', message: 'Recording or note not found' };
+  }
+  return { status: 'success', ...linked };
+}
+
+function unlinkRecordingFromNoteHandler(payload = {}, {
+  unlinkRecordingFromNote,
+} = {}) {
+  const recordingId = typeof payload.id === 'string' ? payload.id : '';
+  if (!recordingId) {
+    return { status: 'error', message: 'Recording id is required' };
+  }
+  const unlinked = unlinkRecordingFromNote(recordingId);
+  if (!unlinked) {
+    return { status: 'error', message: 'Recording not found' };
+  }
+  return { status: 'success', ...unlinked };
+}
+
+function deleteRecordingHandler(payload = {}, {
+  deleteRecording,
+} = {}) {
+  const recordingId = payload.id;
+  if (!recordingId || typeof recordingId !== 'string') {
+    return { status: 'error', message: 'Recording id is required' };
+  }
+  if (!deleteRecording(recordingId)) {
+    return { status: 'error', message: 'Recording not found' };
+  }
+  return { status: 'success' };
+}
+
+async function generateRecordingSummary(payload = {}, {
+  getRecordingById,
+  executeRecordingSummary,
+  updateRecordingSummary,
+  sendSummaryChunk = () => {},
+} = {}) {
+  const recordingId = payload.id;
+  const shouldStream = payload.stream === true;
+
+  if (!recordingId || typeof recordingId !== 'string') {
+    return { status: 'error', message: 'Recording id is required' };
+  }
+  const recording = getRecordingById(recordingId);
+  if (!recording) {
+    return { status: 'error', message: 'Recording not found' };
+  }
+  if (!recording.transcript || !recording.transcript.trim()) {
+    return { status: 'error', message: 'Transcript is empty' };
+  }
+
+  try {
+    let finalSummary = '';
+    if (shouldStream) {
+      finalSummary = await executeRecordingSummary({
+        transcript: recording.transcript,
+        onChunk: (chunk) => {
+          sendSummaryChunk({ recordingId, chunk });
+        },
+      });
+    } else {
+      finalSummary = await executeRecordingSummary({ transcript: recording.transcript });
+    }
+
+    const updated = updateRecordingSummary(recordingId, finalSummary);
+    if (!updated) {
+      return { status: 'error', message: 'Recording not found after summary generation' };
+    }
+    return {
+      status: 'success',
+      summary: finalSummary,
+      recording: updated,
+    };
+  } catch (error) {
+    return {
+      status: 'error',
+      message: error.message,
+    };
+  }
+}
+
+function registerRecordingsIpc({
+  ipcMain,
+  dialog,
+  getParentWindow,
+  getSortedRecordings,
+  hasStoredAuthJwt,
+  transcribeImportedAudioFile,
+  probeAudioDurationMs,
+  getFfmpegBinaryPath,
+  addRecordingEntry,
+  updateRecordingMetadata,
+  updateRecordingTranscript,
+  createLinkedNoteFromRecording,
+  linkRecordingToNote,
+  unlinkRecordingFromNote,
+  deleteRecording,
+  getRecordingById,
+  executeRecordingSummary,
+  updateRecordingSummary,
+  sendSummaryChunk,
+} = {}) {
+  ipcMain.removeHandler('recordings:get-all');
+  ipcMain.handle('recordings:get-all', () => getAllRecordings({
+    getSortedRecordings,
+    hasStoredAuthJwt,
+  }));
+
+  ipcMain.handle('recordings:import-audio-file', async () => importAudioFile({
+    dialog,
+    getParentWindow,
+    transcribeImportedAudioFile,
+    probeAudioDurationMs,
+    getFfmpegBinaryPath,
+    addRecordingEntry,
+  }));
+  console.log('[escribolt-main-startup] recordings:import-audio-file handler registered');
+
+  ipcMain.handle('recordings:update-metadata', (_event, payload = {}) => updateRecordingMetadataHandler(payload, {
+    updateRecordingMetadata,
+  }));
+
+  ipcMain.handle('recordings:update-transcript', (_event, payload = {}) => updateRecordingTranscriptHandler(payload, {
+    updateRecordingTranscript,
+  }));
+
+  ipcMain.handle('recordings:create-linked-note', (_event, payload = {}) => createLinkedNoteHandler(payload, {
+    createLinkedNoteFromRecording,
+  }));
+
+  ipcMain.handle('recordings:link-note', (_event, payload = {}) => linkRecordingToNoteHandler(payload, {
+    linkRecordingToNote,
+  }));
+
+  ipcMain.handle('recordings:unlink-note', (_event, payload = {}) => unlinkRecordingFromNoteHandler(payload, {
+    unlinkRecordingFromNote,
+  }));
+
+  ipcMain.handle('recordings:delete', (_event, payload = {}) => deleteRecordingHandler(payload, {
+    deleteRecording,
+  }));
+
+  ipcMain.handle('recordings:generate-summary', async (_event, payload = {}) => generateRecordingSummary(payload, {
+    getRecordingById,
+    executeRecordingSummary,
+    updateRecordingSummary,
+    sendSummaryChunk,
+  }));
+}
+
+module.exports = {
+  createLinkedNoteHandler,
+  deleteRecordingHandler,
+  generateRecordingSummary,
+  getAllRecordings,
+  importAudioFile,
+  linkRecordingToNoteHandler,
+  registerRecordingsIpc,
+  unlinkRecordingFromNoteHandler,
+  updateRecordingMetadataHandler,
+  updateRecordingTranscriptHandler,
+};

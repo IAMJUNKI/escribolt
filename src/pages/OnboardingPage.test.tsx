@@ -1,0 +1,117 @@
+import React from 'react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import '@testing-library/jest-dom';
+
+jest.mock('react-markdown', () => ({ children }: { children: React.ReactNode }) => <>{children}</>);
+jest.mock('remark-gfm', () => () => undefined);
+
+let permissionMode: 'granted' | 'denied' = 'granted';
+const invokeIpc = async (channel: string) => {
+    if (channel === 'microphone:get-access-status') return { status: permissionMode };
+    if (channel === 'microphone:request-access') return { status: permissionMode, granted: permissionMode === 'granted' };
+    if (channel === 'accessibility:get-access-status') return { status: 'granted' };
+    if (channel === 'fn-listener:get-access-status') return { status: 'granted' };
+    if (channel === 'screen:get-access-status') return { status: 'granted' };
+    if (channel === 'byok:get-secure-storage-status') return { status: 'success', secureStoragePrimed: true };
+    if (channel === 'byok:prime-secure-storage') return { status: 'success' };
+    return { status: 'success' };
+};
+const mockIpc = {
+    invoke: jest.fn(invokeIpc),
+    on: jest.fn(),
+    removeListener: jest.fn(),
+    send: jest.fn(),
+};
+
+Object.defineProperty(window, 'require', {
+    configurable: true,
+    value: jest.fn(() => ({ ipcRenderer: mockIpc })),
+});
+
+const OnboardingPage = require('./OnboardingPage').default;
+
+const settings = {
+    mode: 'local',
+    theme: 'black',
+    onboardingCompleted: false,
+    productTourVersionSeen: 0,
+    meetingPromptEnabled: false,
+    shortcuts: {},
+} as any;
+
+const authState = {
+    isLoggedIn: false,
+    plan: 'free',
+    secureStorageAvailable: true,
+    usingFallbackStorage: false,
+    lastLoginAt: null,
+} as any;
+
+const renderPage = () => render(
+    <OnboardingPage
+        settings={settings}
+        updateSettings={jest.fn(async () => undefined)}
+        onComplete={jest.fn()}
+        authState={authState}
+        notes={[]}
+        recordings={[]}
+        recordModeStatus="idle"
+    />,
+);
+
+describe('OnboardingPage setup flow', () => {
+    beforeEach(() => {
+        permissionMode = 'granted';
+        mockIpc.invoke.mockReset().mockImplementation(invokeIpc);
+        mockIpc.send.mockClear();
+    });
+
+    it('uses real overall progress instead of starting at 25 percent', async () => {
+        const { container } = renderPage();
+        const progress = container.querySelector('.es-onboarding-progress-fill') as HTMLElement;
+        expect(progress).toHaveStyle({ width: '0%' });
+
+        fireEvent.click(screen.getByRole('button', { name: /get started/i }));
+        expect(await screen.findByText('Application Permissions')).toBeInTheDocument();
+        expect(progress).toHaveStyle({ width: '25%' });
+    });
+
+    it('requires an explicit account mode and exposes one primary action', async () => {
+        renderPage();
+        fireEvent.click(screen.getByRole('button', { name: /get started/i }));
+
+        const permissionsContinue = await screen.findByRole('button', { name: /^continue/i });
+        // Keep the failure diagnostic compact if a permission mock stops matching a channel.
+        await waitFor(() => expect(mockIpc.invoke.mock.calls.map(([channel]) => channel)).toContain('screen:get-access-status'), { timeout: 4000 });
+        await waitFor(() => expect(permissionsContinue).toBeEnabled(), { timeout: 4000 });
+        fireEvent.click(permissionsContinue);
+
+        const chooseMode = await screen.findByRole('button', { name: /^continue$/i });
+        expect(chooseMode).toBeDisabled();
+        expect(screen.queryByRole('button', { name: /skip sign in/i })).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByText('Local / BYOK'));
+        expect(screen.getByRole('button', { name: /^continue$/i })).toBeEnabled();
+    });
+
+    it('uses the primary account action to start cloud authentication', async () => {
+        renderPage();
+        fireEvent.click(screen.getByRole('button', { name: /get started/i }));
+        const permissionsContinue = await screen.findByRole('button', { name: /^continue/i });
+        await waitFor(() => expect(permissionsContinue).toBeEnabled(), { timeout: 4000 });
+        fireEvent.click(permissionsContinue);
+
+        fireEvent.click(await screen.findByText('Cloud — Free Trial'));
+        fireEvent.click(screen.getByRole('button', { name: /^sign in$/i }));
+        expect(mockIpc.send).toHaveBeenCalledWith('open-login-flow');
+    });
+
+    it('shows a contextual recovery action for denied microphone access', async () => {
+        permissionMode = 'denied';
+        renderPage();
+        fireEvent.click(screen.getByRole('button', { name: /get started/i }));
+
+        expect(await screen.findByRole('button', { name: /open system settings/i }, { timeout: 4000 })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /^continue/i })).toBeDisabled();
+    });
+});

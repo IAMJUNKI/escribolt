@@ -1,0 +1,197 @@
+function getCenteredMainWidgetPosition(windowBounds, workArea, { bottomMargin = 40 } = {}) {
+  const { width, height } = windowBounds || {};
+  const {
+    x,
+    y,
+    width: displayWidth,
+    height: displayHeight,
+  } = workArea || { x: 0, y: 0, width: 0, height: 0 };
+  return {
+    x: x + Math.round((displayWidth - width) / 2),
+    y: y + displayHeight - height - bottomMargin,
+  };
+}
+
+function clampMainWidgetBoundsToWorkArea(bounds, workArea) {
+  const minX = workArea.x;
+  const minY = workArea.y;
+  const maxX = Math.max(minX, workArea.x + workArea.width - bounds.width);
+  const maxY = Math.max(minY, workArea.y + workArea.height - bounds.height);
+
+  return {
+    ...bounds,
+    x: Math.min(Math.max(bounds.x, minX), maxX),
+    y: Math.min(Math.max(bounds.y, minY), maxY),
+  };
+}
+
+function createMainWidgetWindow({
+  BrowserWindow,
+  width = 400,
+  height = 220,
+  selectedTheme = 'system',
+  startUrl,
+  positionMainWidget = () => {},
+} = {}) {
+  const win = new BrowserWindow({
+    width,
+    height,
+    show: false,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    hasShadow: false,
+    type: 'panel',
+    alwaysOnTop: true,
+    center: true,
+    focusable: false,
+    acceptFirstMouse: true,
+    resizable: false,
+    minimizable: false,
+    skipTaskbar: true,
+    hiddenInMissionControl: true,
+    fullscreenable: false,
+    maximizable: false,
+    webPreferences: {
+      nodeIntegration: true,
+      contextIsolation: false,
+      devTools: true,
+    },
+  });
+
+  win.setIgnoreMouseEvents(true, { forward: true });
+  win.webContents.on('did-finish-load', () => {
+    win.webContents.send('set-theme', selectedTheme);
+  });
+
+  positionMainWidget(win);
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.setVisibleOnAllWorkspaces(true, {
+    visibleOnFullScreen: true,
+    skipTransformProcessType: true,
+  });
+  win.loadURL(startUrl);
+  return win;
+}
+
+function createWindow({
+  BrowserWindow,
+  width = 400,
+  height = 220,
+  selectedTheme = 'system',
+  startUrl,
+  positionMainWidget = () => {},
+  setMainWindow = () => {},
+} = {}) {
+  const win = createMainWidgetWindow({
+    BrowserWindow,
+    width,
+    height,
+    selectedTheme,
+    startUrl,
+    positionMainWidget,
+  });
+  setMainWindow(win);
+  return win;
+}
+
+function createMainWidgetController({
+  getMainWindow = () => null,
+  getCursorScreenPoint = () => ({ x: 0, y: 0 }),
+  getDisplayNearestPoint = () => ({ workArea: { x: 0, y: 0, width: 0, height: 0 } }),
+  getMeetingPromptVisible = () => false,
+  getRecordModeWidgetVisible = () => false,
+  getDictationLifecycleState = () => '',
+  idleLifecycleState = 'idle',
+} = {}) {
+  let promoBannerPending = false;
+  let promoBannerVisible = false;
+
+  function positionMainWidget(targetWindow = null) {
+    const mainWindow = targetWindow || getMainWindow();
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+
+    const cursor = getCursorScreenPoint();
+    const display = getDisplayNearestPoint(cursor);
+    const position = getCenteredMainWidgetPosition(mainWindow.getBounds(), display.workArea);
+    mainWindow.setPosition(position.x, position.y);
+  }
+
+  function clampMainWidgetBoundsToVisibleWorkArea(bounds) {
+    const cursor = getCursorScreenPoint();
+    const { workArea } = getDisplayNearestPoint(cursor);
+    return clampMainWidgetBoundsToWorkArea(bounds, workArea);
+  }
+
+  function shouldKeepMainWidgetWindowVisible() {
+    return promoBannerPending
+      || promoBannerVisible
+      || getMeetingPromptVisible()
+      || getRecordModeWidgetVisible()
+      || getDictationLifecycleState() !== idleLifecycleState;
+  }
+
+  function hideMainWidgetWindowIfUnused() {
+    const mainWindow = getMainWindow();
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
+      return;
+    }
+    if (shouldKeepMainWidgetWindowVisible()) {
+      return;
+    }
+    mainWindow.hide();
+  }
+
+  function setPromoBannerPending(pending) {
+    promoBannerPending = !!pending;
+    if (!promoBannerPending && !promoBannerVisible) {
+      hideMainWidgetWindowIfUnused();
+    }
+  }
+
+  function setPromoBannerRenderedState(visible) {
+    const mainWindow = getMainWindow();
+    promoBannerPending = false;
+    promoBannerVisible = !!visible;
+    if (promoBannerVisible) {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+        mainWindow.showInactive();
+      }
+      return;
+    }
+    hideMainWidgetWindowIfUnused();
+  }
+
+  function showMainWidgetErrorBanner(message, { dismissPill = true } = {}) {
+    const mainWindow = getMainWindow();
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+    const cleanMessage = String(message || '').trim() || 'Dictation failed. Please try again.';
+    setPromoBannerPending(true);
+    mainWindow.webContents.send('record-mode:show-error-banner', {
+      message: cleanMessage,
+      dismissPill,
+    });
+  }
+
+  return {
+    clampMainWidgetBoundsToVisibleWorkArea,
+    hideMainWidgetWindowIfUnused,
+    positionMainWidget,
+    setPromoBannerPending,
+    setPromoBannerRenderedState,
+    shouldKeepMainWidgetWindowVisible,
+    showMainWidgetErrorBanner,
+  };
+}
+
+module.exports = {
+  clampMainWidgetBoundsToWorkArea,
+  createWindow,
+  createMainWidgetController,
+  createMainWidgetWindow,
+  getCenteredMainWidgetPosition,
+};
