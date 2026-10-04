@@ -164,6 +164,11 @@ export interface RecordingItem {
     };
     linkedNoteId?: string | null;
     folderId?: string;
+    cloudPolicy?: 'enabled' | 'paused';
+    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'conflict' | 'failed';
+    syncAccountId?: string;
+    cloudRemoteId?: string;
+    localRevision?: number;
 }
 
 export interface RecordingNotice {
@@ -193,6 +198,14 @@ export interface Note {
     lastModified: number;
     syncedAt?: number | null;
     sourceRecordingIds?: string[];
+    updatedAt?: number;
+    version?: number;
+    deletedAt?: number | null;
+    cloudPolicy?: 'enabled' | 'paused';
+    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'conflict' | 'failed';
+    syncAccountId?: string;
+    cloudRemoteId?: string;
+    localRevision?: number;
 }
 
 export interface Folder {
@@ -208,6 +221,11 @@ export interface Folder {
     version?: number;
     deletedAt?: number | null;
     syncedAt?: number | null;
+    cloudPolicy?: 'enabled' | 'paused';
+    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'conflict' | 'failed';
+    syncAccountId?: string;
+    cloudRemoteId?: string;
+    localRevision?: number;
 }
 
 export interface NotesData {
@@ -236,4 +254,9 @@ export interface ChatSession {
     syncedAt?: number | null;
     folderId?: string;
     contextOptionIds?: string[];
+    cloudPolicy?: 'enabled' | 'paused';
+    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'conflict' | 'failed';
+    syncAccountId?: string;
+    cloudRemoteId?: string;
+    localRevision?: number;
 }

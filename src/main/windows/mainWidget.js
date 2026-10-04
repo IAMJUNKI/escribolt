@@ -1,3 +1,5 @@
+const path = require('path');
+
 function getCenteredMainWidgetPosition(windowBounds, workArea, { bottomMargin = 40 } = {}) {
   const { width, height } = windowBounds || {};
   const {
@@ -31,6 +33,8 @@ function createMainWidgetWindow({
   height = 220,
   selectedTheme = 'system',
   startUrl,
+  isDev = false,
+  preloadPath = path.join(__dirname, '..', 'preload', 'escriboltPreload.js'),
   positionMainWidget = () => {},
 } = {}) {
   const win = new BrowserWindow({
@@ -53,9 +57,13 @@ function createMainWidgetWindow({
     fullscreenable: false,
     maximizable: false,
     webPreferences: {
-      nodeIntegration: true,
-      contextIsolation: false,
-      devTools: true,
+      preload: preloadPath,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      devTools: isDev,
+      additionalArguments: ['--escribolt-surface=widget'],
     },
   });
 
@@ -80,6 +88,7 @@ function createWindow({
   height = 220,
   selectedTheme = 'system',
   startUrl,
+  isDev = false,
   positionMainWidget = () => {},
   setMainWindow = () => {},
 } = {}) {
@@ -89,6 +98,7 @@ function createWindow({
     height,
     selectedTheme,
     startUrl,
+    isDev,
     positionMainWidget,
   });
   setMainWindow(win);

@@ -65,6 +65,7 @@ function buildAuthStateSnapshot({
   email = '',
   displayName = '',
   plan = '',
+  accountId = '',
   secureStorageAvailable = true,
 } = {}) {
   const hasToken = typeof encryptedJwt === 'string' && !!encryptedJwt.trim();
@@ -74,6 +75,7 @@ function buildAuthStateSnapshot({
     email: String(email || ''),
     displayName: String(displayName || ''),
     plan: String(plan || ''),
+    accountId: String(accountId || ''),
   };
   const resolvedPlan = hasToken ? (profile.plan || 'free') : 'free';
   return {
@@ -81,6 +83,7 @@ function buildAuthStateSnapshot({
     plan: resolvedPlan,
     email: profile.email || undefined,
     displayName: profile.displayName || undefined,
+    accountId: profile.accountId || undefined,
     accessToken: hasToken ? '__stored__' : undefined,
     refreshToken: hasRefreshToken ? '__stored__' : undefined,
     secureStorageAvailable,
@@ -130,14 +133,14 @@ function writeAuthJwt({
     throw new Error('Invalid auth token');
   }
 
-  if (cache) {
-    cache.cachedJwtString = jwt;
-  }
   store.set({
     encryptedJwt: encryptSecretForStore(jwt, 'auth access token'),
     lastLoginAt: Date.now(),
     tokenSource: source,
   });
+  if (cache) {
+    cache.cachedJwtString = jwt;
+  }
 }
 
 function migrateLegacyAuthSecrets({
@@ -189,6 +192,7 @@ function clearAuthJwt({
     email: '',
     displayName: '',
     plan: '',
+    accountId: '',
   });
   if (cache) {
     cache.cachedJwtString = null;
@@ -233,6 +237,7 @@ function getStoredAuthProfile(context = {}) {
     email: String(store.get('email') || ''),
     displayName: String(store.get('displayName') || ''),
     plan: String(store.get('plan') || ''),
+    accountId: String(store.get('accountId') || ''),
   };
 }
 
@@ -242,9 +247,6 @@ function writeAuthProfile({
   cache,
 } = {}, profile = {}) {
   const refreshToken = typeof profile.refreshToken === 'string' ? profile.refreshToken.trim() : '';
-  if (cache) {
-    cache.cachedRefreshToken = refreshToken;
-  }
   store.set({
     encryptedRefreshToken: refreshToken
       ? encryptSecretForStore(refreshToken, 'auth refresh token')
@@ -252,7 +254,42 @@ function writeAuthProfile({
     email: typeof profile.email === 'string' ? profile.email : '',
     displayName: typeof profile.displayName === 'string' ? profile.displayName : '',
     plan: typeof profile.plan === 'string' ? profile.plan : '',
+    accountId: typeof profile.accountId === 'string' ? profile.accountId : '',
   });
+  if (cache) {
+    cache.cachedRefreshToken = refreshToken;
+  }
+}
+
+function writeAuthSession({
+  store,
+  encryptSecretForStore,
+  cache,
+} = {}, session = {}, source = 'unknown') {
+  const accessToken = typeof session.accessToken === 'string' ? session.accessToken.trim() : '';
+  const refreshToken = typeof session.refreshToken === 'string' ? session.refreshToken.trim() : '';
+  const accountId = typeof session.accountId === 'string' ? session.accountId.trim() : '';
+  if (!accessToken || !accountId) {
+    throw new Error('Verified access token and account ID are required');
+  }
+  const encryptedJwt = encryptSecretForStore(accessToken, 'auth access token');
+  const encryptedRefreshToken = refreshToken
+    ? encryptSecretForStore(refreshToken, 'auth refresh token')
+    : '';
+  store.set({
+    encryptedJwt,
+    encryptedRefreshToken,
+    lastLoginAt: Date.now(),
+    tokenSource: source,
+    email: typeof session.email === 'string' ? session.email : '',
+    displayName: typeof session.displayName === 'string' ? session.displayName : '',
+    plan: typeof session.plan === 'string' ? session.plan : '',
+    accountId,
+  });
+  if (cache) {
+    cache.cachedJwtString = accessToken;
+    cache.cachedRefreshToken = refreshToken;
+  }
 }
 
 function getAuthState({
@@ -266,6 +303,7 @@ function getAuthState({
     email: String(store.get('email') || ''),
     displayName: String(store.get('displayName') || ''),
     plan: String(store.get('plan') || ''),
+    accountId: String(store.get('accountId') || ''),
     secureStorageAvailable: getSafeStorageAvailabilityHint(),
   });
 }
@@ -301,6 +339,7 @@ function createAuthSessionStore({
     readStoredRefreshToken: () => readStoredRefreshToken(context),
     writeAuthJwt: (jwt, source) => writeAuthJwt(context, jwt, source),
     writeAuthProfile: (profile) => writeAuthProfile(context, profile),
+    writeAuthSession: (session, source) => writeAuthSession(context, session, source),
   };
 }
 
@@ -320,4 +359,5 @@ module.exports = {
   readStoredRefreshToken,
   writeAuthJwt,
   writeAuthProfile,
+  writeAuthSession,
 };

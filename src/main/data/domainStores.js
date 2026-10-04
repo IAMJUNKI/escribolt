@@ -1,4 +1,42 @@
 const crypto = require('crypto');
+const { persistDomainMutation, persistDomainMutationBatch } = require('./cloudMutationService');
+
+const CLOUD_POLICIES = new Set(['enabled', 'paused']);
+const CLOUD_STATES = new Set(['local-only', 'pending', 'synced', 'paused', 'conflict', 'failed']);
+
+function normalizeCloudMetadata(entry = {}, { version = 1 } = {}) {
+  const syncAccountId = typeof entry.syncAccountId === 'string' ? entry.syncAccountId.trim() : '';
+  const cloudRemoteId = typeof entry.cloudRemoteId === 'string' ? entry.cloudRemoteId.trim() : '';
+  const hasAccountScope = Boolean(syncAccountId);
+  const requestedPolicy = CLOUD_POLICIES.has(entry.cloudPolicy) ? entry.cloudPolicy : '';
+  const cloudPolicy = hasAccountScope
+    ? (requestedPolicy || (entry.isCloudSynced === false ? 'paused' : 'enabled'))
+    : 'paused';
+  const isCloudSynced = hasAccountScope && cloudPolicy === 'enabled';
+  const requestedState = CLOUD_STATES.has(entry.cloudState) ? entry.cloudState : '';
+  let cloudState = 'local-only';
+  if (hasAccountScope && cloudPolicy === 'paused') {
+    cloudState = 'paused';
+  } else if (isCloudSynced) {
+    cloudState = requestedState && requestedState !== 'local-only' && requestedState !== 'paused'
+      ? requestedState
+      : (cloudRemoteId ? 'synced' : 'pending');
+  }
+  const localRevisionRaw = Number.parseInt(entry.localRevision, 10);
+  const localRevision = Math.max(
+    1,
+    Number.isFinite(localRevisionRaw) ? localRevisionRaw : 0,
+    Number.parseInt(version, 10) || 1,
+  );
+  return {
+    cloudPolicy,
+    cloudState,
+    syncAccountId,
+    cloudRemoteId,
+    localRevision,
+    isCloudSynced,
+  };
+}
 
 function normalizeFolderEntry(folder = {}) {
   const id = typeof folder.id === 'string' ? folder.id.trim() : '';
@@ -20,10 +58,11 @@ function normalizeFolderEntry(folder = {}) {
   const deletedAt = Number.isFinite(deletedAtRaw) && deletedAtRaw > 0 ? deletedAtRaw : null;
   const syncedAtRaw = Number(folder.syncedAt || 0);
   const syncedAt = Number.isFinite(syncedAtRaw) && syncedAtRaw > 0 ? syncedAtRaw : null;
-  const isCloudSynced = typeof folder.isCloudSynced === 'boolean' ? folder.isCloudSynced : true;
+  const cloudMetadata = normalizeCloudMetadata(folder, { version });
+  const isCloudSynced = cloudMetadata.isCloudSynced;
   const syncStatus = typeof folder.syncStatus === 'string'
     ? folder.syncStatus
-    : (isCloudSynced ? 'synced' : 'pending');
+    : 'synced';
   return {
     id,
     name,
@@ -37,6 +76,7 @@ function normalizeFolderEntry(folder = {}) {
     syncedAt,
     isCloudSynced,
     syncStatus,
+    ...cloudMetadata,
   };
 }
 
@@ -95,12 +135,13 @@ function normalizeNoteEntry(note = {}) {
   const updatedAt = Number.isFinite(updatedAtRaw) ? updatedAtRaw : Date.now();
   const versionRaw = Number.parseInt(note.version, 10);
   const version = Number.isFinite(versionRaw) && versionRaw > 0 ? versionRaw : 1;
-  const isCloudSynced = typeof note.isCloudSynced === 'boolean' ? note.isCloudSynced : true;
+  const cloudMetadata = normalizeCloudMetadata(note, { version });
+  const isCloudSynced = cloudMetadata.isCloudSynced;
   const syncedAtRaw = Number(note.syncedAt || 0);
   const syncedAt = Number.isFinite(syncedAtRaw) && syncedAtRaw > 0 ? syncedAtRaw : null;
   const syncStatus = typeof note.syncStatus === 'string'
     ? note.syncStatus
-    : (isCloudSynced ? 'synced' : 'pending');
+    : 'synced';
   const sourceRecordingIds = Array.isArray(note.sourceRecordingIds)
     ? Array.from(new Set(note.sourceRecordingIds.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim())))
     : [];
@@ -119,10 +160,11 @@ function normalizeNoteEntry(note = {}) {
     version,
     deletedAt: note.deletedAt ? Number(note.deletedAt) : null,
     sourceRecordingIds,
+    ...cloudMetadata,
   };
 }
 
-function normalizeChatEntry(entry = {}, { availableFolderIds = new Set() } = {}) {
+function normalizeChatEntry(entry = {}, { availableFolderIds = null } = {}) {
   const createdAtRaw = Number(entry.createdAt || Date.now());
   const createdAt = Number.isFinite(createdAtRaw) ? createdAtRaw : Date.now();
   const updatedAtRaw = Number(entry.updatedAt || createdAt || Date.now());
@@ -134,8 +176,11 @@ function normalizeChatEntry(entry = {}, { availableFolderIds = new Set() } = {})
   const syncedAtRaw = Number(entry.syncedAt || 0);
   const syncedAt = Number.isFinite(syncedAtRaw) && syncedAtRaw > 0 ? syncedAtRaw : null;
   const rawFolderId = typeof entry.folderId === 'string' ? entry.folderId.trim() : '';
-  const folderId = normalizeNoteFolderId(rawFolderId, availableFolderIds);
-  const isCloudSynced = typeof entry.isCloudSynced === 'boolean' ? entry.isCloudSynced : false;
+  const folderId = availableFolderIds instanceof Set
+    ? normalizeNoteFolderId(rawFolderId, availableFolderIds)
+    : (rawFolderId === 'default' ? '' : rawFolderId);
+  const cloudMetadata = normalizeCloudMetadata(entry, { version });
+  const isCloudSynced = cloudMetadata.isCloudSynced;
   const syncStatus = typeof entry.syncStatus === 'string'
     ? entry.syncStatus
     : 'synced';
@@ -153,6 +198,7 @@ function normalizeChatEntry(entry = {}, { availableFolderIds = new Set() } = {})
     syncedAt,
     folderId,
     contextOptionIds: Array.isArray(entry.contextOptionIds) ? entry.contextOptionIds : [],
+    ...cloudMetadata,
   };
 }
 
@@ -173,6 +219,9 @@ function hasNoteMutableFieldChanges(currentNote = {}, nextNote = {}) {
     || String(currentNote.colorId || 'yellow') !== String(nextNote.colorId || 'yellow')
     || String(currentNote.folderId || '') !== String(nextNote.folderId || '')
     || Boolean(currentNote.isCloudSynced !== false) !== Boolean(nextNote.isCloudSynced !== false)
+    || String(currentNote.cloudPolicy || '') !== String(nextNote.cloudPolicy || '')
+    || String(currentNote.syncAccountId || '') !== String(nextNote.syncAccountId || '')
+    || String(currentNote.cloudRemoteId || '') !== String(nextNote.cloudRemoteId || '')
     || !noteSourceRecordingIdsEqual(currentNote.sourceRecordingIds, nextNote.sourceRecordingIds)
   );
 }
@@ -193,12 +242,11 @@ function normalizeRecordingEntry(entry = {}) {
   const transcript = typeof entry.transcript === 'string' ? entry.transcript : '';
   const summary = typeof entry.summary === 'string' ? entry.summary : '';
   const route = entry.route && typeof entry.route === 'object' ? entry.route : {};
-  const explicitSync = entry.isCloudSynced;
-  const inferredCloudSync = route.mode === 'local' ? false : true;
-  const isCloudSynced = typeof explicitSync === 'boolean' ? explicitSync : inferredCloudSync;
-  const syncStatus = typeof entry.syncStatus === 'string' ? entry.syncStatus : (isCloudSynced ? 'synced' : 'pending');
   const versionRaw = Number.parseInt(entry.version, 10);
   const version = Number.isFinite(versionRaw) && versionRaw > 0 ? versionRaw : 1;
+  const cloudMetadata = normalizeCloudMetadata(entry, { version });
+  const isCloudSynced = cloudMetadata.isCloudSynced;
+  const syncStatus = typeof entry.syncStatus === 'string' ? entry.syncStatus : 'synced';
   const deletedAtRaw = Number(entry.deletedAt || 0);
   const deletedAt = Number.isFinite(deletedAtRaw) && deletedAtRaw > 0 ? deletedAtRaw : null;
   const syncedAtRaw = Number(entry.syncedAt || 0);
@@ -208,6 +256,9 @@ function normalizeRecordingEntry(entry = {}) {
     : null;
   const rawFolderId = typeof entry.folderId === 'string' ? entry.folderId.trim() : '';
   const folderId = rawFolderId && rawFolderId !== 'default' ? rawFolderId : '';
+  const transcriptId = typeof entry.transcriptId === 'string' && entry.transcriptId.trim()
+    ? entry.transcriptId.trim()
+    : '';
 
   return {
     id: typeof entry.id === 'string' && entry.id ? entry.id : crypto.randomUUID(),
@@ -215,6 +266,7 @@ function normalizeRecordingEntry(entry = {}) {
       ? entry.title
       : buildRecordingTitle(transcript, createdAt),
     transcript,
+    transcriptId,
     summary,
     summaryUpdatedAt: Number(entry.summaryUpdatedAt || 0) || null,
     isCloudSynced,
@@ -228,6 +280,7 @@ function normalizeRecordingEntry(entry = {}) {
     stats: entry.stats && typeof entry.stats === 'object' ? entry.stats : {},
     linkedNoteId,
     folderId,
+    ...cloudMetadata,
   };
 }
 
@@ -274,25 +327,10 @@ function loadNotesData({
   const availableNoteFolderIds = new Set(notesData.folders.map((folder) => folder.id));
   notesData.notes = notesData.notes.map((note) => {
     const normalizedFolderId = normalizeNoteFolderId(note.folderId, availableNoteFolderIds);
-    const createdAtRaw = Number(note.createdAt || note.lastModified || Date.now());
-    const createdAt = Number.isFinite(createdAtRaw) ? createdAtRaw : Date.now();
-    const lastModifiedRaw = Number(note.lastModified || note.updatedAt || createdAt || Date.now());
-    const lastModified = Number.isFinite(lastModifiedRaw) ? lastModifiedRaw : Date.now();
-    const syncedAtRaw = Number(note.syncedAt || 0);
-    const isCloudSynced = typeof note.isCloudSynced === 'boolean' ? note.isCloudSynced : true;
-    const versionRaw = Number.parseInt(note.version, 10);
-    return {
+    return normalizeNoteEntry({
       ...note,
       folderId: normalizedFolderId,
-      createdAt,
-      lastModified,
-      updatedAt: Number(note.updatedAt || lastModified) || lastModified,
-      isCloudSynced,
-      syncStatus: typeof note.syncStatus === 'string' ? note.syncStatus : (isCloudSynced ? 'synced' : 'pending'),
-      syncedAt: Number.isFinite(syncedAtRaw) && syncedAtRaw > 0 ? syncedAtRaw : null,
-      version: Number.isFinite(versionRaw) && versionRaw > 0 ? versionRaw : 1,
-      deletedAt: note.deletedAt ? Number(note.deletedAt) : null,
-    };
+    });
   });
   writeLocalStateValue(notesStateKey, notesData);
   return notesData;
@@ -355,6 +393,7 @@ function addRecordingEntry({ transcript = '', route = {}, stats = {} } = {}, {
   recordingsData,
   settings,
   hasStoredAuthJwt,
+  getActiveAccountId = () => '',
   persistRecordingsData,
 } = {}) {
   const createdAt = Date.now();
@@ -362,7 +401,8 @@ function addRecordingEntry({ transcript = '', route = {}, stats = {} } = {}, {
   const nextNumber = recordingsData.recordings.length + 1;
   const isAuthenticated = hasStoredAuthJwt();
   const isStrictPrivacy = settings?.syncSettings?.strictPrivacyMode === true;
-  const shouldCloudSync = isAuthenticated && !isStrictPrivacy;
+  const syncAccountId = String(getActiveAccountId() || '').trim();
+  const shouldCloudSync = isAuthenticated && Boolean(syncAccountId) && !isStrictPrivacy;
 
   const entry = normalizeRecordingEntry({
     id: crypto.randomUUID(),
@@ -377,6 +417,11 @@ function addRecordingEntry({ transcript = '', route = {}, stats = {} } = {}, {
     version: 1,
     isCloudSynced: shouldCloudSync,
     syncStatus: shouldCloudSync ? 'pending' : 'synced',
+    cloudPolicy: shouldCloudSync ? 'enabled' : 'paused',
+    cloudState: shouldCloudSync ? 'pending' : 'local-only',
+    syncAccountId: shouldCloudSync ? syncAccountId : '',
+    cloudRemoteId: '',
+    localRevision: 1,
   });
   recordingsData.recordings.push(entry);
   persistRecordingsData();
@@ -404,6 +449,7 @@ function updateRecordingTranscript(recordingId, transcript, {
     updatedAt,
     syncStatus: current.isCloudSynced ? 'pending' : current.syncStatus,
     version: (Number.parseInt(current.version, 10) || 1) + 1,
+    localRevision: (Number.parseInt(current.localRevision, 10) || 1) + 1,
   });
   recordingsData.recordings[index] = updated;
   persistRecordingsData();
@@ -443,12 +489,18 @@ function updateRecordingMetadata(recordingId, updates = {}, {
 
   const updated = normalizeRecordingEntry({
     ...current,
+    ...Object.fromEntries(
+      ['cloudPolicy', 'cloudState', 'syncAccountId', 'cloudRemoteId']
+        .filter((field) => Object.prototype.hasOwnProperty.call(updates, field))
+        .map((field) => [field, updates[field]]),
+    ),
     title: nextTitle,
     isCloudSynced: nextIsCloudSynced,
     syncStatus: nextIsCloudSynced ? 'pending' : 'synced',
     folderId: nextFolderId,
     updatedAt,
     version: (Number.parseInt(current.version, 10) || 1) + 1,
+    localRevision: (Number.parseInt(current.localRevision, 10) || 1) + 1,
   });
   recordingsData.recordings[index] = updated;
   persistRecordingsData();
@@ -473,6 +525,7 @@ function updateRecordingSummary(recordingId, summaryText, {
     updatedAt,
     syncStatus: current.isCloudSynced ? 'pending' : current.syncStatus,
     version: (Number.parseInt(current.version, 10) || 1) + 1,
+    localRevision: (Number.parseInt(current.localRevision, 10) || 1) + 1,
   });
   recordingsData.recordings[index] = updated;
   persistRecordingsData();
@@ -485,15 +538,10 @@ function deleteRecording(recordingId, {
   addPendingDelete,
   persistNotesData,
   persistRecordingsData,
+  persistDomainBatch,
 } = {}) {
   const existing = recordingsData.recordings.find((item) => item.id === recordingId);
-  if (existing && existing.isCloudSynced) {
-    addPendingDelete('recordings', {
-      id: existing.id,
-      updatedAt: Date.now(),
-      version: (Number.parseInt(existing.version, 10) || 1) + 1,
-    });
-  }
+  const deletedAt = Date.now();
   const beforeCount = recordingsData.recordings.length;
   recordingsData.recordings = recordingsData.recordings.filter((item) => item.id !== recordingId);
   if (recordingsData.recordings.length === beforeCount) {
@@ -513,10 +561,23 @@ function deleteRecording(recordingId, {
       version: normalized.isCloudSynced
         ? (Number.parseInt(normalized.version, 10) || 1) + 1
         : (Number.parseInt(normalized.version, 10) || 1),
+      localRevision: (Number.parseInt(normalized.localRevision, 10) || 1) + 1,
     });
   });
-  persistNotesData();
-  persistRecordingsData();
+  if (typeof persistDomainBatch === 'function') {
+    persistDomainBatch({
+      cloudDeletions: existing
+        ? [{ entityType: 'recordings', item: existing, deletedAt }]
+        : [],
+    });
+  } else {
+    persistNotesData();
+    persistRecordingsData({
+      cloudDeletions: existing
+        ? [{ entityType: 'recordings', item: existing, deletedAt }]
+        : [],
+    });
+  }
   return true;
 }
 
@@ -525,9 +586,11 @@ function createLinkedNoteFromRecording(recordingId, {
   notesData,
   hasStoredAuthJwt,
   isStrictPrivacyModeEnabled,
+  getActiveAccountId = () => '',
   getDefaultStickyNoteColorId,
   persistNotesData,
   persistRecordingsData,
+  persistDomainBatch,
 } = {}) {
   const recordingIndex = recordingsData.recordings.findIndex((entry) => entry.id === recordingId);
   if (recordingIndex < 0) {
@@ -546,7 +609,8 @@ function createLinkedNoteFromRecording(recordingId, {
   }
   const now = Date.now();
   const isAuthenticated = hasStoredAuthJwt();
-  const shouldCloudSync = isAuthenticated && !isStrictPrivacyModeEnabled();
+  const syncAccountId = String(getActiveAccountId() || '').trim();
+  const shouldCloudSync = isAuthenticated && Boolean(syncAccountId) && !isStrictPrivacyModeEnabled();
   const note = normalizeNoteEntry({
     id: crypto.randomUUID(),
     title: recording.title || 'Recording note',
@@ -558,6 +622,12 @@ function createLinkedNoteFromRecording(recordingId, {
     updatedAt: now,
     version: 1,
     isCloudSynced: shouldCloudSync,
+    syncStatus: shouldCloudSync ? 'pending' : 'synced',
+    cloudPolicy: shouldCloudSync ? 'enabled' : 'paused',
+    cloudState: shouldCloudSync ? 'pending' : 'local-only',
+    syncAccountId: shouldCloudSync ? syncAccountId : '',
+    cloudRemoteId: '',
+    localRevision: 1,
     sourceRecordingIds: [recording.id],
   });
 
@@ -567,12 +637,13 @@ function createLinkedNoteFromRecording(recordingId, {
     updatedAt: now,
     syncStatus: recording.isCloudSynced ? 'pending' : recording.syncStatus,
     version: (Number.parseInt(recording.version, 10) || 1) + 1,
+    localRevision: (Number.parseInt(recording.localRevision, 10) || 1) + 1,
   });
 
   notesData.notes.push(note);
   recordingsData.recordings[recordingIndex] = updatedRecording;
-  persistNotesData();
-  persistRecordingsData();
+  if (typeof persistDomainBatch === 'function') persistDomainBatch();
+  else { persistNotesData(); persistRecordingsData(); }
   return {
     note,
     recording: updatedRecording,
@@ -584,6 +655,7 @@ function linkRecordingToNote(recordingId, noteId, {
   notesData,
   persistNotesData,
   persistRecordingsData,
+  persistDomainBatch,
 } = {}) {
   const recordingIndex = recordingsData.recordings.findIndex((entry) => entry.id === recordingId);
   const noteIndex = notesData.notes.findIndex((entry) => entry.id === noteId);
@@ -609,6 +681,7 @@ function linkRecordingToNote(recordingId, noteId, {
         version: previousNote.isCloudSynced
           ? (Number.parseInt(previousNote.version, 10) || 1) + 1
           : (Number.parseInt(previousNote.version, 10) || 1),
+        localRevision: (Number.parseInt(previousNote.localRevision, 10) || 1) + 1,
       });
     }
   }
@@ -621,6 +694,7 @@ function linkRecordingToNote(recordingId, noteId, {
     version: note.isCloudSynced
       ? (Number.parseInt(note.version, 10) || 1) + 1
       : (Number.parseInt(note.version, 10) || 1),
+    localRevision: (Number.parseInt(note.localRevision, 10) || 1) + 1,
   });
   const updatedRecording = normalizeRecordingEntry({
     ...recording,
@@ -628,12 +702,13 @@ function linkRecordingToNote(recordingId, noteId, {
     updatedAt: now,
     syncStatus: recording.isCloudSynced ? 'pending' : recording.syncStatus,
     version: (Number.parseInt(recording.version, 10) || 1) + 1,
+    localRevision: (Number.parseInt(recording.localRevision, 10) || 1) + 1,
   });
 
   notesData.notes[noteIndex] = updatedNote;
   recordingsData.recordings[recordingIndex] = updatedRecording;
-  persistNotesData();
-  persistRecordingsData();
+  if (typeof persistDomainBatch === 'function') persistDomainBatch();
+  else { persistNotesData(); persistRecordingsData(); }
   return {
     note: updatedNote,
     recording: updatedRecording,
@@ -645,6 +720,7 @@ function unlinkRecordingFromNote(recordingId, {
   notesData,
   persistNotesData,
   persistRecordingsData,
+  persistDomainBatch,
 } = {}) {
   const recordingIndex = recordingsData.recordings.findIndex((entry) => entry.id === recordingId);
   if (recordingIndex < 0) {
@@ -668,6 +744,7 @@ function unlinkRecordingFromNote(recordingId, {
         version: note.isCloudSynced
           ? (Number.parseInt(note.version, 10) || 1) + 1
           : (Number.parseInt(note.version, 10) || 1),
+        localRevision: (Number.parseInt(note.localRevision, 10) || 1) + 1,
       });
       notesData.notes[noteIndex] = updatedNote;
     }
@@ -679,11 +756,12 @@ function unlinkRecordingFromNote(recordingId, {
     updatedAt: now,
     syncStatus: recording.isCloudSynced ? 'pending' : recording.syncStatus,
     version: (Number.parseInt(recording.version, 10) || 1) + 1,
+    localRevision: (Number.parseInt(recording.localRevision, 10) || 1) + 1,
   });
 
   recordingsData.recordings[recordingIndex] = updatedRecording;
-  persistNotesData();
-  persistRecordingsData();
+  if (typeof persistDomainBatch === 'function') persistDomainBatch();
+  else { persistNotesData(); persistRecordingsData(); }
   return {
     note: updatedNote,
     recording: updatedRecording,
@@ -698,12 +776,15 @@ function createDomainDataController({
   recordingsStateKey,
   getDashboardWindow = () => null,
   hasStoredAuthJwt = () => false,
+  getActiveAccountId = () => '',
   rebuildTrayMenuIfReady = () => {},
   scheduleSyncRun = () => {},
   getSettings = () => ({}),
   addPendingDelete = () => {},
   isStrictPrivacyModeEnabled = () => false,
   getDefaultStickyNoteColorId = () => 'yellow',
+  cloudSyncStore = null,
+  runLocalStateTransaction = null,
 } = {}) {
   const notesData = loadNotesData({
     readLocalStateValue,
@@ -740,7 +821,17 @@ function createDomainDataController({
     const shouldScheduleSync = options.triggerSync !== false;
     chatsData.chats = (Array.isArray(chatsData.chats) ? chatsData.chats : [])
       .map((entry) => normalizeChatForCurrentFolders(entry));
-    writeLocalStateValue(chatsStateKey, chatsData);
+    persistDomainMutation({
+      runTransaction: runLocalStateTransaction,
+      writeState: writeLocalStateValue,
+      stateKey: chatsStateKey,
+      stateValue: chatsData,
+      cloudSyncStore,
+      accountId: getActiveAccountId(),
+      collections: { chats: chatsData.chats },
+      deletions: options.cloudDeletions,
+      queueCloud: shouldScheduleSync,
+    });
     broadcastChatsUpdate();
     rebuildTrayMenuIfReady();
     if (shouldScheduleSync) {
@@ -766,7 +857,20 @@ function createDomainDataController({
       ...note,
       folderId: normalizeNoteFolderId(note.folderId, availableFolderIds),
     }));
-    writeLocalStateValue(notesStateKey, notesData);
+    persistDomainMutation({
+      runTransaction: runLocalStateTransaction,
+      writeState: writeLocalStateValue,
+      stateKey: notesStateKey,
+      stateValue: notesData,
+      cloudSyncStore,
+      accountId: getActiveAccountId(),
+      collections: {
+        folders: notesData.folders,
+        notes: notesData.notes,
+      },
+      deletions: options.cloudDeletions,
+      queueCloud: shouldScheduleSync,
+    });
     broadcastNotesUpdate();
     rebuildTrayMenuIfReady();
     if (shouldScheduleSync) {
@@ -789,7 +893,17 @@ function createDomainDataController({
 
   function persistRecordingsData(options = {}) {
     const shouldScheduleSync = options.triggerSync !== false;
-    writeLocalStateValue(recordingsStateKey, recordingsData);
+    persistDomainMutation({
+      runTransaction: runLocalStateTransaction,
+      writeState: writeLocalStateValue,
+      stateKey: recordingsStateKey,
+      stateValue: recordingsData,
+      cloudSyncStore,
+      accountId: getActiveAccountId(),
+      collections: { recordings: recordingsData.recordings },
+      deletions: options.cloudDeletions,
+      queueCloud: shouldScheduleSync,
+    });
     broadcastRecordingsUpdate();
     rebuildTrayMenuIfReady();
     if (shouldScheduleSync) {
@@ -797,11 +911,63 @@ function createDomainDataController({
     }
   }
 
+  function persistDomainBatch(options = {}) {
+    const shouldScheduleSync = options.triggerSync !== false;
+    notesData.folders = normalizeFolderList(notesData.folders);
+    const availableFolderIds = new Set(notesData.folders.map((folder) => folder.id));
+    notesData.notes = notesData.notes.map((note) => normalizeNoteEntry({
+      ...note,
+      folderId: normalizeNoteFolderId(note.folderId, availableFolderIds),
+    }));
+    chatsData.chats = (Array.isArray(chatsData.chats) ? chatsData.chats : [])
+      .map((entry) => normalizeChatForCurrentFolders(entry));
+    persistDomainMutationBatch({
+      runTransaction: runLocalStateTransaction,
+      writeState: writeLocalStateValue,
+      states: [
+        { key: notesStateKey, value: notesData },
+        { key: recordingsStateKey, value: recordingsData },
+        { key: chatsStateKey, value: chatsData },
+      ],
+      cloudSyncStore,
+      accountId: getActiveAccountId(),
+      collections: {
+        folders: notesData.folders,
+        notes: notesData.notes,
+        recordings: recordingsData.recordings,
+        transcripts: recordingsData.recordings.map((recording) => ({
+          id: recording.transcriptId || recording.id,
+          transcriptId: recording.transcriptId || recording.id,
+          recordingId: recording.id,
+          transcript: recording.transcript || '',
+          version: recording.version,
+          updatedAt: recording.updatedAt,
+          localRevision: recording.localRevision,
+          isCloudSynced: recording.isCloudSynced,
+          cloudPolicy: recording.cloudPolicy,
+          cloudState: recording.cloudState,
+          syncStatus: recording.syncStatus,
+          syncAccountId: recording.syncAccountId,
+          cloudRemoteId: recording.cloudRemoteId,
+        })),
+        chats: chatsData.chats,
+      },
+      deletions: options.cloudDeletions,
+      queueCloud: shouldScheduleSync,
+    });
+    broadcastNotesUpdate();
+    broadcastRecordingsUpdate();
+    broadcastChatsUpdate();
+    rebuildTrayMenuIfReady();
+    if (shouldScheduleSync) scheduleSyncRun();
+  }
+
   function addRecordingEntryForController({ transcript = '', route = {}, stats = {} } = {}) {
     return addRecordingEntry({ transcript, route, stats }, {
       recordingsData,
       settings: getSettings(),
       hasStoredAuthJwt,
+      getActiveAccountId,
       persistRecordingsData,
     });
   }
@@ -835,6 +1001,7 @@ function createDomainDataController({
       addPendingDelete,
       persistNotesData,
       persistRecordingsData,
+      persistDomainBatch,
     });
   }
 
@@ -843,10 +1010,12 @@ function createDomainDataController({
       recordingsData,
       notesData,
       hasStoredAuthJwt,
+      getActiveAccountId,
       isStrictPrivacyModeEnabled,
       getDefaultStickyNoteColorId,
       persistNotesData,
       persistRecordingsData,
+      persistDomainBatch,
     });
   }
 
@@ -856,6 +1025,7 @@ function createDomainDataController({
       notesData,
       persistNotesData,
       persistRecordingsData,
+      persistDomainBatch,
     });
   }
 
@@ -865,6 +1035,7 @@ function createDomainDataController({
       notesData,
       persistNotesData,
       persistRecordingsData,
+      persistDomainBatch,
     });
   }
 
@@ -883,6 +1054,7 @@ function createDomainDataController({
     normalizeChatEntry: normalizeChatForCurrentFolders,
     persistChatsData,
     persistNotesData,
+    persistDomainBatch,
     persistRecordingsData,
     unlinkRecordingFromNote: unlinkRecordingFromNoteForController,
     updateRecordingMetadata: updateRecordingMetadataForController,
@@ -905,6 +1077,7 @@ module.exports = {
   loadNotesData,
   loadRecordingsData,
   normalizeChatEntry,
+  normalizeCloudMetadata,
   normalizeFolderEntry,
   normalizeFolderList,
   normalizeNoteEntry,

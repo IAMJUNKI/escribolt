@@ -21,6 +21,8 @@ import { SlashHighlightExtension, slashHighlightPluginKey } from '../extensions/
 import { CollapsedHeadingSectionsExtension, collapsedHeadingSectionsPluginKey } from '../extensions/CollapsedHeadingSectionsExtension';
 import { MathInline, MathBlock } from '../extensions/MathExtensions';
 import 'katex/dist/katex.min.css';
+import { openExternal } from '../electronBridge';
+import { getSafeExternalUrl } from '../security/urlPolicy';
 
 /* ────────────────────────────────────────────────
  *  Types
@@ -467,15 +469,11 @@ const TOOLS: ToolDef[] = [
 ];
 
 function isSafeLinkHref(href: string): boolean {
-    const trimmed = String(href || '').trim();
-    return Boolean(trimmed) && !/^(javascript|data|vbscript):/i.test(trimmed);
+    return Boolean(getSafeExternalUrl(href, { allowBareHostname: true }));
 }
 
 function normalizeLinkHrefForOpen(href: string): string {
-    const trimmed = String(href || '').trim();
-    if (!trimmed || /^(javascript|data|vbscript):/i.test(trimmed)) return '';
-    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return trimmed;
-    return `https://${trimmed.replace(/\s+/g, '')}`;
+    return getSafeExternalUrl(href, { allowBareHostname: true });
 }
 
 /* ────────────────────────────────────────────────
@@ -763,17 +761,12 @@ export default function MarkdownEditor({
         const target = event.target as HTMLElement | null;
         const anchor = target?.closest('a[href]') as HTMLAnchorElement | null;
         if (!anchor) return;
+        event.preventDefault();
+        event.stopPropagation();
         const href = anchor.getAttribute('href') || '';
         const destination = normalizeLinkHrefForOpen(href);
         if (!destination) return;
-        event.preventDefault();
-        event.stopPropagation();
-        try {
-            const { shell } = window.require('electron');
-            shell.openExternal(destination);
-        } catch (error) {
-            window.open(destination, '_blank', 'noopener,noreferrer');
-        }
+        void openExternal(destination);
     };
 
     const runSlashCommand = useCallback((item: SlashCommandItem, target: SlashCommandTarget) => {

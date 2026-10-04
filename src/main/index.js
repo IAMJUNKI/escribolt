@@ -49,6 +49,8 @@ const {
 } = require('../../public/sttFallbackPolicy');
 const {
   ANTHROPIC_AGENT_MODEL,
+  APP_AUTH_REDIRECT_URI,
+  APP_PROTOCOL,
   BACKEND_BASE_URL,
   CAPABILITY_ISSUE_URL,
   DEVICE_ID_HASH_SALT,
@@ -71,10 +73,12 @@ const {
 } = require('./app/config');
 const {
   buildLoginUrl,
+  isBillingReturnDeepLink,
   createProtocolController,
   handleSecondInstanceDeepLink,
   registerAppProtocolClient,
   registerExternalNavigationHandler,
+  registerExternalUrlIpc,
 } = require('./app/protocol');
 const {
   saveNoteDataFromInput: saveNoteDataFromInputFromNotesIpc,
@@ -137,6 +141,7 @@ const {
   createAiRoutingController,
   createMainRoutingController,
   isRoutePlanLocal,
+  resolveFeatureRoute,
 } = require('./ai/routing');
 const {
   buildFallbackAskContext,
@@ -262,13 +267,19 @@ const {
   NOTES_STATE_KEY,
   RECORDINGS_STATE_KEY,
   cleanupLegacyConversationsData,
+  createScopedSqliteStateStore,
   createSqliteStateStore,
   deepClone,
   ensureLocalStateDbAvailableOrExit,
   migrateLegacyJsonStateStores,
+  openLocalStateDb,
+  quarantineLegacySyncStateValue,
   readLocalStateValue,
+  runLocalStateTransaction,
   writeLocalStateValue,
+  writeLocalStateValueOrThrow,
 } = require('./data/localStateDb');
+const { createCloudSyncStore } = require('./data/cloudSyncStore');
 const {
   LLM_PROVIDER_ENUM,
   createByokSecretStore,
@@ -316,6 +327,7 @@ const {
   extractAuthPayloadFromDeepLink,
   isJwtExpiringSoon,
 } = require('./data/authStore');
+const { createDesktopAuthFlow } = require('./data/desktopAuthFlow');
 const {
   classifySyncError,
   createSyncOperationsController,
@@ -330,6 +342,8 @@ const {
   normalizeRecordingEntry,
 } = require('./data/domainStores');
 const isDev = !app.isPackaged;
+let handleAuthDeepLink = () => false;
+let refreshSubscriptionState = async () => ({ error: 'Subscription refresh is unavailable' });
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) {
   console.error(
@@ -1016,8 +1030,24 @@ const {
 } = protocolController;
 registerOpenUrlHandler();
 registerExternalNavigationHandler(app, {
+  // Development hot reloads and the dev BrowserWindow both stay on this
+  // exact origin. Packaged windows load only the built index file.
+  allowedOrigins: isDev ? ['http://localhost:3000'] : [],
+  allowedFilePaths: isDev ? [] : [BUILD_INDEX_PATH],
+});
+registerExternalUrlIpc(ipcMain, {
   shell,
   isDev,
+  isTrustedSender: (event) => {
+    const sender = event && event.sender;
+    if (!sender) return false;
+    if (mainWindow && mainWindow.webContents === sender) return true;
+    if (dashboardWindow && dashboardWindow.webContents === sender) return true;
+    for (const window of stickyWindows.values()) {
+      if (window && !window.isDestroyed() && window.webContents === sender) return true;
+    }
+    return false;
+  },
 });
 
 const CURRENT_PRODUCT_TOUR_VERSION = 1;
@@ -1039,6 +1069,13 @@ const USER_SETTINGS_SCHEMA = createUserSettingsSchema({
   llmProviderEnum: LLM_PROVIDER_ENUM,
 });
 
+// Persistence must be available before any state store is constructed. Creating
+// stores first can populate in-memory defaults and later discard legacy data if
+// SQLite initialization failed.
+if (!ensureLocalStateDbAvailableOrExit()) {
+  throw new Error('Local SQLite initialization failed');
+}
+
 const userSettingsStore = createSqliteStateStore({
   key: 'settings',
   defaults: deepClone(DEFAULT_SETTINGS),
@@ -1054,6 +1091,8 @@ const authStore = createSqliteStateStore({
     email: '',
     displayName: '',
     plan: '',
+    accountId: '',
+    pendingDesktopLogin: null,
   },
 });
 
@@ -1069,8 +1108,11 @@ const byokSecretStore = createSqliteStateStore({
   },
 });
 
-const syncStore = createSqliteStateStore({
-  key: 'sync-state',
+quarantineLegacySyncStateValue();
+
+const syncStore = createScopedSqliteStateStore({
+  keyPrefix: 'sync-state-v2',
+  scopeId: String(authStore.get('accountId') || 'guest'),
   defaults: {
     lastPullSince: 0,
     lastPushAt: 0,
@@ -1092,8 +1134,14 @@ const syncStore = createSqliteStateStore({
       notes: { updatedAt: 0, id: '' },
       chats: { updatedAt: 0, id: '' },
     },
+    v2CapabilityCheckedAt: 0,
+    v2CapabilitySupported: false,
+    v2ProtocolVersion: 0,
+    v2InitialPullComplete: false,
+    pendingSyncConflictsV2: [],
   },
 });
+const cloudSyncStore = createCloudSyncStore({ openLocalStateDb });
 
 const sidebarPinsStore = createSqliteStateStore({
   key: 'sidebar-pins',
@@ -1171,9 +1219,15 @@ const DEFAULT_SYNC_STATE = {
     notes: { updatedAt: 0, id: '' },
     chats: { updatedAt: 0, id: '' },
   },
+  v2CapabilityCheckedAt: 0,
+  v2CapabilitySupported: false,
+  v2ProtocolVersion: 0,
+  v2InitialPullComplete: false,
+  pendingSyncConflictsV2: [],
 };
 
 migrateLegacyJsonStateStores({ userSettingsStore, authStore, syncStore });
+syncStore.setScope(String(authStore.get('accountId') || 'guest'));
 
 const proDeepgramCredentialController = createProDeepgramCredentialController({
   tempDeepgramKeyUrl: TEMP_DEEPGRAM_KEY_URL,
@@ -1203,6 +1257,7 @@ const {
   readStoredRefreshToken,
   writeAuthJwt,
   writeAuthProfile,
+  writeAuthSession,
 } = authSessionStore;
 const byokSessionStore = createByokSecretStore({
   store: byokSecretStore,
@@ -1235,20 +1290,24 @@ const {
   clearSyncTimers,
   configureSyncInterval,
   emitSyncStatus,
+  getActiveAccountId,
   getPendingSyncConflicts,
   getSyncBackoffUntil,
   getSyncInFlight,
   getSyncRerunRequested,
   getSyncState,
+  getSyncEpoch,
   persistSyncState,
   removePendingDeleteByIds,
   removePendingSyncConflict,
   removeSyncOutboxByIds,
   replacePendingSyncConflicts,
+  upsertPendingSyncConflict,
   scheduleSyncRun,
   setSyncBackoffUntil,
   setSyncInFlight,
   setSyncRerunRequested,
+  switchAccountScope,
 } = syncStateController;
 
 const requestJson = createJsonRequester({
@@ -1264,6 +1323,7 @@ const authAndBillingController = createAuthAndBillingController({
   getStoredAuthProfile,
   writeAuthJwt,
   writeAuthProfile,
+  writeAuthSession,
   readAuthJwt,
   isJwtExpiringSoon,
   clearAuthJwt,
@@ -1292,14 +1352,19 @@ const authAndBillingController = createAuthAndBillingController({
 const {
   applyCloudProcessingDefaultsForEligibleAccount,
   broadcastAuthState,
+  clearAuthSession,
   fetchCurrentUsageSummary,
-  handleAuthDeepLink,
+  refreshSubscriptionState: refreshSubscriptionStateController,
+  handleAuthDeepLink: handleLegacyAuthDeepLink,
   handleCloudTrialExhausted,
+  invalidateAuthSession,
+  getAuthEpoch,
   proRequestWithAutoRefresh,
   readAuthJwtWithAutoRefresh,
   refreshAuthToken,
   switchToLocalProcessingAfterAuthLoss,
 } = authAndBillingController;
+refreshSubscriptionState = refreshSubscriptionStateController;
 
 const aiRoutingController = createAiRoutingController({
   getSettings: () => settings,
@@ -1353,6 +1418,127 @@ if (settings.mode === 'pro' && !hasStoredAuthJwt()) {
   );
   userSettingsStore.set(settings);
 }
+
+function applyVerifiedCloudAccount(accountId, reason = 'auth-v2') {
+  switchAccountScope(accountId);
+  settings.mode = 'pro';
+  settings.aiEngine.sttProvider = 'deepgram';
+  settings.aiEngine.llmProvider = PRO_LLM_PROVIDER_ID;
+  settings.aiEngine.summaryProvider = PRO_LLM_PROVIDER_ID;
+  settings.aiEngine.llmModel = normalizeProLlmModelAlias(settings.aiEngine.llmModel);
+  settings.aiEngine.summaryModel = normalizeProLlmModelAlias(settings.aiEngine.summaryModel);
+  persistSettings();
+  broadcastAuthState();
+  configureSyncInterval();
+  scheduleSyncRun(300);
+  applyCloudProcessingDefaultsForEligibleAccount(reason).catch((error) => {
+    console.warn('[auth] Cloud defaults application failed:', error && error.message ? error.message : error);
+  });
+  createDashboardWindow();
+}
+
+const desktopAuthFlow = createDesktopAuthFlow({
+  store: authStore,
+  encryptSecretForStore,
+  decryptSecretFromStore,
+  requestJson,
+  backendBaseUrl: BACKEND_BASE_URL,
+  redirectUri: APP_AUTH_REDIRECT_URI,
+  protocol: APP_PROTOCOL,
+  getDeviceIdHash,
+  commitSession: (session, source) => {
+    invalidateAuthSession();
+    writeAuthSession(session, source);
+  },
+  onSessionCommitted: async ({ accountId }) => {
+    applyVerifiedCloudAccount(accountId, 'auth-pkce-v2');
+    try {
+      // The login response can predate a Stripe webhook. Reconcile once after
+      // the session is committed so Account & Plan reflects a just-completed
+      // checkout without trusting client-provided entitlement claims.
+      await refreshSubscriptionState();
+    } catch (error) {
+      console.warn('[billing] Subscription refresh after login failed:', error && error.message ? error.message : error);
+    }
+  },
+  logger: console,
+});
+handleAuthDeepLink = (urlString) => {
+  if (isBillingReturnDeepLink(urlString)) {
+    refreshSubscriptionState()
+      .catch((error) => {
+        console.warn('[billing] Subscription refresh after return failed:', error && error.message ? error.message : error);
+      })
+      .finally(() => {
+        revealDashboardWindow({ focus: true });
+      });
+    return true;
+  }
+  return desktopAuthFlow.handleCallback(urlString);
+};
+
+async function verifyStoredAccountIdentity() {
+  if (!hasStoredAuthJwt()) {
+    switchAccountScope('');
+    return false;
+  }
+  switchAccountScope('');
+  const jwt = await readAuthJwtWithAutoRefresh();
+  if (!jwt) {
+    switchAccountScope('');
+    return false;
+  }
+  const verificationEpoch = getAuthEpoch();
+  try {
+    const result = await requestJson({
+      targetUrl: `${BACKEND_BASE_URL}/api/auth/me`,
+      method: 'GET',
+      headers: { Authorization: `Bearer ${jwt}` },
+    });
+    // Check the session immediately after the await.  A response for an
+    // account that has since logged out or been replaced must not mutate the
+    // replacement account's scope, even on an error status.
+    if (getAuthEpoch() !== verificationEpoch || readAuthJwt() !== jwt) {
+      console.warn('[auth] Discarded a stale stored-account verification response.');
+      return false;
+    }
+    if (!result || result.statusCode < 200 || result.statusCode >= 300) {
+      emitSyncStatus({
+        level: 'warning',
+        code: 'ACCOUNT_VERIFICATION_REQUIRED',
+        message: 'Cloud sync is paused until this account can be verified.',
+      });
+      switchAccountScope('');
+      return false;
+    }
+    const stored = getStoredAuthProfile();
+    const user = result.payload && result.payload.user && typeof result.payload.user === 'object'
+      ? result.payload.user
+      : (result.payload || {});
+    const accountId = String(user.accountId || user.id || '').trim();
+    if (!accountId) throw new Error('Account profile did not include a stable ID');
+    writeAuthProfile({
+      refreshToken: stored.refreshToken,
+      email: String(user.email || stored.email || ''),
+      displayName: String(user.displayName || user.name || stored.displayName || ''),
+      plan: String(user.plan || stored.plan || 'free'),
+      accountId,
+    });
+    switchAccountScope(accountId);
+    return true;
+  } catch (error) {
+    console.warn('[auth] Stored account verification failed:', error.message);
+    if (getAuthEpoch() !== verificationEpoch || readAuthJwt() !== jwt) return false;
+    switchAccountScope('');
+    return false;
+  }
+}
+
+function logoutAuthSession() {
+  clearAuthSession();
+  desktopAuthFlow.clearPendingLogin();
+  switchAccountScope('');
+}
 const sttRouter = new SttRouter({
   getSettings: () => settings,
 });
@@ -1362,18 +1548,21 @@ const llmRouter = new LlmRouter({
 
 const domainDataController = createDomainDataController({
   readLocalStateValue,
-  writeLocalStateValue,
+  writeLocalStateValue: writeLocalStateValueOrThrow,
   notesStateKey: NOTES_STATE_KEY,
   chatsStateKey: CHATS_STATE_KEY,
   recordingsStateKey: RECORDINGS_STATE_KEY,
   getDashboardWindow: () => dashboardWindow,
   hasStoredAuthJwt,
+  getActiveAccountId,
   rebuildTrayMenuIfReady,
   scheduleSyncRun: (...args) => scheduleSyncRun(...args),
   getSettings: () => settings,
   addPendingDelete,
   isStrictPrivacyModeEnabled,
   getDefaultStickyNoteColorId,
+  cloudSyncStore,
+  runLocalStateTransaction,
 });
 const {
   addRecordingEntry,
@@ -1386,6 +1575,7 @@ const {
   linkRecordingToNote,
   normalizeChatEntry,
   persistChatsData,
+  persistDomainBatch,
   persistNotesData,
   persistRecordingsData,
   unlinkRecordingFromNote,
@@ -1409,6 +1599,8 @@ const quickNoteCompletionController = createQuickNoteCompletionController({
   createStickyWindow,
   showQuickNoteCreatedNotification,
   crypto,
+  normalizeNoteEntry,
+  getActiveAccountId,
   isStrictPrivacyModeEnabled,
   getDefaultStickyNoteColorId,
 });
@@ -1455,6 +1647,7 @@ const syncOperationsController = createSyncOperationsController({
   removePendingDeleteByIds,
   removePendingSyncConflict,
   replacePendingSyncConflicts,
+  upsertPendingSyncConflict,
   getSyncBackoffUntil,
   setSyncBackoffUntil,
   emitSyncStatus,
@@ -1463,6 +1656,10 @@ const syncOperationsController = createSyncOperationsController({
   setSyncInFlight,
   getSyncRerunRequested,
   setSyncRerunRequested,
+  getSyncEpoch,
+  getActiveAccountId,
+  cloudSyncStore,
+  runLocalStateTransaction,
 });
 const {
   applyPushResultToLocalState,
@@ -1823,6 +2020,7 @@ app.whenReady().then(async () => {
     width: MAIN_WIDGET_WIDTH,
     height: MAIN_WIDGET_HEIGHT,
     selectedTheme,
+    isDev,
     startUrl: isDev
       ? 'http://localhost:3000'
       : `file://${BUILD_INDEX_PATH}`,
@@ -1838,11 +2036,11 @@ app.whenReady().then(async () => {
   createTray();
   app.setLoginItemSettings({ openAtLogin: !!settings.launchAtLogin });
 
-  consumePendingAuthDeepLink();
-  handleStartupDeepLink(process.argv);
-
   initializeAutoUpdates();
   cleanupLegacyConversationsData();
+  await verifyStoredAccountIdentity();
+  consumePendingAuthDeepLink();
+  handleStartupDeepLink(process.argv);
   configureSyncInterval();
   scheduleSyncRun(2000);
 
@@ -1926,9 +2124,11 @@ app.whenReady().then(async () => {
     requestJson,
     getAuthState,
     fetchCurrentUsageSummary,
-    clearAuthJwt,
+    refreshSubscriptionState,
+    clearAuthJwt: logoutAuthSession,
     switchToLocalProcessingAfterAuthLoss,
     broadcastAuthState,
+    beginDesktopLogin: () => desktopAuthFlow.beginLogin(),
     nativeTheme,
     getSettings: () => settings,
     getUiSettings,
@@ -2006,9 +2206,12 @@ app.whenReady().then(async () => {
     resetSyncBackoff: () => { setSyncBackoffUntil(0); },
     scheduleSyncRun,
     getPendingSyncConflicts,
+    upsertPendingSyncConflict,
     resolveSyncConflict,
     removePendingSyncConflict,
     emitSyncStatus,
+    cloudSyncStore,
+    runLocalStateTransaction,
     fetchProTemporaryDeepgramCredential,
     isDictationBusy,
     showDictationConflictBanner,
@@ -2039,6 +2242,7 @@ app.whenReady().then(async () => {
     sendRecordModeCommandToDashboard,
     dialog,
     hasStoredAuthJwt,
+    getActiveAccountId,
     transcribeImportedAudioFile,
     probeAudioDurationMs,
     getFfmpegBinaryPath: () => ffmpegBinaryPath,
@@ -2064,6 +2268,7 @@ app.whenReady().then(async () => {
     normalizeGlobalAskModelSelection,
     normalizeGlobalAskContextSelection,
     resolveGlobalAskRoute,
+    resolveFeatureRoute,
     resolveGlobalAskContextCharLimit,
     buildGlobalAskContextBundle,
     getSortedRecordings,
@@ -2092,6 +2297,7 @@ app.whenReady().then(async () => {
     isStrictPrivacyModeEnabled,
     persistNotesData,
     persistRecordingsData,
+    persistDomainBatch,
     closeStickyWindow: (noteId) => {
       const win = stickyWindows.get(noteId);
       if (win && !win.isDestroyed()) win.close();

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { Ear, FileText, Languages, Mic, X } from 'lucide-react';
 import ProcessingModeWidget from './ProcessingModeWidget';
+import { ipcRenderer, isElectronBridgeAvailable } from './electronBridge';
 import {
     findNova3MonolingualLanguageLabel,
     formatNova3LanguageBadgeCode,
@@ -196,8 +197,8 @@ const App: React.FC = () => {
     const bannerTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const setBannerVisibility = useCallback((visible: boolean, text?: string) => {
-        if (window.require) {
-            window.require('electron').ipcRenderer.send('promo-banner:intent', { visible });
+        if (isElectronBridgeAvailable()) {
+            ipcRenderer.send('promo-banner:intent', { visible });
         }
         setBannerState(prev => ({
             visible,
@@ -255,8 +256,7 @@ const App: React.FC = () => {
     }, []);
 
     const fetchWidgetSettings = useCallback((context: string) => {
-        if (!window.require) return;
-        const { ipcRenderer } = window.require('electron');
+        if (!isElectronBridgeAvailable()) return;
         ipcRenderer.invoke('get-ui-settings').then((settings: any) => {
             syncWidgetSettingsFromSnapshot(settings, context);
         }).catch((err: any) => {
@@ -265,8 +265,7 @@ const App: React.FC = () => {
     }, [syncWidgetSettingsFromSnapshot]);
 
     useEffect(() => {
-        if (!window.require) return;
-        const { ipcRenderer } = window.require('electron');
+        if (!isElectronBridgeAvailable()) return;
         if (!containerRef.current) return;
 
         const resizeObserver = new ResizeObserver((entries) => {
@@ -330,8 +329,7 @@ const App: React.FC = () => {
     };
 
     useEffect(() => {
-        if (window.require) {
-            const { ipcRenderer } = window.require('electron');
+        if (isElectronBridgeAvailable()) {
 
             const handleStartListening = (_event: any, mode?: string) => {
                 dismissBanner();
@@ -454,8 +452,8 @@ const App: React.FC = () => {
 
     // Report committed banner visibility after React updates the transparent window.
     useLayoutEffect(() => {
-        if (window.require) {
-            window.require('electron').ipcRenderer.send('promo-banner:rendered-state', {
+        if (isElectronBridgeAvailable()) {
+            ipcRenderer.send('promo-banner:rendered-state', {
                 visible: bannerState.visible,
             });
         }
@@ -468,16 +466,16 @@ const App: React.FC = () => {
     const dismissMeetingPrompt = () => {
         const key = meetingPrompt.meeting?.key || '';
         setMeetingPrompt({ visible: false, meeting: null });
-        if (window.require) {
-            window.require('electron').ipcRenderer.send('meeting-prompt:dismiss', { key });
+        if (isElectronBridgeAvailable()) {
+            ipcRenderer.send('meeting-prompt:dismiss', { key });
         }
     };
 
     const startMeetingRecording = () => {
         const key = meetingPrompt.meeting?.key || '';
         setMeetingPrompt({ visible: false, meeting: null });
-        if (window.require) {
-            window.require('electron').ipcRenderer.send('meeting-prompt:start-recording', { key });
+        if (isElectronBridgeAvailable()) {
+            ipcRenderer.send('meeting-prompt:start-recording', { key });
         }
     };
 
@@ -791,8 +789,7 @@ const App: React.FC = () => {
 
         e.preventDefault();
 
-        if (window.require) {
-            const { ipcRenderer } = window.require('electron');
+        if (isElectronBridgeAvailable()) {
             
             const initialWinX = window.screenX;
             const initialWinY = window.screenY;
@@ -854,13 +851,13 @@ const App: React.FC = () => {
                     pointerEvents: isRecordListening ? 'auto' : 'none',
                 }}
                 onMouseEnter={() => {
-                    if (window.require) {
-                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
+                    if (isElectronBridgeAvailable()) {
+                        ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
                     }
                 }}
                 onMouseLeave={() => {
-                    if (window.require) {
-                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
+                    if (isElectronBridgeAvailable()) {
+                        ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
                     }
                 }}
             >
@@ -876,13 +873,13 @@ const App: React.FC = () => {
                     pointerEvents: shouldShowMeetingPrompt ? 'auto' : 'none',
                 }}
                 onMouseEnter={() => {
-                    if (window.require) {
-                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
+                    if (isElectronBridgeAvailable()) {
+                        ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
                     }
                 }}
                 onMouseLeave={() => {
-                    if (window.require) {
-                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
+                    if (isElectronBridgeAvailable()) {
+                        ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
                     }
                 }}
             >
@@ -948,13 +945,13 @@ const App: React.FC = () => {
                     pointerEvents: bannerState.visible ? 'auto' : 'none',
                 }}
                 onMouseEnter={() => {
-                    if (window.require) {
-                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
+                    if (isElectronBridgeAvailable()) {
+                        ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
                     }
                 }}
                 onMouseLeave={() => {
-                    if (window.require) {
-                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
+                    if (isElectronBridgeAvailable()) {
+                        ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
                     }
                 }}
             >
@@ -1002,13 +999,13 @@ const App: React.FC = () => {
                 className="flex flex-col items-center overflow-visible w-[280px] h-max cursor-default absolute bottom-2 left-[250px] -translate-x-1/2"
                 onMouseDown={handleDragMouseDown}
                 onMouseEnter={() => {
-                    if (window.require) {
-                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
+                    if (isElectronBridgeAvailable()) {
+                        ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
                     }
                 }}
                 onMouseLeave={() => {
-                    if (window.require) {
-                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
+                    if (isElectronBridgeAvailable()) {
+                        ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
                     }
                 }}
             >
@@ -1022,27 +1019,27 @@ const App: React.FC = () => {
                                 style={{ right: 'calc(100% + 12px)' }}
                                 onMouseEnter={() => {
                                     setIsLanguageBadgeHovering(true);
-                                    if (window.require) {
-                                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
+                                    if (isElectronBridgeAvailable()) {
+                                        ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
                                     }
                                 }}
                                 onMouseMove={() => setIsLanguageBadgeHovering(true)}
                                 onMouseLeave={() => {
                                     setIsLanguageBadgeHovering(false);
-                                    if (window.require) {
-                                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
+                                    if (isElectronBridgeAvailable()) {
+                                        ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
                                     }
                                 }}
                                 onPointerEnter={() => {
                                     setIsLanguageBadgeHovering(true);
-                                    if (window.require) {
-                                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
+                                    if (isElectronBridgeAvailable()) {
+                                        ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
                                     }
                                 }}
                                 onPointerLeave={() => {
                                     setIsLanguageBadgeHovering(false);
-                                    if (window.require) {
-                                        window.require('electron').ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
+                                    if (isElectronBridgeAvailable()) {
+                                        ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
                                     }
                                 }}
                             >
@@ -1109,8 +1106,7 @@ const App: React.FC = () => {
                                 className="flex items-center justify-center w-7 h-7 rounded-full shrink-0 no-drag hover:bg-red-500/20 active:scale-95 transition-all"
                                 onClick={(e) => {
                                     e.stopPropagation();
-                                    if (isRecordListening && window.require) {
-                                        const { ipcRenderer } = window.require('electron');
+                                    if (isRecordListening && isElectronBridgeAvailable()) {
                                         ipcRenderer.send('record-widget:stop-recording');
                                     }
                                 }}

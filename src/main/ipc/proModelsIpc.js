@@ -21,6 +21,10 @@ function registerProModelsIpc({
   providerId,
   defaultModelAlias,
   models,
+  resolveFeatureRoute,
+  getSettings = () => ({}),
+  getAuthState = () => ({}),
+  listByokKeyStatus = () => ({}),
 } = {}) {
   ipcMain.removeHandler('pro:get-model-options');
   ipcMain.handle('pro:get-model-options', () => getProModelOptions({
@@ -28,6 +32,20 @@ function registerProModelsIpc({
     defaultModelAlias,
     models,
   }));
+
+  ipcMain.removeHandler('routing:v2:resolve');
+  ipcMain.handle('routing:v2:resolve', (_event, payload = {}) => {
+    const feature = ['chat', 'chat-title', 'summary', 'dictation'].includes(payload.feature)
+      ? payload.feature
+      : 'chat';
+    return resolveFeatureRoute({
+      feature,
+      settings: getSettings(),
+      authState: getAuthState(),
+      keyStatus: listByokKeyStatus(),
+      explicitSelection: payload.explicitSelection || null,
+    });
+  });
 }
 
 module.exports = {

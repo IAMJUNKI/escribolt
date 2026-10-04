@@ -7,6 +7,7 @@ import {
     useProcessingSettings,
 } from '../components/SettingsWorkflowControls';
 import Modal from '../components/Modal';
+import { ipcRenderer, isElectronBridgeAvailable } from '../electronBridge';
 import {
     RECORDING_SUMMARY_LANGUAGE_OPTIONS,
     normalizeRecordingSummaryLanguageCode,
@@ -46,8 +47,7 @@ export default function SettingsRecordingsPage({
         setMeetingPromptRequesting(true);
         setMeetingPromptPermissionMessage('');
         try {
-            const ipcRenderer = (window as any).require?.('electron')?.ipcRenderer;
-            const result = ipcRenderer
+            const result = isElectronBridgeAvailable()
                 ? await ipcRenderer.invoke('meeting-prompt:request-permissions')
                 : { canEnable: true, status: 'success' };
 
@@ -74,8 +74,7 @@ export default function SettingsRecordingsPage({
 
     const openMeetingPromptPermissionSettings = React.useCallback(async () => {
         try {
-            const ipcRenderer = (window as any).require?.('electron')?.ipcRenderer;
-            if (ipcRenderer) {
+            if (isElectronBridgeAvailable()) {
                 await ipcRenderer.invoke('meeting-prompt:open-permission-settings');
             }
         } catch (error) {

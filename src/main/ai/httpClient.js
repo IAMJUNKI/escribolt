@@ -5,7 +5,7 @@ function createJsonRequester({
   getDeviceIdHash = () => '',
   onTrialExhausted = () => {},
 } = {}) {
-  return function requestJson({ targetUrl, method = 'GET', headers = {}, body = null }) {
+  return function requestJson({ targetUrl, method = 'GET', headers = {}, body = null, signal = null, timeoutMs = 30_000 }) {
     return new Promise((resolve, reject) => {
       let parsed;
       try {
@@ -15,6 +15,16 @@ function createJsonRequester({
         return;
       }
 
+      if (!['https:', 'http:'].includes(parsed.protocol)) {
+        reject(new Error(`Unsupported URL protocol: ${parsed.protocol}`));
+        return;
+      }
+      if (signal && signal.aborted) {
+        const error = new Error('Request aborted');
+        error.name = 'AbortError';
+        reject(error);
+        return;
+      }
       const transport = parsed.protocol === 'https:' ? https : http;
       const hasBody = body !== null && body !== undefined;
       let requestBody = null;
@@ -37,6 +47,21 @@ function createJsonRequester({
       if (deviceIdHash && !normalizedHeaders['X-Device-Id-Hash'] && !normalizedHeaders['x-device-id-hash']) {
         normalizedHeaders['X-Device-Id-Hash'] = deviceIdHash;
       }
+
+      let settled = false;
+      let abortListener = null;
+      const finishResolve = (value) => {
+        if (settled) return;
+        settled = true;
+        if (signal && abortListener) signal.removeEventListener('abort', abortListener);
+        resolve(value);
+      };
+      const finishReject = (error) => {
+        if (settled) return;
+        settled = true;
+        if (signal && abortListener) signal.removeEventListener('abort', abortListener);
+        reject(error);
+      };
 
       const req = transport.request({
         protocol: parsed.protocol,
@@ -62,7 +87,7 @@ function createJsonRequester({
               payload = { raw };
             }
           }
-          resolve({
+          finishResolve({
             statusCode: res.statusCode || 0,
             payload,
             headers: res.headers || {},
@@ -74,7 +99,18 @@ function createJsonRequester({
         });
       });
 
-      req.on('error', (err) => reject(err));
+      req.setTimeout(Math.max(1_000, Number(timeoutMs) || 30_000), () => {
+        const error = new Error('Request timed out');
+        error.code = 'ETIMEDOUT';
+        req.destroy(error);
+      });
+      abortListener = () => {
+        const error = new Error('Request aborted');
+        error.name = 'AbortError';
+        req.destroy(error);
+      };
+      if (signal) signal.addEventListener('abort', abortListener, { once: true });
+      req.on('error', finishReject);
       if (requestBody) req.write(requestBody);
       req.end();
     });

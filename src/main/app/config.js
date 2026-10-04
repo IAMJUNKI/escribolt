@@ -23,7 +23,7 @@ function loadRootEnv() {
 loadRootEnv();
 
 const APP_PROTOCOL = process.env.ESCRIBOLT_APP_PROTOCOL || 'escribolt';
-const APP_AUTH_REDIRECT_URI = `${APP_PROTOCOL}://auth`;
+const APP_AUTH_REDIRECT_URI = `${APP_PROTOCOL}://auth/callback`;
 const BACKEND_BASE_URL = process.env.ESCRIBOLT_BACKEND_URL || 'https://api.escribolt.com';
 const TEMP_DEEPGRAM_KEY_URL = process.env.ESCRIBOLT_TEMP_DEEPGRAM_KEY_URL || `${BACKEND_BASE_URL}/api/stt/ws-token`;
 const CAPABILITY_ISSUE_URL = process.env.ESCRIBOLT_CAPABILITY_ISSUE_URL || `${BACKEND_BASE_URL}/api/capabilities/issue`;

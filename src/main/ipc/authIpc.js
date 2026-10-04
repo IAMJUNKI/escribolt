@@ -1,8 +1,20 @@
 const { BILLING_CHECKOUT_URL, BILLING_PORTAL_URL } = require('../app/config');
-const { buildBillingReturnUrl, buildLoginUrl } = require('../app/protocol');
+const {
+  buildBillingReturnUrl,
+  buildLoginUrl,
+  normalizeExternalUrl,
+} = require('../app/protocol');
 
-function openLoginFlow({ shell, getDeviceIdHash }) {
-  shell.openExternal(buildLoginUrl(getDeviceIdHash()));
+async function openLoginFlow({ shell, getDeviceIdHash, beginDesktopLogin }) {
+  const login = typeof beginDesktopLogin === 'function'
+    ? beginDesktopLogin()
+    : { url: buildLoginUrl(getDeviceIdHash()) };
+  await shell.openExternal(login.url);
+  return {
+    status: 'success',
+    transactionId: login.transactionId,
+    expiresAt: login.expiresAt,
+  };
 }
 
 async function openBillingCheckout({
@@ -26,7 +38,7 @@ async function openBillingCheckout({
         tier,
         plan,
         currency,
-        successRedirect: buildBillingReturnUrl('/billing/success', { tier, plan, currency }),
+        successRedirect: buildBillingReturnUrl('/billing/return', { includeSelection: false }),
         cancelRedirect: buildBillingReturnUrl('/billing/cancel', { tier, plan, currency }),
       },
     }));
@@ -50,8 +62,16 @@ async function openBillingCheckout({
       };
     }
 
-    await shell.openExternal(checkoutUrl);
-    return { status: 'success', url: checkoutUrl };
+    const safeCheckoutUrl = normalizeExternalUrl(checkoutUrl);
+    if (!safeCheckoutUrl) {
+      return {
+        status: 'error',
+        message: 'Checkout returned an invalid URL.',
+      };
+    }
+
+    await shell.openExternal(safeCheckoutUrl);
+    return { status: 'success', url: safeCheckoutUrl };
   } catch (error) {
     return {
       status: 'error',
@@ -61,16 +81,14 @@ async function openBillingCheckout({
 }
 
 async function openBillingPortal({
-  payload = {},
   proRequestWithAutoRefresh,
   requestJson,
   shell,
-  getDeviceIdHash,
 }) {
   try {
-    const returnUrl = typeof payload.returnUrl === 'string' && payload.returnUrl.trim()
-      ? payload.returnUrl.trim()
-      : buildLoginUrl(getDeviceIdHash());
+    // The server owns the hosted return page. Never allow a renderer-provided
+    // destination to be sent to Stripe.
+    const returnUrl = buildBillingReturnUrl('/billing/return', { includeSelection: false });
     const portalResult = await proRequestWithAutoRefresh((jwt) => requestJson({
       targetUrl: BILLING_PORTAL_URL,
       method: 'POST',
@@ -94,15 +112,16 @@ async function openBillingPortal({
     const portalUrl = portalResult.payload && typeof portalResult.payload.url === 'string'
       ? portalResult.payload.url
       : '';
-    if (!portalUrl) {
+    const safePortalUrl = normalizeExternalUrl(portalUrl);
+    if (!safePortalUrl) {
       return {
         status: 'error',
-        message: 'Billing portal response did not include URL.',
+        message: 'Billing portal returned an invalid URL.',
       };
     }
 
-    await shell.openExternal(portalUrl);
-    return { status: 'success', url: portalUrl };
+    await shell.openExternal(safePortalUrl);
+    return { status: 'success', url: safePortalUrl };
   } catch (error) {
     return {
       status: 'error',
@@ -119,13 +138,23 @@ function registerAuthIpc({
   requestJson,
   getAuthState,
   fetchCurrentUsageSummary,
+  refreshSubscriptionState,
   clearAuthJwt,
   switchToLocalProcessingAfterAuthLoss,
   broadcastAuthState,
+  beginDesktopLogin,
 }) {
   ipcMain.on('open-login-flow', () => {
-    openLoginFlow({ shell, getDeviceIdHash });
+    openLoginFlow({ shell, getDeviceIdHash, beginDesktopLogin }).catch((error) => {
+      console.error('[auth] Failed to open login flow:', error.message);
+    });
   });
+
+  ipcMain.handle('auth:start-login', async () => openLoginFlow({
+    shell,
+    getDeviceIdHash,
+    beginDesktopLogin,
+  }));
 
   ipcMain.handle('billing:open-checkout', async (_event, payload = {}) => openBillingCheckout({
     payload,
@@ -134,13 +163,19 @@ function registerAuthIpc({
     shell,
   }));
 
-  ipcMain.handle('billing:open-portal', async (_event, payload = {}) => openBillingPortal({
-    payload,
+  ipcMain.handle('billing:open-portal', async () => openBillingPortal({
     proRequestWithAutoRefresh,
     requestJson,
     shell,
-    getDeviceIdHash,
   }));
+
+  ipcMain.handle('billing:get-subscription', async () => {
+    try {
+      return await refreshSubscriptionState();
+    } catch (e) {
+      return { error: e.message || 'Subscription request failed' };
+    }
+  });
 
   ipcMain.handle('get-auth-state', () => getAuthState());
 

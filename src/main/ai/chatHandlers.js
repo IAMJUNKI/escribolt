@@ -1,4 +1,5 @@
 const http = require('http');
+const { randomUUID } = require('crypto');
 
 function compressChatHistory(messages) {
   if (!Array.isArray(messages)) return '';
@@ -268,7 +269,83 @@ function registerChatStreamIpc({
   httpModule = http,
   logger = console,
 } = {}) {
-  ipcMain.on('chat:send', (event, { prompt, chatHistory, modelOverride, providerOverride, contextSelection, chatId }) => {
+  const correlatedRuns = new Map();
+  const terminalRunRetentionMs = 5 * 60 * 1000;
+
+  const sendToRunRenderer = (run, payload) => {
+    const sender = run.sender;
+    if (!sender || (typeof sender.isDestroyed === 'function' && sender.isDestroyed())) return;
+    sender.send('chat:v2:event', payload);
+  };
+
+  const snapshotRun = (run) => ({
+    version: 2,
+    requestId: run.requestId,
+    chatId: run.chatId,
+    assistantMessageId: run.assistantMessageId,
+    sequence: run.sequence,
+    status: run.status,
+    assistantContent: run.assistantContent,
+    progressSteps: run.progressSteps,
+    clientMessages: run.clientMessages,
+    contextOptionIds: run.contextOptionIds,
+    isNewChat: run.isNewChat,
+    initialTitle: run.initialTitle,
+    error: run.error || '',
+  });
+
+  const scheduleRunExpiry = (run) => {
+    if (run.expiryTimer) clearTimeout(run.expiryTimer);
+    run.expiryTimer = setTimeout(() => {
+      if (correlatedRuns.get(run.requestId) === run) {
+        correlatedRuns.delete(run.requestId);
+      }
+    }, terminalRunRetentionMs);
+    if (typeof run.expiryTimer.unref === 'function') run.expiryTimer.unref();
+  };
+
+  const emitRunEvent = (run, type, detail = {}) => {
+    if (run.terminal) return;
+    run.sequence += 1;
+    if (type === 'progress') {
+      const step = String(detail.step || '').trim();
+      const message = String(detail.message || '').trim();
+      if (step && message) {
+        const next = [...run.progressSteps];
+        const existingIndex = next.findIndex((entry) => entry.step === step);
+        if (existingIndex >= 0) next[existingIndex] = { step, message };
+        else next.push({ step, message });
+        run.progressSteps = next;
+      }
+    } else if (type === 'delta') {
+      run.assistantContent += String(detail.text || '');
+    } else if (type === 'completed' || type === 'failed' || type === 'cancelled') {
+      run.terminal = true;
+      run.status = type;
+      run.error = type === 'failed' ? String(detail.message || 'Chat request failed.') : '';
+      scheduleRunExpiry(run);
+    }
+
+    sendToRunRenderer(run, {
+      version: 2,
+      requestId: run.requestId,
+      chatId: run.chatId,
+      assistantMessageId: run.assistantMessageId,
+      sequence: run.sequence,
+      type,
+      ...detail,
+    });
+  };
+
+  const handleChatSend = (event, input = {}, streamOptions = {}) => {
+    const {
+      prompt,
+      chatHistory,
+      modelOverride,
+      providerOverride,
+      contextSelection,
+      chatId,
+    } = input;
     (async () => {
       try {
         const notesData = getNotesData();
@@ -520,6 +597,10 @@ function registerChatStreamIpc({
           });
         });
 
+        if (typeof streamOptions.onRequest === 'function') {
+          streamOptions.onRequest(req);
+        }
+
         req.on('error', (err) => {
           event.sender.send('chat:error', `FastAPI connection error: ${err.message}`);
         });
@@ -530,6 +611,111 @@ function registerChatStreamIpc({
         event.sender.send('chat:error', `Failed to initialize chat stream: ${error.message}`);
       }
     })();
+  };
+
+  ipcMain.on('chat:send', handleChatSend);
+
+  if (typeof ipcMain.removeHandler === 'function') {
+    ipcMain.removeHandler('chat:v2:start');
+    ipcMain.removeHandler('chat:v2:cancel');
+    ipcMain.removeHandler('chat:v2:active');
+    ipcMain.removeHandler('chat:v2:acknowledge');
+  }
+
+  ipcMain.handle('chat:v2:start', (event, input = {}) => {
+    const prompt = String(input.prompt || '').trim();
+    const chatId = String(input.chatId || '').trim();
+    const requestedId = String(input.requestId || '').trim();
+    const requestId = requestedId || randomUUID();
+    const assistantMessageId = String(input.assistantMessageId || '').trim() || `a-${requestId}`;
+
+    if (!prompt || !chatId) {
+      return { accepted: false, error: 'A prompt and persistent chat ID are required.' };
+    }
+    if (correlatedRuns.has(requestId)) {
+      return { accepted: false, error: 'That chat request is already running.' };
+    }
+
+    const run = {
+      requestId,
+      chatId,
+      assistantMessageId,
+      sender: event.sender,
+      request: null,
+      sequence: 0,
+      status: 'running',
+      terminal: false,
+      assistantContent: '',
+      progressSteps: [],
+      clientMessages: Array.isArray(input.clientMessages) ? input.clientMessages : [],
+      contextOptionIds: Array.isArray(input.contextOptionIds) ? input.contextOptionIds : [],
+      isNewChat: input.isNewChat === true,
+      initialTitle: typeof input.initialTitle === 'string' ? input.initialTitle : '',
+      error: '',
+      expiryTimer: null,
+    };
+    correlatedRuns.set(requestId, run);
+
+    const proxyEvent = {
+      sender: {
+        send(channel, detail) {
+          if (channel === 'chat:progress') {
+            emitRunEvent(run, 'progress', detail || {});
+          } else if (channel === 'chat:chunk') {
+            emitRunEvent(run, 'delta', { text: String(detail || '') });
+          } else if (channel === 'chat:done') {
+            emitRunEvent(run, 'completed');
+          } else if (channel === 'chat:error') {
+            emitRunEvent(run, run.cancelRequested ? 'cancelled' : 'failed', {
+              message: String(detail || 'Chat request failed.'),
+            });
+          }
+        },
+      },
+    };
+
+    setImmediate(() => {
+      handleChatSend(proxyEvent, input, {
+        onRequest: (request) => {
+          run.request = request;
+          if (run.cancelRequested && typeof request.destroy === 'function') {
+            request.destroy();
+          }
+        },
+      });
+    });
+
+    return { accepted: true, requestId, chatId, assistantMessageId };
+  });
+
+  ipcMain.handle('chat:v2:cancel', (_event, input = {}) => {
+    const requestId = String(input.requestId || '').trim();
+    const run = correlatedRuns.get(requestId);
+    if (!run || run.terminal) return { cancelled: false };
+    run.cancelRequested = true;
+    emitRunEvent(run, 'cancelled');
+    if (run.request && typeof run.request.destroy === 'function') {
+      run.request.destroy();
+    }
+    return { cancelled: true };
+  });
+
+  ipcMain.handle('chat:v2:active', (event) => {
+    const snapshots = [];
+    for (const run of correlatedRuns.values()) {
+      run.sender = event.sender;
+      snapshots.push(snapshotRun(run));
+    }
+    return snapshots;
+  });
+
+  ipcMain.handle('chat:v2:acknowledge', (_event, input = {}) => {
+    const requestId = String(input.requestId || '').trim();
+    const run = correlatedRuns.get(requestId);
+    if (!run || !run.terminal) return { acknowledged: false };
+    if (run.expiryTimer) clearTimeout(run.expiryTimer);
+    correlatedRuns.delete(requestId);
+    return { acknowledged: true };
   });
 
   ipcMain.handle('chat:generate-title', async (_event, { firstMessage }) => generateChatTitle({ firstMessage }, {

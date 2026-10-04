@@ -2,9 +2,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import { X, Copy, Check } from 'lucide-react';
 import HoverTooltip from './components/HoverTooltip';
 import MarkdownEditor from './components/MarkdownEditor';
-
-// Use window.require for Electron IPC
-const { ipcRenderer } = window.require('electron');
+import { ipcRenderer } from './electronBridge';
 
 const COLORS = [
     { id: 'yellow', bg: '#fef08a', header: '#fde047', border: '#eab308' },

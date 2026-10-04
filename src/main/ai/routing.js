@@ -65,16 +65,104 @@ function getEffectiveProcessingMode({
   feature = '',
   processingModes = PROCESSING_MODE_DEFAULTS,
   aiEngine = {},
+  mode = 'local',
 } = {}) {
   const location = getProcessingLocation({ feature, processingModes });
   if (location === 'local') {
     return 'local';
   }
+  if (mode === 'pro') return 'pro';
   const provider = getByokProviderForProcessingFeature({ feature, aiEngine });
   const keyMeta = normalizeByokMetaMap(
     aiEngine && aiEngine.apiKeys ? aiEngine.apiKeys : createEmptyByokKeyMeta()
   );
-  return provider && hasByokKeyPresent(keyMeta, provider) ? 'byok' : 'pro';
+  return mode === 'byok' && provider && hasByokKeyPresent(keyMeta, provider) ? 'byok' : 'pro';
+}
+
+function resolveFeatureRoute({
+  feature = 'chat',
+  settings = {},
+  authState = {},
+  keyStatus = {},
+  explicitSelection = null,
+} = {}) {
+  const processingFeature = feature === 'dictation'
+    ? 'dictation'
+    : (feature === 'summary' ? 'summaries' : 'aiActions');
+  const location = getProcessingLocation({
+    feature: processingFeature,
+    processingModes: settings.processingModes,
+  });
+  const aiEngine = settings.aiEngine || {};
+  if (location === 'local') {
+    const modelId = feature === 'dictation' ? 'local-stt' : String(settings.model || 'qwen');
+    return {
+      mode: 'local',
+      provider: 'local',
+      modelId,
+      displayLabel: feature === 'dictation' ? 'Local speech model' : `Local · ${modelId}`,
+      selectionSource: 'workflow-default',
+      available: true,
+    };
+  }
+
+  if (settings.mode === 'pro') {
+    const modelId = feature === 'dictation'
+      ? 'deepgram'
+      : normalizeProLlmModelAlias(
+        explicitSelection && explicitSelection.mode === 'pro'
+          ? explicitSelection.modelAlias
+          : (feature === 'summary' ? aiEngine.summaryModel : aiEngine.llmModel),
+      );
+    return {
+      mode: 'pro',
+      provider: PRO_LLM_PROVIDER_ID,
+      modelId,
+      displayLabel: feature === 'dictation' ? 'Escribolt PRO Speech' : `Escribolt PRO · ${modelId}`,
+      selectionSource: explicitSelection ? 'explicit' : 'workflow-default',
+      available: authState.isLoggedIn === true,
+      ...(authState.isLoggedIn === true ? {} : { unavailableReason: 'Sign in to use Escribolt PRO.' }),
+    };
+  }
+
+  const meta = normalizeByokMetaMap(keyStatus && Object.keys(keyStatus).length ? keyStatus : aiEngine.apiKeys);
+  if (feature === 'dictation') {
+    const provider = ['deepgram', 'openai', 'groq'].includes(aiEngine.sttProvider)
+      ? aiEngine.sttProvider
+      : 'deepgram';
+    const available = settings.mode === 'byok' && hasByokKeyPresent(meta, provider);
+    return {
+      mode: 'byok',
+      provider,
+      modelId: provider,
+      displayLabel: `${provider} speech`,
+      selectionSource: 'workflow-default',
+      available,
+      ...(available ? {} : { unavailableReason: `Add a ${provider} API key.` }),
+    };
+  }
+  const intent = feature === 'summary' ? 'summary' : 'ask';
+  const fallback = resolveByokLlmSelection({ aiEngine: { ...aiEngine, apiKeys: meta }, intent });
+  const requestedProvider = explicitSelection && explicitSelection.mode === 'byok'
+    ? String(explicitSelection.provider || '').trim().toLowerCase()
+    : fallback.provider;
+  const provider = BYOK_LLM_PROVIDERS.includes(requestedProvider) ? requestedProvider : fallback.provider;
+  const requestedModel = explicitSelection && explicitSelection.mode === 'byok'
+    ? explicitSelection.model
+    : fallback.model;
+  const modelId = feature === 'dictation'
+    ? provider
+    : normalizeByokLlmModel(provider, requestedModel);
+  const available = settings.mode === 'byok' && !!provider && hasByokKeyPresent(meta, provider);
+  return {
+    mode: 'byok',
+    provider,
+    modelId,
+    displayLabel: provider ? `${provider} · ${modelId}` : 'BYOK unavailable',
+    selectionSource: explicitSelection ? 'explicit' : 'workflow-default',
+    available,
+    ...(available ? {} : { unavailableReason: 'Select a provider and add its API key.' }),
+  };
 }
 
 function isRoutePlanLocal(plan = {}) {
@@ -208,6 +296,7 @@ function createMainRoutingController({
       feature,
       processingModes: getCurrentProcessingModes(),
       aiEngine: getCurrentAiEngine(),
+      mode: getCurrentSettings().mode,
     });
   }
 
@@ -327,5 +416,6 @@ module.exports = {
   isRoutePlanLocal,
   resolveByokLlmSelection,
   resolveGlobalAskRoute,
+  resolveFeatureRoute,
   resolveProLlmModelAlias,
 };

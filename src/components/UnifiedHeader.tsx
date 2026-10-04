@@ -1,5 +1,5 @@
 import React from 'react';
-import { Cloud, Lock, MoreHorizontal } from 'lucide-react';
+import { Cloud, CloudOff, MoreHorizontal } from 'lucide-react';
 import HoverTooltip from './HoverTooltip';
 
 export interface UnifiedHeaderProps {
@@ -70,8 +70,8 @@ export default function UnifiedHeader({
                                     color: 'color-mix(in srgb, var(--general-text) 68%, transparent)',
                                 }}
                             >
-                                {isCloudSynced ? <Cloud size={11} /> : <Lock size={11} />}
-                                <span>{isCloudSynced ? 'Cloud' : 'Private'}</span>
+                                {isCloudSynced ? <Cloud size={11} /> : <CloudOff size={11} />}
+                                <span>{isCloudSynced ? 'Syncing' : 'Sync paused'}</span>
                             </button>
                         </HoverTooltip>
                     </div>

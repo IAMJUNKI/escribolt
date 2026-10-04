@@ -5,6 +5,7 @@ import App from './App';
 import StickyApp from './StickyApp';
 import DashboardApp from './DashboardApp';
 import ProcessingModeWidget from './ProcessingModeWidget';
+import { ipcRenderer, isElectronBridgeAvailable } from './electronBridge';
 
 const root = ReactDOM.createRoot(
     document.getElementById('root') as HTMLElement
@@ -16,14 +17,13 @@ const isDashboard = hash.startsWith('#dashboard');
 const isProcessingWidget = hash.startsWith('#processing-widget');
 
 function installDashboardRecordModeCommandBridge() {
-    if (!isDashboard || typeof window.require !== 'function' || window.__escriboltRecordModeCommandBridgeInstalled) {
+    if (!isDashboard || !isElectronBridgeAvailable() || window.__escriboltRecordModeCommandBridgeInstalled) {
         return;
     }
 
     window.__escriboltRecordModeCommandBridgeInstalled = true;
     const queuedCommands: any[] = [];
     const handlers = new Set<(payload?: any) => void>();
-    const { ipcRenderer } = window.require('electron');
     let consumePendingCommandInFlight = false;
 
     const consumePendingCommand = async () => {

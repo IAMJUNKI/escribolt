@@ -194,6 +194,13 @@ async function exportNotePdf(payload = {}, {
       show: false,
       width: 900,
       height: 1200,
+      webPreferences: {
+        javascript: false,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+        webSecurity: true,
+      },
     });
 
     await pdfWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(htmlDocument)}`);

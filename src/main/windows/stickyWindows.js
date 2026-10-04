@@ -1,3 +1,5 @@
+const path = require('path');
+
 function normalizeStickyBounds(bounds, {
   defaultWidth = 250,
   defaultHeight = 250,
@@ -300,6 +302,7 @@ function createStickyNoteWindow(note, {
   platform = process.platform,
   isDev = false,
   buildIndexPath,
+  preloadPath = path.join(__dirname, '..', 'preload', 'escriboltPreload.js'),
   stickyWindows,
   getInitialStickyWindowBounds,
   cancelPendingStickyWindowClose = () => {},
@@ -347,8 +350,13 @@ function createStickyNoteWindow(note, {
     maximizable: false,
     acceptFirstMouse: true,
     webPreferences: {
-      nodeIntegration: true,
-      contextIsolation: false,
+      preload: preloadPath,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      devTools: isDev,
+      additionalArguments: ['--escribolt-surface=sticky'],
     },
   });
 

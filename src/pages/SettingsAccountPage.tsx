@@ -1,16 +1,55 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import type { UiSettings, AuthState, UsageSummary } from '../types';
 import { SettingsPage, SettingsSection, SettingsRow } from '../components/SettingsLayout';
+import { ipcRenderer } from '../electronBridge';
+import { RefreshCw } from 'lucide-react';
 
-const { ipcRenderer } = window.require('electron');
+const planComparison = [
+    {
+        id: 'free',
+        name: 'Community',
+        price: 'Free',
+        cadence: 'forever',
+        description: 'Local processing and BYOK for a device-first workflow.',
+        features: ['Local and BYOK processing', 'Shared local vault', 'No recurring charge'],
+    },
+    {
+        id: 'standard',
+        name: 'Pioneer',
+        price: '€15',
+        annualPrice: '€12/mo yearly',
+        cadence: 'monthly',
+        description: 'Managed cloud processing for regular professional use.',
+        features: ['15 hours cloud transcription/month', '3,000 AI actions/month', 'Hercules model and cloud sync'],
+    },
+    {
+        id: 'pro',
+        name: 'Founder',
+        price: '€30',
+        annualPrice: '€24/mo yearly',
+        cadence: 'monthly',
+        description: 'Higher cloud limits and the full reasoning model lineup.',
+        features: ['50 hours cloud transcription/month', 'Unlimited AI actions', 'Hercules, Atlas, and Zeus models'],
+    },
+] as const;
+
+type SubscriptionState = {
+    plan?: 'free' | 'standard' | 'pro' | string;
+    isPro?: boolean;
+    isStandard?: boolean;
+    status?: string;
+    planId?: string;
+    currency?: string;
+    currentPeriodStart?: number | null;
+    currentPeriodEnd?: number | null;
+    cancelAtPeriodEnd?: boolean;
+};
 
 export interface SettingsAccountPageProps {
     settings: UiSettings;
     authState: AuthState;
     modeLabel: string;
-    proKeyStatus: string;
     updateSettings: (patch: Record<string, any>) => Promise<void>;
-    fetchTempProKey: () => void;
     logout: () => void;
 }
 
@@ -18,9 +57,7 @@ export default function SettingsAccountPage({
     settings,
     authState,
     modeLabel,
-    proKeyStatus,
     updateSettings,
-    fetchTempProKey,
     logout,
 }: SettingsAccountPageProps) {
     const [browserAuthMessage, setBrowserAuthMessage] = useState('');
@@ -32,8 +69,12 @@ export default function SettingsAccountPage({
     // Usage stats
     const [usage, setUsage] = useState<UsageSummary | null>(null);
     const [usageLoading, setUsageLoading] = useState(false);
-    const [upgradeStatusMessage, setUpgradeStatusMessage] = useState('');
-    const [isOpeningUpgradeCheckout, setIsOpeningUpgradeCheckout] = useState(false);
+    const [subscription, setSubscription] = useState<SubscriptionState | null>(null);
+    const [subscriptionLoading, setSubscriptionLoading] = useState(false);
+    const [isOpeningBillingPortal, setIsOpeningBillingPortal] = useState(false);
+    const [isPlanTableOpen, setIsPlanTableOpen] = useState(false);
+    const [isOpeningPlanCheckout, setIsOpeningPlanCheckout] = useState(false);
+    const [planCheckoutMessage, setPlanCheckoutMessage] = useState('');
 
     const fetchUsage = useCallback(async () => {
         if (!authState.isLoggedIn || !authState.accessToken) return;
@@ -50,11 +91,51 @@ export default function SettingsAccountPage({
         }
     }, [authState.isLoggedIn, authState.accessToken]);
 
-    useEffect(() => {
-        if (authState.isLoggedIn) {
-            fetchUsage();
+    const fetchSubscription = useCallback(async () => {
+        if (!authState.isLoggedIn || !authState.accessToken) return;
+        setSubscriptionLoading(true);
+        setPlanCheckoutMessage('');
+        try {
+            const result = await ipcRenderer.invoke('billing:get-subscription');
+            if (result && result.subscription && !result.error) {
+                const rawSubscription = result.subscription;
+                const resolvedPlan = rawSubscription.plan === 'pro' || rawSubscription.isPro === true
+                    ? 'pro'
+                    : rawSubscription.plan === 'standard' || rawSubscription.isStandard === true
+                        ? 'standard'
+                        : (result.plan === 'pro' || result.isPro === true
+                            ? 'pro'
+                            : result.plan === 'standard' || result.isStandard === true ? 'standard' : 'free');
+                setSubscription({ ...rawSubscription, plan: resolvedPlan });
+            } else if (result?.error) {
+                setPlanCheckoutMessage(result.error);
+            }
+        } catch (error: any) {
+            setPlanCheckoutMessage(error?.message || 'Unable to refresh plan.');
+        } finally {
+            setSubscriptionLoading(false);
         }
-    }, [authState.isLoggedIn, fetchUsage]);
+    }, [authState.isLoggedIn, authState.accessToken]);
+
+    const refreshAccountData = useCallback(async () => {
+        if (!authState.isLoggedIn || !authState.accessToken) return;
+        setPlanCheckoutMessage('');
+        // Refresh entitlement first so usage is calculated against the current
+        // canonical plan when a Stripe webhook was delayed.
+        await fetchSubscription();
+        await fetchUsage();
+    }, [authState.isLoggedIn, authState.accessToken, fetchSubscription, fetchUsage]);
+
+    useEffect(() => {
+        if (!authState.isLoggedIn) {
+            setSubscription(null);
+            return undefined;
+        }
+        void refreshAccountData();
+        const handleFocus = () => { void refreshAccountData(); };
+        window.addEventListener('focus', handleFocus);
+        return () => window.removeEventListener('focus', handleFocus);
+    }, [authState.isLoggedIn, refreshAccountData]);
 
     const openBrowserAuth = () => {
         try {
@@ -138,10 +219,28 @@ export default function SettingsAccountPage({
         return `${hours}h ${String(minutes).padStart(2, '0')}m`;
     };
 
-    const openUpgradeCheckout = async (tier: 'standard' | 'pro' = 'pro') => {
-        if (isOpeningUpgradeCheckout) return;
-        setIsOpeningUpgradeCheckout(true);
-        setUpgradeStatusMessage('');
+    const openBillingPortal = async () => {
+        if (isOpeningBillingPortal) return;
+        setIsOpeningBillingPortal(true);
+        setPlanCheckoutMessage('');
+        try {
+            const result = await ipcRenderer.invoke('billing:open-portal');
+            if (!result || result.status !== 'success') {
+                setPlanCheckoutMessage(result?.message || 'Unable to open billing management.');
+                return;
+            }
+            setPlanCheckoutMessage('');
+        } catch (error: any) {
+            setPlanCheckoutMessage(error?.message || 'Unable to open billing management.');
+        } finally {
+            setIsOpeningBillingPortal(false);
+        }
+    };
+
+    const openPlanCheckout = async (tier: 'standard' | 'pro') => {
+        if (isOpeningPlanCheckout) return;
+        setIsOpeningPlanCheckout(true);
+        setPlanCheckoutMessage('');
         try {
             const result = await ipcRenderer.invoke('billing:open-checkout', {
                 tier,
@@ -149,28 +248,64 @@ export default function SettingsAccountPage({
                 currency: 'eur',
             });
             if (!result || result.status !== 'success') {
-                setUpgradeStatusMessage(result?.message || 'Unable to open checkout.');
+                setPlanCheckoutMessage(result?.message || 'Unable to open checkout.');
                 return;
             }
-            setUpgradeStatusMessage('Checkout opened in your browser.');
+            setPlanCheckoutMessage('Checkout opened in your browser. Return here and refresh after payment.');
         } catch (error: any) {
-            setUpgradeStatusMessage(error?.message || 'Unable to open checkout.');
+            setPlanCheckoutMessage(error?.message || 'Unable to open checkout.');
         } finally {
-            setIsOpeningUpgradeCheckout(false);
+            setIsOpeningPlanCheckout(false);
         }
     };
 
-    const isStandardEntitlement = authState.plan === 'standard' || usage?.plan === 'standard';
-    const isProEntitlement = authState.plan === 'pro' || usage?.plan === 'pro';
+    const isStandardEntitlement = subscription?.plan === 'standard' || subscription?.isStandard === true || authState.plan === 'standard' || usage?.plan === 'standard';
+    const isProEntitlement = subscription?.plan === 'pro' || subscription?.isPro === true || authState.plan === 'pro' || usage?.plan === 'pro';
     const isSubscribed = isStandardEntitlement || isProEntitlement;
     const showTrialMeters = authState.isLoggedIn && !isSubscribed;
+    const starterCreditsExhausted = showTrialMeters
+        && usage?.meterMode === 'trial'
+        && usage.trialEligible === false
+        && (Number(usage.trialRemaining?.sttSeconds || 0) <= 0)
+        && (Number(usage.trialRemaining?.aiActions || 0) <= 0);
+    const subscriptionStatus = String(subscription?.status || '').toLowerCase();
+    const subscriptionStatusMessage = subscriptionStatus === 'past_due' || subscriptionStatus === 'unpaid' || subscriptionStatus === 'payment_failed'
+        ? 'Payment needs attention. Open Manage plan to update your payment method.'
+        : subscriptionStatus === 'canceled' || subscriptionStatus === 'expired'
+            ? 'This subscription has ended. Open Manage plan to restart access.'
+        : subscriptionStatus === 'incomplete' || subscriptionStatus === 'incomplete_expired' || subscriptionStatus === 'pending'
+                ? 'Checkout is still pending confirmation. Refresh after Stripe completes payment.'
+                : '';
     const selectClass = 'h-9 min-w-[280px] rounded-md border es-global-outline bg-transparent px-3 text-sm es-general-text';
     const buttonClass = 'h-9 rounded-md border es-global-outline px-3 text-sm font-medium es-general-item-hover es-general-text disabled:opacity-60';
+    const openPlanAction = async (tier: 'standard' | 'pro') => {
+        if (isSubscribed) {
+            await openBillingPortal();
+            return;
+        }
+        await openPlanCheckout(tier);
+    };
     const accountDescription = authState.isLoggedIn
         ? 'Manage your plan, session, and billing usage.'
         : 'Choose how Escribolt runs on this device or connect a PRO account.';
     return (
-        <SettingsPage title="Account & Plan" description={accountDescription}>
+        <SettingsPage
+            title="Account & Plan"
+            description={accountDescription}
+            headerAction={authState.isLoggedIn ? (
+                <button
+                    type="button"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-md bg-transparent es-general-item-hover es-general-text transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+                    onClick={() => void refreshAccountData()}
+                    disabled={subscriptionLoading || usageLoading}
+                    aria-label="Refresh account and usage"
+                    title="Refresh account and usage"
+                    aria-busy={subscriptionLoading || usageLoading}
+                >
+                    <RefreshCw size={15} className={subscriptionLoading || usageLoading ? 'animate-spin' : ''} />
+                </button>
+            ) : null}
+        >
             <SettingsSection title="Plan">
                 <SettingsRow
                     title="Current plan"
@@ -181,8 +316,31 @@ export default function SettingsAccountPage({
                             {isProEntitlement ? 'Founder Plan' : isStandardEntitlement ? 'Pioneer Plan' : modeLabel}
                         </div>
                         <div className="mt-1 text-xs es-general-secondary-text">
-                            {authState.isLoggedIn ? (isProEntitlement ? 'Founder (Pro) active' : isStandardEntitlement ? 'Pioneer (Standard) active' : 'Free trial') : 'Not signed in'}
+                            {authState.isLoggedIn ? (isProEntitlement ? 'Founder (Pro) active' : isStandardEntitlement ? 'Pioneer (Standard) active' : 'Cloud starter access — no card required') : 'Not signed in'}
                         </div>
+                        {authState.isLoggedIn ? (
+                            <button
+                                type="button"
+                                className="mt-2 text-xs font-medium text-sky-600 hover:text-sky-700 underline underline-offset-2"
+                                onClick={() => setIsPlanTableOpen(true)}
+                            >
+                                Manage plan
+                            </button>
+                        ) : null}
+                        {authState.isLoggedIn && subscription ? (
+                            <div className="mt-2 text-xs es-general-secondary-text">
+                                <div>Status: {String(subscription.status || 'unknown').replace(/_/g, ' ')}</div>
+                                {subscription.currentPeriodEnd ? (
+                                    <div>
+                                        {subscription.cancelAtPeriodEnd ? 'Ends' : 'Renews'} {new Date(subscription.currentPeriodEnd).toLocaleDateString()}
+                                    </div>
+                                ) : null}
+                                {subscription.cancelAtPeriodEnd ? <div className="text-amber-600">Cancellation scheduled at period end.</div> : null}
+                                {subscriptionStatusMessage ? <div className="mt-1 text-amber-600">{subscriptionStatusMessage}</div> : null}
+                            </div>
+                        ) : authState.isLoggedIn && subscriptionLoading ? (
+                            <div className="mt-2 text-xs es-general-secondary-text">Refreshing subscription status...</div>
+                        ) : null}
                     </div>
                 </SettingsRow>
 
@@ -213,7 +371,7 @@ export default function SettingsAccountPage({
             </SettingsSection>
 
             {authState.isLoggedIn && usage ? (
-                <SettingsSection title={usage.meterMode === 'trial' ? 'Cloud starter trial usage' : `Usage for ${usage.billingMonth}`}>
+                <SettingsSection title={usage.meterMode === 'trial' ? 'Cloud starter usage' : `Usage for ${usage.billingMonth}`}>
                     <SettingsRow title="Cloud dictation & transcripts" description="Time used for cloud transcription this billing period." align="start">
                         <div className="w-[360px] max-w-full">
                             <div className="mb-1 flex justify-between text-xs es-general-secondary-text">
@@ -233,12 +391,16 @@ export default function SettingsAccountPage({
                     </SettingsRow>
                     <SettingsRow
                         title="Usage data"
-                        description={showTrialMeters ? `Trial remaining: ${usage.trialRemaining?.aiActions ?? 0} AI actions, ${usage.trialRemaining?.sttSeconds ?? 0}s STT.` : 'Refresh the current usage numbers.'}
-                    >
-                        <button className={buttonClass} onClick={fetchUsage} disabled={usageLoading}>
-                            {usageLoading ? 'Refreshing...' : 'Refresh usage'}
-                        </button>
-                    </SettingsRow>
+                        description={showTrialMeters ? `Starter credits remaining: ${usage.trialRemaining?.aiActions ?? 0} AI actions, ${formatSecondsAsHoursMinutes(usage.trialRemaining?.sttSeconds ?? 0)} cloud transcription. No card is required.` : 'Usage refreshes with Account data.'}
+                    />
+                    {starterCreditsExhausted ? (
+                        <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-3 text-sm es-general-text" role="status">
+                            <div className="font-semibold">Cloud starter credits used</div>
+                            <div className="mt-1 text-xs es-general-secondary-text">
+                                Cloud processing is paused. Your local vault remains available; open Manage plan when you are ready to continue.
+                            </div>
+                        </div>
+                    ) : null}
                 </SettingsSection>
             ) : null}
 
@@ -254,44 +416,13 @@ export default function SettingsAccountPage({
                     </SettingsRow>
                     <SettingsRow title="Account actions" description="Manage the current authenticated session.">
                         <div className="flex flex-wrap justify-end gap-2 text-right">
-                            {isSubscribed ? (
-                                <button className={buttonClass} onClick={fetchTempProKey}>
-                                    Fetch temp Deepgram key
-                                </button>
-                            ) : null}
-                            {!isSubscribed ? (
-                                <>
-                                    <button
-                                        className="h-9 rounded-md bg-[#3b82f6] px-3 text-sm font-medium text-white hover:opacity-90 active:scale-98 transition-all disabled:opacity-60 shadow-sm"
-                                        onClick={() => { void openUpgradeCheckout('standard'); }}
-                                        disabled={isOpeningUpgradeCheckout}
-                                    >
-                                        {isOpeningUpgradeCheckout ? 'Opening...' : 'Upgrade to Pioneer'}
-                                    </button>
-                                    <button
-                                        className="h-9 rounded-md bg-[#4CAE6B] px-3 text-sm font-medium text-white hover:opacity-90 active:scale-98 transition-all disabled:opacity-60 shadow-sm"
-                                        onClick={() => { void openUpgradeCheckout('pro'); }}
-                                        disabled={isOpeningUpgradeCheckout}
-                                    >
-                                        {isOpeningUpgradeCheckout ? 'Opening...' : 'Upgrade to Founder'}
-                                    </button>
-                                </>
-                            ) : null}
-                            {isStandardEntitlement ? (
-                                <button
-                                    className="h-9 rounded-md bg-[#4CAE6B] px-3 text-sm font-medium text-white hover:opacity-90 active:scale-98 transition-all disabled:opacity-60 shadow-sm"
-                                    onClick={() => { void openUpgradeCheckout('pro'); }}
-                                    disabled={isOpeningUpgradeCheckout}
-                                >
-                                    {isOpeningUpgradeCheckout ? 'Opening...' : 'Upgrade to Founder'}
-                                </button>
-                            ) : null}
+                            <button className={buttonClass} onClick={() => setIsPlanTableOpen(true)}>
+                                Manage plan
+                            </button>
                             <button className={buttonClass} onClick={logout}>
                                 Log out
                             </button>
                         </div>
-                        {proKeyStatus ? <div className="mt-2 text-right text-xs es-general-secondary-text">{proKeyStatus}</div> : null}
-                        {upgradeStatusMessage ? <div className="mt-2 text-right text-xs es-general-secondary-text">{upgradeStatusMessage}</div> : null}
                     </SettingsRow>
                 </SettingsSection>
             ) : (
@@ -366,6 +497,97 @@ export default function SettingsAccountPage({
                                 {isByokPermissionRequestInFlight ? 'Requesting permission...' : 'I Understand, Continue'}
                             </button>
                         </div>
+                    </div>
+                </div>
+            ) : null}
+            {isPlanTableOpen ? (
+                <div
+                    className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/45 backdrop-blur-sm p-4 sm:p-6"
+                    role="presentation"
+                    onClick={() => setIsPlanTableOpen(false)}
+                >
+                    <div
+                        className="w-full max-w-4xl max-h-[min(760px,calc(100vh-2rem))] overflow-y-auto rounded-2xl border es-global-outline es-general-background shadow-2xl p-5 sm:p-6"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="manage-plan-title"
+                        onClick={(event) => event.stopPropagation()}
+                    >
+                        <div className="flex items-start justify-between gap-4">
+                            <div>
+                                <h2 id="manage-plan-title" className="text-lg font-semibold es-general-text">Manage your Escribolt plan</h2>
+                                <p className="mt-1 max-w-2xl text-xs leading-relaxed es-general-secondary-text">
+                                    Choose a plan below or manage your current plan.
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                className="h-8 w-8 shrink-0 rounded-md es-general-item-hover es-general-text"
+                                onClick={() => setIsPlanTableOpen(false)}
+                                aria-label="Close manage plan"
+                            >
+                                ×
+                            </button>
+                        </div>
+
+                        <div className="mt-5 grid gap-3 md:grid-cols-3">
+                            {planComparison.map((plan) => {
+                                const isCurrent = plan.id === 'free'
+                                    ? !isSubscribed
+                                    : plan.id === 'standard' ? isStandardEntitlement : isProEntitlement;
+                                return (
+                                    <div
+                                        key={plan.id}
+                                        className={`relative flex flex-col rounded-xl border p-4 ${isCurrent ? 'border-sky-400 bg-sky-500/[0.06]' : 'es-global-outline'}`}
+                                    >
+                                        {isCurrent ? (
+                                            <span className="absolute right-3 top-3 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-700">Current</span>
+                                        ) : null}
+                                        <div className="text-sm font-semibold es-general-text">{plan.name}</div>
+                                        <div className="mt-2 flex items-baseline gap-1">
+                                            <span className="text-2xl font-semibold es-general-text">{plan.price}</span>
+                                            {plan.id !== 'free' ? <span className="text-xs es-general-secondary-text">/ month</span> : null}
+                                        </div>
+                                        {'annualPrice' in plan ? <div className="mt-1 text-[11px] font-medium text-emerald-600">{plan.annualPrice} when billed annually</div> : <div className="mt-1 text-[11px] es-general-secondary-text">No card required</div>}
+                                        <p className="mt-3 min-h-[42px] text-xs leading-relaxed es-general-secondary-text">{plan.description}</p>
+                                        <ul className="mt-4 space-y-2 text-xs es-general-secondary-text">
+                                            {plan.features.map((feature) => <li key={feature} className="flex gap-2"><span className="text-emerald-600">✓</span><span>{feature}</span></li>)}
+                                        </ul>
+                                        <div className="mt-5 flex-1" />
+                                        {isCurrent ? (
+                                            plan.id === 'free' ? (
+                                                <button type="button" className={`${buttonClass} w-full`} onClick={() => setIsPlanTableOpen(false)}>Keep this plan</button>
+                                            ) : (
+                                                <button
+                                                    type="button"
+                                                    className={`${buttonClass} w-full`}
+                                                    onClick={() => { void openBillingPortal(); }}
+                                                    disabled={isOpeningBillingPortal}
+                                                >
+                                                    {isOpeningBillingPortal ? 'Opening...' : 'Manage billing'}
+                                                </button>
+                                            )
+                                        ) : plan.id === 'standard' || plan.id === 'pro' ? (
+                                            <button
+                                                type="button"
+                                                className="h-9 w-full rounded-md bg-sky-600 px-3 text-sm font-medium text-white shadow-sm transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-60"
+                                                disabled={isOpeningPlanCheckout || isOpeningBillingPortal}
+                                                onClick={() => { void openPlanAction(plan.id); }}
+                                            >
+                                                {(isOpeningPlanCheckout || isOpeningBillingPortal)
+                                                    ? 'Opening...'
+                                                    : isSubscribed ? `Change to ${plan.name}` : `Subscribe to ${plan.name}`}
+                                            </button>
+                                        ) : null}
+                                    </div>
+                                );
+                            })}
+                        </div>
+                        {planCheckoutMessage ? (
+                            <div className="mt-4 rounded-lg border es-global-separator bg-black/[0.03] px-3 py-2 text-xs es-general-secondary-text">
+                                {planCheckoutMessage}
+                            </div>
+                        ) : null}
                     </div>
                 </div>
             ) : null}

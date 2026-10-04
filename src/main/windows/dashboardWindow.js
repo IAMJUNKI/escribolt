@@ -1,3 +1,5 @@
+const path = require('path');
+
 function getDashboardWindowState(targetWindow = null) {
   const win = targetWindow;
   if (!win || win.isDestroyed()) {
@@ -44,6 +46,8 @@ function normalizeDashboardNavigationDestination(destination = {}) {
 function buildDashboardWindowOptions({
   showWindow = true,
   platform = process.platform,
+  isDev = false,
+  preloadPath = path.join(__dirname, '..', 'preload', 'escriboltPreload.js'),
 } = {}) {
   const options = {
     width: 1240,
@@ -55,8 +59,13 @@ function buildDashboardWindowOptions({
     fullscreenable: true,
     show: showWindow,
     webPreferences: {
-      nodeIntegration: true,
-      contextIsolation: false,
+      preload: preloadPath,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      devTools: isDev,
+      additionalArguments: ['--escribolt-surface=dashboard'],
       backgroundThrottling: false,
     },
   };
@@ -89,6 +98,7 @@ function createDashboardBrowserWindow({
   const dashboardWindow = new BrowserWindow(buildDashboardWindowOptions({
     showWindow,
     platform,
+    isDev,
   }));
   setDashboardWindow(dashboardWindow);
   setRecordModeCommandReady(false);

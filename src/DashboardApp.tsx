@@ -48,6 +48,8 @@ import type {
     RecordingItem, RecordingNotice, SyncConflict, Note, NotesData, Folder, SidebarPinnedItem, ShortcutSettings, ChatSession,
     StickyNoteDefaultPlacement, StickyNoteColorId, ThemeId,
 } from './types';
+import { ipcRenderer, openExternal, platform } from './electronBridge';
+import { classifyMarkdownUrl, markdownUrlTransform } from './security/urlPolicy';
 
 const colorPalette: Record<string, { color: string; bg: string }> = {
     gray: { color: 'var(--general-secondary-text, #929292)', bg: 'rgba(146, 146, 146, 0.12)' },
@@ -140,8 +142,6 @@ const getFolderIconAndColor = (folder: any) => {
         : undefined;
     return { IconComponent, colorStyle };
 };
-
-const { ipcRenderer } = window.require('electron');
 
 // Types imported from ./types
 type ApiKeyDrafts = {
@@ -444,28 +444,27 @@ function clampSidebarWidth(value: number): number {
 
 const markdownComponents = {
     a: ({ href, children, ...props }: any) => {
+        const destination = classifyMarkdownUrl(href);
+        if (!destination || destination.kind !== 'external') {
+            return <span {...props}>{children}</span>;
+        }
         const handleClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
-            if (href && (href.startsWith('http://') || href.startsWith('https://'))) {
-                e.preventDefault();
-                try {
-                    const { shell } = window.require('electron');
-                    shell.openExternal(href);
-                } catch (err) {
-                    console.error('Failed to open external URL:', err);
-                }
-            }
+            e.preventDefault();
+            e.stopPropagation();
+            void openExternal(destination.url);
         };
         return (
             <a
-                href={href}
+                {...props}
+                href={destination.url}
                 onClick={handleClick}
                 className="text-[var(--general-eye-catch)] underline hover:opacity-80"
-                {...props}
             >
                 {children}
             </a>
         );
-    }
+    },
+    img: () => null,
 };
 
 function RecordingSummaryAnimation({ streamingSummaryText }: { streamingSummaryText: string }) {
@@ -475,7 +474,7 @@ function RecordingSummaryAnimation({ streamingSummaryText }: { streamingSummaryT
         return (
             <div className="w-full min-h-[220px] text-left es-summary-animation-shell" aria-live="polite">
                 <div className="es-md-prose es-writing-text max-w-none [&>*:first-child]:mt-0 [&>*:first-child]:pt-0">
-                    <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={markdownComponents}>
+                    <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={markdownComponents} urlTransform={markdownUrlTransform}>
                         {streamingSummaryText}
                     </ReactMarkdown>
                 </div>
@@ -844,6 +843,49 @@ type SyncToast = {
     createdAt: number;
 };
 
+type ChatRuntimeView = {
+    chatId: string;
+    requestId: string | null;
+    assistantMessageId: string | null;
+    messages: AskMessage[];
+    draft: string;
+    isLoading: boolean;
+    progressSteps: ProgressStep[];
+    contextOptionIds: string[];
+    lastSequence: number;
+    isNewChat: boolean;
+    initialTitle: string;
+    persisted: boolean;
+};
+
+type ChatStreamEventV2 = {
+    version: 2;
+    requestId: string;
+    chatId: string;
+    assistantMessageId: string;
+    sequence: number;
+    type: 'progress' | 'delta' | 'completed' | 'failed' | 'cancelled';
+    step?: string;
+    message?: string;
+    text?: string;
+};
+
+type ChatRunSnapshotV2 = {
+    version: 2;
+    requestId: string;
+    chatId: string;
+    assistantMessageId: string;
+    sequence: number;
+    status: 'running' | 'completed' | 'failed' | 'cancelled';
+    assistantContent: string;
+    progressSteps: ProgressStep[];
+    clientMessages: AskMessage[];
+    contextOptionIds: string[];
+    isNewChat: boolean;
+    initialTitle: string;
+    error?: string;
+};
+
 const SETTINGS_TAB_KEYS = ['general', 'account', 'storageSync', 'dictation', 'quickNotes', 'recordings', 'chats', 'ai', 'shortcuts'] as const;
 type SettingsTabKey = typeof SETTINGS_TAB_KEYS[number];
 type SettingsTabMeta = {
@@ -1051,6 +1093,16 @@ function normalizeDashboardNote(note: Partial<Note> = {}): Note {
         folderId: typeof note.folderId === 'string' ? note.folderId : '',
         createdAt,
         lastModified,
+        updatedAt: Number(note.updatedAt || lastModified) || lastModified,
+        version: Number.parseInt(String(note.version || 1), 10) || 1,
+        deletedAt: note.deletedAt || null,
+        syncedAt: note.syncedAt || null,
+        syncStatus: note.syncStatus,
+        cloudPolicy: note.cloudPolicy,
+        cloudState: note.cloudState,
+        syncAccountId: note.syncAccountId,
+        cloudRemoteId: note.cloudRemoteId,
+        localRevision: Number.parseInt(String(note.localRevision || 1), 10) || 1,
         sourceRecordingIds: normalizeNoteSourceRecordingIds((note as any).sourceRecordingIds || []),
     };
 }
@@ -1197,7 +1249,6 @@ export default function DashboardApp() {
     const [isLoading, setIsLoading] = useState(true);
     const [sttPlan, setSttPlan] = useState<any>(null);
     const [llmPlan, setLlmPlan] = useState<any>(null);
-    const [proKeyStatus, setProKeyStatus] = useState<string>('');
     const [apiKeySaveMessage, setApiKeySaveMessage] = useState<string>('');
     const [recordModeStatus, setRecordModeStatus] = useState<RecordModeStatus>('idle');
     const [recordModeError, setRecordModeError] = useState<string>('');
@@ -1206,6 +1257,11 @@ export default function DashboardApp() {
     const [recordingReviewNotices, setRecordingReviewNotices] = useState<RecordingReviewNotice[]>([]);
     const [syncToasts, setSyncToasts] = useState<SyncToast[]>([]);
     const [syncConflicts, setSyncConflicts] = useState<SyncConflict[]>([]);
+    const [legacySyncReview, setLegacySyncReview] = useState<{ status: string; quarantinedAt?: number; payloadBytes?: number }>({ status: 'clear' });
+    const [isLegacySyncReviewNoticeDismissed, setIsLegacySyncReviewNoticeDismissed] = useState(false);
+    const [isLegacySyncReviewOpen, setIsLegacySyncReviewOpen] = useState(false);
+    const [isLegacySyncReviewBusy, setIsLegacySyncReviewBusy] = useState(false);
+    const [legacySyncReviewError, setLegacySyncReviewError] = useState('');
     const [resolvingSyncConflictKeys, setResolvingSyncConflictKeys] = useState<string[]>([]);
     const [resolvedSyncConflictKeys, setResolvedSyncConflictKeys] = useState<string[]>([]);
     const [isRecordingCaptureSettingsOpen, setIsRecordingCaptureSettingsOpen] = useState(false);
@@ -1302,193 +1358,173 @@ export default function DashboardApp() {
         activeLibraryTabKeyRef.current = activeLibraryTabKey;
     }, [activeLibraryTabKey]);
 
-    const globalAskMessagesRef = useRef(globalAskMessages);
-    useEffect(() => {
-        globalAskMessagesRef.current = globalAskMessages;
-    }, [globalAskMessages]);
+    const chatRuntimeByIdRef = useRef<Map<string, ChatRuntimeView>>(new Map());
 
-    const isPersistingChatRef = useRef(false);
+    const showChatRuntime = useCallback((runtime: ChatRuntimeView) => {
+        setGlobalAskMessages(runtime.messages);
+        setGlobalAskDraft(runtime.draft);
+        setGlobalAskLoading(runtime.isLoading);
+        setGlobalAskProgressSteps(runtime.progressSteps);
+        setGlobalAskContextOptionIds(runtime.contextOptionIds);
+    }, []);
 
-    const persistChatSessionFromMessages = useCallback((finalMessages: AskMessage[]) => {
-        const currentTabKey = activeLibraryTabKeyRef.current || '';
-        if (!currentTabKey.startsWith('ask:')) return;
+    const publishChatRuntime = useCallback((runtime: ChatRuntimeView) => {
+        chatRuntimeByIdRef.current.set(runtime.chatId, runtime);
+        if (activeLibraryTabKeyRef.current === `ask:${runtime.chatId}`) {
+            showChatRuntime(runtime);
+        }
+    }, [showChatRuntime]);
 
-        const chatId = currentTabKey.substring(4);
-        if (chatId === 'global') {
-            if (isPersistingChatRef.current) return;
-            isPersistingChatRef.current = true;
-
-            // Unsaved new chat session, generate UUID and save!
-            const newChatId = crypto.randomUUID();
-            const firstUserMsg = finalMessages.find(m => m.role === 'user');
-            let title = 'New Chat';
-            if (firstUserMsg?.content) {
-                const cleanPrompt = firstUserMsg.content.trim().split('\n')[0].slice(0, 40);
-                title = cleanPrompt || 'New Chat';
-            }
-
-            const now = Date.now();
-            const initialSynced = notesData.isAuthenticated === true && settings.syncSettings?.strictPrivacyMode !== true;
-            const newSession: ChatSession = {
-                id: newChatId,
-                title,
-                messages: finalMessages,
-                isCloudSynced: initialSynced,
-                createdAt: now,
-                updatedAt: now,
-                contextOptionIds: globalAskContextOptionIds,
-            };
-
-            setChatsData((previous) => ({
+    const persistCompletedChatRuntime = useCallback((runtime: ChatRuntimeView) => {
+        if (runtime.persisted) return;
+        runtime.persisted = true;
+        chatRuntimeByIdRef.current.set(runtime.chatId, runtime);
+        const now = Date.now();
+        setChatsData((previous) => {
+            const existing = previous.chats.find((chat) => chat.id === runtime.chatId);
+            if (!existing) return previous;
+            return {
                 ...previous,
-                chats: [...previous.chats, newSession],
-            }));
-            
-            ipcRenderer.send('save-chat', newSession);
+                chats: previous.chats.map((chat) => chat.id === runtime.chatId ? {
+                    ...chat,
+                    messages: runtime.messages,
+                    contextOptionIds: runtime.contextOptionIds,
+                    updatedAt: now,
+                } : chat),
+            };
+        });
+        // This is intentionally a partial save. The main process merges it with the
+        // current chat so a folder move or rename performed mid-stream is preserved.
+        ipcRenderer.send('save-chat', {
+            id: runtime.chatId,
+            messages: runtime.messages,
+            contextOptionIds: runtime.contextOptionIds,
+        });
 
-            if (firstUserMsg?.content) {
-                ipcRenderer.invoke('chat:generate-title', { firstMessage: firstUserMsg.content })
-                    .then((generatedTitle: any) => {
-                        if (generatedTitle && generatedTitle.trim()) {
-                            const trimmedTitle = generatedTitle.trim();
-                            setChatsData((previous) => ({
-                                ...previous,
-                                chats: previous.chats.map((c) =>
-                                    c.id === newChatId ? { ...c, title: trimmedTitle } : c
-                                ),
-                            }));
-                            ipcRenderer.send('save-chat', {
-                                ...newSession,
-                                title: trimmedTitle,
-                                updatedAt: Date.now(),
-                            });
-                        }
+        if (runtime.isNewChat) {
+            const firstUserMessage = runtime.messages.find((message) => message.role === 'user');
+            if (firstUserMessage?.content) {
+                void ipcRenderer.invoke('chat:generate-title', { firstMessage: firstUserMessage.content })
+                    .then((generatedTitle: unknown) => {
+                        const title = String(generatedTitle || '').trim();
+                        if (!title) return null;
+                        return ipcRenderer.invoke('chats:update-metadata', {
+                            id: runtime.chatId,
+                            title,
+                            expectedTitle: runtime.initialTitle,
+                        });
                     })
-                    .catch((err: any) => {
-                        console.error('Failed to generate chat title:', err);
-                    });
-            }
-
-            // Replace "global" tab with the new persistent one in openLibraryTabs
-            setOpenLibraryTabs((previous) => previous.map((tab) => {
-                if (tab.type === 'ask' && tab.id === 'global') {
-                    return { type: 'ask', id: newChatId };
-                }
-                return tab;
-            }));
-            setActiveLibraryTabKey(`ask:${newChatId}`);
-            setActiveChatSessionId(newChatId);
-        } else {
-            // Existing chat session, update it
-            const existingChat = chatsDataRef.current.chats.find(c => c.id === chatId);
-            if (existingChat) {
-                const updatedSession: ChatSession = {
-                    ...existingChat,
-                    messages: finalMessages,
-                    updatedAt: Date.now(),
-                    contextOptionIds: globalAskContextOptionIds,
-                };
-
-                setChatsData((previous) => ({
-                    ...previous,
-                    chats: previous.chats.map((c) => c.id === chatId ? updatedSession : c),
-                }));
-
-                ipcRenderer.send('save-chat', updatedSession);
+                    .then((result: any) => {
+                        if (!result?.ok || !result.chat) return;
+                        setChatsData((previous) => ({
+                            ...previous,
+                            chats: previous.chats.map((chat) => (
+                                chat.id === runtime.chatId ? { ...chat, ...result.chat } : chat
+                            )),
+                        }));
+                    })
+                    .catch((error: unknown) => console.error('Failed to generate chat title:', error));
             }
         }
-    }, [notesData.isAuthenticated, settings.syncSettings?.strictPrivacyMode, globalAskContextOptionIds]);
+    }, []);
 
-    const persistChatSessionFromMessagesRef = useRef(persistChatSessionFromMessages);
+    const applyChatStreamEvent = useCallback((payload: ChatStreamEventV2) => {
+        if (payload?.version !== 2 || !payload.requestId || !payload.chatId) return;
+        const current = chatRuntimeByIdRef.current.get(payload.chatId);
+        if (!current || current.requestId !== payload.requestId || payload.sequence <= current.lastSequence) return;
+
+        const next: ChatRuntimeView = {
+            ...current,
+            messages: [...current.messages],
+            progressSteps: [...current.progressSteps],
+            lastSequence: payload.sequence,
+        };
+        if (payload.type === 'progress') {
+            const step = String(payload.step || '').trim();
+            const message = String(payload.message || '').trim();
+            if (step && message) {
+                const existingIndex = next.progressSteps.findIndex((entry) => entry.step === step);
+                if (existingIndex >= 0) next.progressSteps[existingIndex] = { step, message };
+                else next.progressSteps.push({ step, message });
+            }
+        } else if (payload.type === 'delta') {
+            next.messages = next.messages.map((message) => (
+                message.id === payload.assistantMessageId
+                    ? { ...message, content: message.content + String(payload.text || '') }
+                    : message
+            ));
+        } else {
+            next.isLoading = false;
+            if (payload.type === 'failed') {
+                const errorText = String(payload.message || 'Chat request failed.');
+                next.messages = next.messages.map((message) => (
+                    message.id === payload.assistantMessageId
+                        ? { ...message, content: `${message.content}${message.content ? '\n\n' : ''}**Error:** ${errorText}` }
+                        : message
+                ));
+            } else if (payload.type === 'cancelled') {
+                next.messages = next.messages.map((message) => (
+                    message.id === payload.assistantMessageId
+                        ? { ...message, content: `${message.content}${message.content ? '\n\n' : ''}_Response stopped._` }
+                        : message
+                ));
+            }
+        }
+        publishChatRuntime(next);
+        if (!next.isLoading) {
+            persistCompletedChatRuntime(next);
+            void ipcRenderer.invoke('chat:v2:acknowledge', { requestId: next.requestId });
+        }
+    }, [persistCompletedChatRuntime, publishChatRuntime]);
+
     useEffect(() => {
-        persistChatSessionFromMessagesRef.current = persistChatSessionFromMessages;
-    }, [persistChatSessionFromMessages]);
+        const handleChatEvent = (_event: any, payload: ChatStreamEventV2) => applyChatStreamEvent(payload);
+        ipcRenderer.on('chat:v2:event', handleChatEvent);
 
-    useEffect(() => {
-        const handleChatProgress = (_event: any, payload: { step?: string; message?: string }) => {
-            const step = String(payload?.step || '').trim();
-            const message = String(payload?.message || '').trim();
-            if (!step || !message) return;
-            setGlobalAskProgressSteps((prev) => {
-                const next = [...prev];
-                const existingIndex = next.findIndex((entry) => entry.step === step);
-                if (existingIndex >= 0) {
-                    next[existingIndex] = { step, message };
-                    return next;
+        void ipcRenderer.invoke('chat:v2:active').then((snapshots: ChatRunSnapshotV2[]) => {
+            for (const snapshot of Array.isArray(snapshots) ? snapshots : []) {
+                const messages = (Array.isArray(snapshot.clientMessages) ? snapshot.clientMessages : []).map((message) => (
+                    message.id === snapshot.assistantMessageId
+                        ? { ...message, content: String(snapshot.assistantContent || '') }
+                        : message
+                ));
+                const runtime: ChatRuntimeView = {
+                    chatId: snapshot.chatId,
+                    requestId: snapshot.requestId,
+                    assistantMessageId: snapshot.assistantMessageId,
+                    messages,
+                    draft: '',
+                    isLoading: snapshot.status === 'running',
+                    progressSteps: Array.isArray(snapshot.progressSteps) ? snapshot.progressSteps : [],
+                    contextOptionIds: Array.isArray(snapshot.contextOptionIds) ? snapshot.contextOptionIds : [],
+                    lastSequence: snapshot.sequence,
+                    isNewChat: snapshot.isNewChat === true,
+                    initialTitle: snapshot.initialTitle || 'New Chat',
+                    persisted: false,
+                };
+                if (snapshot.status === 'failed') {
+                    runtime.messages = runtime.messages.map((message) => message.id === snapshot.assistantMessageId ? {
+                        ...message,
+                        content: `${message.content}${message.content ? '\n\n' : ''}**Error:** ${snapshot.error || 'Chat request failed.'}`,
+                    } : message);
+                } else if (snapshot.status === 'cancelled') {
+                    runtime.messages = runtime.messages.map((message) => message.id === snapshot.assistantMessageId ? {
+                        ...message,
+                        content: `${message.content}${message.content ? '\n\n' : ''}_Response stopped._`,
+                    } : message);
                 }
-                next.push({ step, message });
-                return next;
-            });
-        };
-
-        const handleChatChunk = (_event: any, chunk: string) => {
-            setGlobalAskMessages((prev) => {
-                const updated = [...prev];
-                const lastIdx = updated.length - 1;
-                if (lastIdx >= 0 && updated[lastIdx].id === 'a-streaming') {
-                    updated[lastIdx] = {
-                        ...updated[lastIdx],
-                        content: updated[lastIdx].content + chunk,
-                    };
-                    return updated;
+                publishChatRuntime(runtime);
+                if (!runtime.isLoading) {
+                    persistCompletedChatRuntime(runtime);
+                    void ipcRenderer.invoke('chat:v2:acknowledge', { requestId: runtime.requestId });
                 }
-                return prev;
-            });
-        };
-
-        const handleChatDone = () => {
-            setGlobalAskMessages((prev) => {
-                const updated = [...prev];
-                const lastIdx = updated.length - 1;
-                if (lastIdx >= 0 && updated[lastIdx].id === 'a-streaming') {
-                    const finalMsg = {
-                        ...updated[lastIdx],
-                        id: `a-${Date.now()}`,
-                    };
-                    updated[lastIdx] = finalMsg;
-                    setTimeout(() => {
-                        persistChatSessionFromMessagesRef.current(updated);
-                    }, 0);
-                    return updated;
-                }
-                return prev;
-            });
-            setGlobalAskLoading(false);
-        };
-
-        const handleChatError = (_event: any, message: string) => {
-            setGlobalAskMessages((prev) => {
-                const updated = [...prev];
-                const lastIdx = updated.length - 1;
-                if (lastIdx >= 0 && updated[lastIdx].id === 'a-streaming') {
-                    const finalMsg = {
-                        ...updated[lastIdx],
-                        id: `a-${Date.now()}`,
-                        content: updated[lastIdx].content + `\n\n**Error:** ${message}`,
-                    };
-                    updated[lastIdx] = finalMsg;
-                    setTimeout(() => {
-                        persistChatSessionFromMessagesRef.current(updated);
-                    }, 0);
-                    return updated;
-                }
-                return prev;
-            });
-            setGlobalAskLoading(false);
-        };
-
-        ipcRenderer.on('chat:progress', handleChatProgress);
-        ipcRenderer.on('chat:chunk', handleChatChunk);
-        ipcRenderer.on('chat:done', handleChatDone);
-        ipcRenderer.on('chat:error', handleChatError);
+            }
+        }).catch((error: unknown) => console.error('Failed to restore active chats:', error));
 
         return () => {
-            ipcRenderer.removeListener('chat:progress', handleChatProgress);
-            ipcRenderer.removeListener('chat:chunk', handleChatChunk);
-            ipcRenderer.removeListener('chat:done', handleChatDone);
-            ipcRenderer.removeListener('chat:error', handleChatError);
+            ipcRenderer.removeListener('chat:v2:event', handleChatEvent);
         };
-    }, []);
+    }, [applyChatStreamEvent, persistCompletedChatRuntime, publishChatRuntime]);
 
     const resolveCitationTitle = useCallback((kind: 'note' | 'recording', uuid: string): string | null => {
         if (kind === 'note') {
@@ -1507,6 +1543,7 @@ export default function DashboardApp() {
     const [globalAskModelOptionId, setGlobalAskModelOptionId] = useState(GLOBAL_ASK_DEFAULT_MODEL_OPTION_ID);
     const [recordingDeleteTarget, setRecordingDeleteTarget] = useState<{ id: string; title: string } | null>(null);
     const [noteToSyncToCloud, setNoteToSyncToCloud] = useState<Note | null>(null);
+    const [chatToSyncToCloud, setChatToSyncToCloud] = useState<ChatSession | null>(null);
     const [recordingToSyncToCloud, setRecordingToSyncToCloud] = useState<{ id: string; title: string } | null>(null);
     const [isSelectedNoteMenuOpen, setIsSelectedNoteMenuOpen] = useState(false);
     const [isSelectedChatMenuOpen, setIsSelectedChatMenuOpen] = useState(false);
@@ -1921,7 +1958,6 @@ export default function DashboardApp() {
         const handleAuthStateUpdate = (_event: any, latest: AuthState) => {
             if (!mounted) return;
             setAuthState({ ...DEFAULT_AUTH_STATE, ...(latest || {}) });
-            setProKeyStatus('');
         };
         ipcRenderer.on('auth-state-updated', handleAuthStateUpdate);
 
@@ -2034,7 +2070,7 @@ export default function DashboardApp() {
 
     useEffect(() => {
         const handleCloudTrialExhausted = (_event: any, payload: any) => {
-            const message = String(payload?.message || '').trim() || 'Cloud Trial Exhausted. Switched to Local processing';
+            const message = String(payload?.message || '').trim() || 'Cloud starter credits exhausted. Switched to Local processing';
             pushRecordingNotice('warning', message);
         };
 
@@ -2055,6 +2091,10 @@ export default function DashboardApp() {
                     .map((item: unknown) => normalizeSyncConflict(item))
                     .filter(Boolean) as SyncConflict[];
                 setSyncConflicts(normalized);
+                const reviewResult = await ipcRenderer.invoke('sync:get-review');
+                if (mounted && reviewResult?.status === 'success' && reviewResult.review) {
+                    setLegacySyncReview(reviewResult.review);
+                }
             } catch (_error) {
                 // No-op: conflicts are optional and can arrive via event stream.
             }
@@ -2091,6 +2131,29 @@ export default function DashboardApp() {
             ipcRenderer.removeListener('sync:conflicts-updated', handleSyncConflictsUpdated);
         };
     }, []);
+
+    const openLegacySyncReview = useCallback(() => {
+        setLegacySyncReviewError('');
+        setIsLegacySyncReviewOpen(true);
+    }, []);
+
+    const acknowledgeLegacySyncReview = useCallback(async () => {
+        if (isLegacySyncReviewBusy) return;
+        setIsLegacySyncReviewBusy(true);
+        setLegacySyncReviewError('');
+        try {
+            const result = await ipcRenderer.invoke('sync:review-legacy', { action: 'acknowledge' });
+            if (result?.status !== 'success') {
+                throw new Error(result?.message || 'Unable to acknowledge the sync review.');
+            }
+            setLegacySyncReview(result.review || { status: 'reviewed', reviewStatus: 'reviewed' });
+            setIsLegacySyncReviewOpen(false);
+        } catch (error: any) {
+            setLegacySyncReviewError(error?.message || 'Unable to acknowledge the sync review.');
+        } finally {
+            setIsLegacySyncReviewBusy(false);
+        }
+    }, [isLegacySyncReviewBusy]);
 
     const applyRecordingsFromSource = useCallback((
         incoming: RecordingItem[],
@@ -2267,25 +2330,54 @@ export default function DashboardApp() {
     useEffect(() => {
         if (activeLibraryTabKey && activeLibraryTabKey.startsWith('ask:')) {
             const chatId = activeLibraryTabKey.substring(4);
+            const runtime = chatRuntimeByIdRef.current.get(chatId);
+            if (runtime?.isLoading) {
+                showChatRuntime(runtime);
+                setActiveChatSessionId(chatId === 'global' ? null : chatId);
+                return;
+            }
             if (chatId === 'global') {
-                setGlobalAskMessages([]);
-                setGlobalAskDraft('');
-                setGlobalAskProgressSteps([]);
-                setGlobalAskLoading(false);
+                const emptyRuntime: ChatRuntimeView = runtime || {
+                    chatId,
+                    requestId: null,
+                    assistantMessageId: null,
+                    messages: [],
+                    draft: '',
+                    progressSteps: [],
+                    isLoading: false,
+                    contextOptionIds: [],
+                    lastSequence: 0,
+                    isNewChat: false,
+                    initialTitle: 'New Chat',
+                    persisted: false,
+                };
+                chatRuntimeByIdRef.current.set(chatId, emptyRuntime);
+                showChatRuntime(emptyRuntime);
                 setActiveChatSessionId(null);
-                setGlobalAskContextOptionIds([]);
             } else {
                 const chat = chatsData.chats.find((c) => c.id === chatId);
                 if (chat) {
-                    setGlobalAskMessages(chat.messages || []);
-                    setGlobalAskProgressSteps([]);
-                    setGlobalAskLoading(false);
+                    const idleRuntime: ChatRuntimeView = {
+                        chatId,
+                        requestId: null,
+                        assistantMessageId: null,
+                        messages: chat.messages || runtime?.messages || [],
+                        draft: runtime?.draft || '',
+                        progressSteps: [],
+                        isLoading: false,
+                        contextOptionIds: (chat as any).contextOptionIds || runtime?.contextOptionIds || [],
+                        lastSequence: runtime?.lastSequence || 0,
+                        isNewChat: false,
+                        initialTitle: chat.title || 'Untitled Chat',
+                        persisted: true,
+                    };
+                    chatRuntimeByIdRef.current.set(chatId, idleRuntime);
+                    showChatRuntime(idleRuntime);
                     setActiveChatSessionId(chat.id);
-                    setGlobalAskContextOptionIds((chat as any).contextOptionIds || []);
                 }
             }
         }
-    }, [activeLibraryTabKey, chatsData.chats]);
+    }, [activeLibraryTabKey, chatsData.chats, showChatRuntime]);
 
     const updateSettings = useCallback(async (patch: Record<string, any>) => {
         const updated = await ipcRenderer.invoke('update-ui-settings', patch);
@@ -2516,7 +2608,7 @@ export default function DashboardApp() {
     const modeLabel = useMemo(() => {
         if (authState.isLoggedIn && authState.plan === 'pro') return 'Founder Active';
         if (authState.isLoggedIn && authState.plan === 'standard') return 'Pioneer Active';
-        if (authState.isLoggedIn) return 'Free Trial';
+        if (authState.isLoggedIn) return 'Cloud Starter';
         if (settings.mode === 'byok') return 'BYOK Mode';
         return 'Free / Local Mode';
     }, [authState.isLoggedIn, authState.plan, settings.mode]);
@@ -3041,6 +3133,12 @@ export default function DashboardApp() {
         const valid = globalAskContextOptionIds.filter((id) => globalAskContextOptions.some((entry) => entry.id === id));
         if (valid.length !== globalAskContextOptionIds.length) {
             setGlobalAskContextOptionIds(valid);
+            const tabKey = activeLibraryTabKeyRef.current || '';
+            if (tabKey.startsWith('ask:')) {
+                const chatId = tabKey.substring(4);
+                const runtime = chatRuntimeByIdRef.current.get(chatId);
+                if (runtime) chatRuntimeByIdRef.current.set(chatId, { ...runtime, contextOptionIds: valid });
+            }
         }
     }, [globalAskContextOptionIds, globalAskContextOptions]);
 
@@ -3343,22 +3441,14 @@ export default function DashboardApp() {
         return groups;
     }, [visibleSidebarFolderIdSet, visibleSidebarFolders]);
 
-    const sidebarSearchQuery = librarySearch.trim().toLowerCase();
-    const isSidebarSearchActive = sidebarSearchQuery.length > 0;
-
     const visibleSidebarNotes = useMemo(
         () => sidebarNotes.filter((note) => {
             if (pinnedNoteIdSet.has(note.id)) return false;
             const folderId = String(note.folderId || '').trim();
             if (folderId && hiddenFolderIdsInMainSidebar.has(folderId)) return false;
-            if (!sidebarSearchQuery) return true;
-            const searchableText = [
-                note.title,
-                note.text,
-            ].join(' ').toLowerCase();
-            return searchableText.includes(sidebarSearchQuery);
+            return true;
         }),
-        [hiddenFolderIdsInMainSidebar, pinnedNoteIdSet, sidebarNotes, sidebarSearchQuery],
+        [hiddenFolderIdsInMainSidebar, pinnedNoteIdSet, sidebarNotes],
     );
 
     const visibleSidebarNotesByFolderId = useMemo(() => {
@@ -3392,15 +3482,9 @@ export default function DashboardApp() {
             if (pinnedRecordingIdSet.has(entry.id)) return false;
             const folderId = String(entry.folderId || '').trim();
             if (folderId && hiddenFolderIdsInMainSidebar.has(folderId)) return false;
-            if (!sidebarSearchQuery) return true;
-            const searchableText = [
-                entry.title,
-                entry.summary,
-                entry.transcript,
-            ].join(' ').toLowerCase();
-            return searchableText.includes(sidebarSearchQuery);
+            return true;
         }),
-        [hiddenFolderIdsInMainSidebar, pinnedRecordingIdSet, sidebarRecordings, sidebarSearchQuery],
+        [hiddenFolderIdsInMainSidebar, pinnedRecordingIdSet, sidebarRecordings],
     );
 
     const visibleSidebarRecordingsByFolderId = useMemo(() => {
@@ -3417,30 +3501,17 @@ export default function DashboardApp() {
     }, [visibleSidebarFolderIdSet, visibleSidebarRecordings]);
 
     const rootSidebarRecordings = useMemo(
-        () => {
-            if (isSidebarSearchActive) {
-                return visibleSidebarRecordings;
-            }
-            return visibleSidebarRecordings.filter((entry) => {
-                const folderId = String(entry.folderId || '').trim();
-                if (!folderId) return true;
-                return !visibleSidebarFolderIdSet.has(folderId);
-            });
-        },
-        [isSidebarSearchActive, visibleSidebarFolderIdSet, visibleSidebarRecordings],
+        () => visibleSidebarRecordings.filter((entry) => {
+            const folderId = String(entry.folderId || '').trim();
+            if (!folderId) return true;
+            return !visibleSidebarFolderIdSet.has(folderId);
+        }),
+        [visibleSidebarFolderIdSet, visibleSidebarRecordings],
     );
 
     const visibleSidebarChats = useMemo(
         () => chatsData.chats
-            .filter((chat) => {
-                if (pinnedChatIdSet.has(chat.id)) return false;
-                if (!isSidebarSearchActive) return true;
-                const searchableText = [
-                    chat.title,
-                    ...(Array.isArray(chat.messages) ? chat.messages.map((entry) => entry.content || '') : []),
-                ].join(' ').toLowerCase();
-                return searchableText.includes(sidebarSearchQuery);
-            })
+            .filter((chat) => !pinnedChatIdSet.has(chat.id))
             .sort((a, b) => {
                 const aLastMessage = Array.isArray(a.messages) && a.messages.length > 0
                     ? a.messages[a.messages.length - 1]
@@ -3452,7 +3523,7 @@ export default function DashboardApp() {
                 const bTime = bLastMessage?.createdAt || b.updatedAt || b.createdAt || 0;
                 return bTime - aTime;
             }),
-        [chatsData.chats, isSidebarSearchActive, pinnedChatIdSet, sidebarSearchQuery],
+        [chatsData.chats, pinnedChatIdSet],
     );
 
     const pinSidebarEntity = useCallback((item: SidebarPinnedItem) => {
@@ -3946,7 +4017,6 @@ export default function DashboardApp() {
     ]);
 
     const openAskTab = useCallback(() => {
-        isPersistingChatRef.current = false;
         const askTab: LibraryTab = { type: 'ask', id: 'global' };
         const askKey = getLibraryTabKey(askTab);
         setOpenLibraryTabs((previous) => {
@@ -4749,18 +4819,14 @@ export default function DashboardApp() {
         if (normalizedFolderId && !sidebarFolders.some((f) => f.id === normalizedFolderId)) {
             return;
         }
-        const targetChat = chatsData.chats.find((entry) => entry.id === chatId);
-        if (!targetChat) return;
-        const nextSession: ChatSession = {
-            ...targetChat,
-            folderId: normalizedFolderId,
-            updatedAt: Date.now(),
-        };
         setChatsData((previous) => ({
             ...previous,
-            chats: previous.chats.map((entry) => (entry.id === chatId ? nextSession : entry)),
+            chats: previous.chats.map((entry) => (
+                entry.id === chatId ? { ...entry, folderId: normalizedFolderId, updatedAt: Date.now() } : entry
+            )),
         }));
-        ipcRenderer.send('save-chat', nextSession);
+        void ipcRenderer.invoke('chats:update-metadata', { id: chatId, folderId: normalizedFolderId })
+            .catch((error: unknown) => console.error('Failed to move chat:', error));
         if (normalizedFolderId) {
             setExpandedFolderIds((prev) => {
                 const next = new Set(prev);
@@ -4772,7 +4838,7 @@ export default function DashboardApp() {
         setNoteMenuFolderOptionsForId(null);
         setActiveMoveToFolderTarget(null);
         setFolderSearchQuery('');
-    }, [chatsData.chats, sidebarFolders]);
+    }, [sidebarFolders]);
 
     const openMoveToFolderPopover = useCallback((target: { type: 'note' | 'recording' | 'chat'; id: string }) => {
         setSidebarMenuTarget(null);
@@ -4969,6 +5035,14 @@ export default function DashboardApp() {
     const deleteChatById = useCallback((chatId: string, title: string = 'Untitled Chat') => {
         if (!chatId) return;
         if (!window.confirm(`Permanently delete "${title || 'Untitled Chat'}"?`)) return;
+        const runtime = chatRuntimeByIdRef.current.get(chatId);
+        if (runtime?.requestId && runtime.isLoading) {
+            runtime.persisted = true;
+            chatRuntimeByIdRef.current.delete(chatId);
+            void ipcRenderer.invoke('chat:v2:cancel', { requestId: runtime.requestId })
+                .then(() => ipcRenderer.invoke('chat:v2:acknowledge', { requestId: runtime.requestId }))
+                .catch(() => undefined);
+        }
         ipcRenderer.send('delete-chat', chatId);
         setChatsData((previous) => ({
             ...previous,
@@ -5009,7 +5083,8 @@ export default function DashboardApp() {
                         title: newTitle,
                         updatedAt: Date.now(),
                     };
-                    ipcRenderer.send('save-chat', chatSession);
+                    void ipcRenderer.invoke('chats:update-metadata', { id: chatId, title: newTitle })
+                        .catch((error: unknown) => console.error('Failed to rename chat:', error));
                     return chatSession;
                 }
                 return c;
@@ -5018,26 +5093,54 @@ export default function DashboardApp() {
         });
     }, []);
 
-    const toggleChatCloudSync = useCallback((chatId: string) => {
-        if (!chatId) return;
-        if (notesData.isAuthenticated !== true) return;
-        setChatsData((previous) => {
-            const updated = previous.chats.map((c) => {
-                if (c.id === chatId) {
-                    const nextSynced = !c.isCloudSynced;
-                    const chatSession = {
-                        ...c,
-                        isCloudSynced: nextSynced,
-                        updatedAt: Date.now(),
-                    };
-                    ipcRenderer.send('save-chat', chatSession);
-                    return chatSession;
-                }
-                return c;
+    const applyChatCloudPolicy = useCallback(async (chat: ChatSession, policy: 'enabled' | 'paused') => {
+        try {
+            const result = await ipcRenderer.invoke('sync:v2:set-cloud-policy', {
+            entityType: 'chats',
+            localId: chat.id,
+            policy,
+            expectedLocalRevision: chat.localRevision,
             });
-            return { ...previous, chats: updated };
-        });
-    }, [notesData.isAuthenticated]);
+            if (result?.status !== 'success' || !result.item) {
+                pushSyncToast({
+                    level: 'error',
+                    code: result?.code || 'SYNC_POLICY_FAILED',
+                    message: result?.message || 'Failed to update chat sync policy.',
+                });
+                return false;
+            }
+            setChatsData((previous) => ({
+                ...previous,
+                chats: previous.chats.map((entry) => entry.id === chat.id ? result.item : entry),
+            }));
+            return true;
+        } catch (error: unknown) {
+            pushSyncToast({
+                level: 'error',
+                code: 'SYNC_POLICY_FAILED',
+                message: error instanceof Error ? error.message : 'Failed to update chat sync policy.',
+            });
+            return false;
+        }
+    }, [pushSyncToast]);
+
+    const toggleChatCloudSync = useCallback((chatId: string) => {
+        if (!chatId || notesData.isAuthenticated !== true) return;
+        const chat = chatsDataRef.current.chats.find((entry) => entry.id === chatId);
+        if (!chat) return;
+        if (!chat.isCloudSynced) {
+            setChatToSyncToCloud(chat);
+            return;
+        }
+        void applyChatCloudPolicy(chat, 'paused');
+    }, [applyChatCloudPolicy, notesData.isAuthenticated]);
+
+    const confirmSyncChatToCloud = useCallback(async () => {
+        if (!chatToSyncToCloud) return;
+        if (await applyChatCloudPolicy(chatToSyncToCloud, 'enabled')) {
+            setChatToSyncToCloud(null);
+        }
+    }, [applyChatCloudPolicy, chatToSyncToCloud]);
 
     const startChatRename = useCallback((chat: ChatSession) => {
         setRenamingChatId(chat.id);
@@ -5255,20 +5358,49 @@ export default function DashboardApp() {
         });
     }, [noteTitleRenameDraft, saveSelectedNote, selectedNote]);
 
+    const applyNoteCloudPolicy = useCallback(async (note: Note, policy: 'enabled' | 'paused') => {
+        setNoteActionError('');
+        try {
+            const result = await ipcRenderer.invoke('sync:v2:set-cloud-policy', {
+                entityType: 'notes',
+                localId: note.id,
+                policy,
+                expectedLocalRevision: note.localRevision,
+            });
+            if (result?.status !== 'success' || !result.item) {
+                const message = result?.message || 'Failed to update sync preference.';
+                setNoteActionError(message);
+                pushSyncToast({ level: 'error', code: result?.code || 'SYNC_POLICY_FAILED', message });
+                return false;
+            }
+            setNotesData((previous) => ({
+                ...previous,
+                notes: previous.notes.map((entry) => entry.id === note.id ? normalizeDashboardNote(result.item) : entry),
+            }));
+            return true;
+        } catch (error: any) {
+            const message = error?.message || 'Failed to update sync preference.';
+            setNoteActionError(message);
+            pushSyncToast({ level: 'error', code: 'SYNC_POLICY_FAILED', message });
+            return false;
+        }
+    }, [pushSyncToast]);
+
     const toggleSelectedNoteCloudSync = useCallback(() => {
         if (!selectedNote || notesData.isAuthenticated !== true) return;
         if (selectedNote.isCloudSynced === false) {
             setNoteToSyncToCloud(selectedNote);
         } else {
-            saveSelectedNote({ isCloudSynced: false });
+            void applyNoteCloudPolicy(selectedNote, 'paused');
         }
-    }, [notesData.isAuthenticated, saveSelectedNote, selectedNote]);
+    }, [applyNoteCloudPolicy, notesData.isAuthenticated, selectedNote]);
 
-    const confirmSyncNoteToCloud = useCallback(() => {
+    const confirmSyncNoteToCloud = useCallback(async () => {
         if (!noteToSyncToCloud) return;
-        saveSelectedNote({ isCloudSynced: true });
-        setNoteToSyncToCloud(null);
-    }, [noteToSyncToCloud, saveSelectedNote]);
+        if (await applyNoteCloudPolicy(noteToSyncToCloud, 'enabled')) {
+            setNoteToSyncToCloud(null);
+        }
+    }, [applyNoteCloudPolicy, noteToSyncToCloud]);
 
     const toggleSelectedRecordingCloudSync = useCallback(async () => {
         if (!selectedRecording || notesData.isAuthenticated !== true) return;
@@ -5281,9 +5413,11 @@ export default function DashboardApp() {
         }
         setRecordingActionError('');
         try {
-            const result = await ipcRenderer.invoke('recordings:update-metadata', {
-                id: selectedRecording.id,
-                isCloudSynced: false,
+            const result = await ipcRenderer.invoke('sync:v2:set-cloud-policy', {
+                entityType: 'recordings',
+                localId: selectedRecording.id,
+                policy: 'paused',
+                expectedLocalRevision: selectedRecording.localRevision,
             });
             if (result?.status !== 'success') {
                 setRecordingActionError(result?.message || 'Failed to update sync preference');
@@ -5299,9 +5433,12 @@ export default function DashboardApp() {
         if (!recordingToSyncToCloud) return;
         setRecordingActionError('');
         try {
-            const result = await ipcRenderer.invoke('recordings:update-metadata', {
-                id: recordingToSyncToCloud.id,
-                isCloudSynced: true,
+            const current = recordings.find((entry) => entry.id === recordingToSyncToCloud.id);
+            const result = await ipcRenderer.invoke('sync:v2:set-cloud-policy', {
+                entityType: 'recordings',
+                localId: recordingToSyncToCloud.id,
+                policy: 'enabled',
+                expectedLocalRevision: current?.localRevision,
             });
             if (result?.status !== 'success') {
                 setRecordingActionError(result?.message || 'Failed to update sync preference');
@@ -5312,7 +5449,7 @@ export default function DashboardApp() {
         } catch (error: any) {
             setRecordingActionError(error?.message || 'Failed to update sync preference');
         }
-    }, [recordingToSyncToCloud, refreshRecordings]);
+    }, [recordingToSyncToCloud, recordings, refreshRecordings]);
 
     const createLinkedNoteForSelectedRecording = useCallback(async () => {
         if (!selectedRecording) return;
@@ -5774,31 +5911,6 @@ export default function DashboardApp() {
     const logout = async () => {
         const latest = await ipcRenderer.invoke('logout');
         setAuthState({ ...DEFAULT_AUTH_STATE, ...(latest || {}) });
-        setProKeyStatus('');
-    };
-
-    const fetchTempProKey = async () => {
-        setProKeyStatus('Requesting temporary Deepgram key...');
-        const result = await ipcRenderer.invoke('fetch-pro-temp-deepgram-key', {
-            purpose: 'dashboard-check',
-            forceRefresh: true,
-        });
-
-        if (result?.status === 'success') {
-            let expiresText = 'expiration unknown';
-            if (result.expiresAt) {
-                const dt = typeof result.expiresAt === 'number'
-                    ? new Date(result.expiresAt > 1_000_000_000_000 ? result.expiresAt : result.expiresAt * 1000)
-                    : new Date(result.expiresAt);
-                if (!Number.isNaN(dt.getTime())) {
-                    expiresText = dt.toLocaleString();
-                }
-            }
-            setProKeyStatus(`Temporary key fetched (${expiresText}).`);
-            return;
-        }
-
-        setProKeyStatus(`Failed to fetch temporary key: ${result?.message || 'Unknown error'}`);
     };
 
     const stopRecordModeSystemAudioMonitor = useCallback(() => {
@@ -6497,7 +6609,7 @@ export default function DashboardApp() {
 	    const shellSidebarStoredWidth = clampSidebarWidth(Number(settings.layout?.sidebarWidth || SIDEBAR_WIDTH_DEFAULT));
 	    const shellSidebarExpandedWidth = liveSidebarWidth ?? shellSidebarStoredWidth;
 	    const shellSidebarWidth = shellSidebarCollapsed ? 0 : shellSidebarExpandedWidth;
-	    const showMacTrafficLightsInset = !isDashboardWindowFullScreen && process.platform === 'darwin';
+	    const showMacTrafficLightsInset = !isDashboardWindowFullScreen && platform === 'darwin';
 	    const sidebarTitleInset = showMacTrafficLightsInset
 	        ? Math.max(8, MAC_TRAFFIC_LIGHT_GUTTER - 12)
 	        : 8;
@@ -6534,7 +6646,7 @@ export default function DashboardApp() {
 	        { key: 'notes', label: 'Notes', icon: FileText },
 	        { key: 'recordings', label: 'Recordings', icon: Mic },
 	        { key: 'chats', label: 'Chats', icon: MessageCircle },
-	        { key: 'private', label: 'Private', icon: Lock },
+	        { key: 'private', label: 'Sync paused', icon: Lock },
 	        { key: 'cloud', label: 'Cloud', icon: Cloud },
 	    ];
 
@@ -6600,10 +6712,39 @@ export default function DashboardApp() {
         const renderRecordingNoticeStack = () => {
             const hasNotices = recordingNotices.length > 0;
             const hasConflicts = syncConflicts.length > 0;
-            if (!hasNotices && !hasConflicts) return null;
+            const hasLegacyReview = legacySyncReview.status === 'review' && !isLegacySyncReviewNoticeDismissed;
+            if (!hasNotices && !hasConflicts && !hasLegacyReview) return null;
 
             return (
                 <div className="fixed bottom-5 left-5 z-[170] flex w-[min(360px,calc(100vw-2rem))] flex-col gap-2 pointer-events-none">
+                    {hasLegacyReview ? (
+                        <div className="pointer-events-auto rounded-lg border border-blue-200 bg-blue-50 px-3 py-2.5 text-blue-700 shadow-xl">
+                            <div className="flex items-start gap-2">
+                                <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-blue-100">
+                                    <Cloud size={14} />
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                    <div className="text-xs font-semibold leading-5">Sync review required</div>
+                                    <div className="text-xs leading-relaxed">Legacy changes are safely quarantined and will not be uploaded automatically.</div>
+                                    <button
+                                        className="mt-2 inline-flex h-7 items-center gap-1.5 rounded-md border border-blue-300 px-2.5 text-[11px] font-semibold hover:bg-blue-100 transition-colors"
+                                        onClick={openLegacySyncReview}
+                                    >
+                                        <Search size={12} />
+                                        Review safely
+                                    </button>
+                                </div>
+                                <button
+                                    className="-mr-1 -mt-1 h-6 w-6 shrink-0 inline-flex items-center justify-center rounded-md text-blue-600 hover:bg-blue-100 transition-colors"
+                                    onClick={() => setIsLegacySyncReviewNoticeDismissed(true)}
+                                    aria-label="Dismiss sync review notice"
+                                    title="Dismiss for now"
+                                >
+                                    <X size={13} strokeWidth={2.5} />
+                                </button>
+                            </div>
+                        </div>
+                    ) : null}
                     {syncConflicts.map((conflict) => {
                         const key = getSyncConflictKey(conflict);
                         const isResolving = resolvingSyncConflictKeys.includes(key);
@@ -8145,11 +8286,7 @@ export default function DashboardApp() {
                                             <div className="mt-1 space-y-1">
                                                 {(() => {
                                                     const rows: React.ReactNode[] = [];
-                                                    if (isSidebarSearchActive) {
-                                                        return null;
-                                                    } else {
-                                                        renderFolderBranch('', 0, new Set()).forEach((row) => rows.push(row));
-                                                    }
+                                                    renderFolderBranch('', 0, new Set()).forEach((row) => rows.push(row));
                                                     if (!rows.length) {
                                                         return (
                                                             <div className="px-2.5 py-2 text-xs text-stone-500 italic">
@@ -8349,9 +8486,7 @@ export default function DashboardApp() {
                                                     };
 
                                                     const rows: React.ReactNode[] = [];
-                                                    const notesList = isSidebarSearchActive
-                                                        ? visibleSidebarNotes
-                                                        : (visibleSidebarNotesByFolderId.get('') || []);
+                                                    const notesList = visibleSidebarNotesByFolderId.get('') || [];
                                                     const hasMoreNotes = notesList.length > 10;
                                                     const displayedNotes = notesList.slice(0, 10);
                                                     displayedNotes.forEach((note) => rows.push(renderNoteRow(note, 0)));
@@ -8376,7 +8511,7 @@ export default function DashboardApp() {
                                                     if (!rows.length) {
                                                         return (
                                                             <div className="px-2.5 py-2 text-xs italic text-stone-500">
-                                                                {isSidebarSearchActive ? 'No notes match this search.' : 'No notes yet.'}
+                                                                No notes yet.
                                                             </div>
                                                         );
                                                     }
@@ -8457,7 +8592,7 @@ export default function DashboardApp() {
 	                                                if (!displayedRecordings.length) {
 	                                                    return (
 	                                                        <div className="px-2.5 py-2 text-xs italic text-stone-500">
-	                                                            {isSidebarSearchActive ? 'No recordings match this search.' : 'No recordings yet.'}
+                                                            No recordings yet.
 	                                                        </div>
 	                                                    );
 	                                                }
@@ -9181,7 +9316,7 @@ export default function DashboardApp() {
 	                                                        isAuthenticated={notesData.isAuthenticated === true}
 	                                                        isCloudSynced={chatSession.isCloudSynced === true}
 	                                                        onCloudSyncToggle={() => toggleChatCloudSync(chatSession.id)}
-	                                                        cloudSyncTooltip={!notesData.isAuthenticated ? 'Sign in to enable cloud sync' : chatSession.isCloudSynced === true ? 'Keep private on this device' : 'Sync this chat to cloud'}
+	                                                        cloudSyncTooltip={!notesData.isAuthenticated ? 'Sign in to enable cloud sync' : chatSession.isCloudSynced === true ? 'Pause future sync; any remote copy will remain' : 'Enable cloud sync for this chat'}
                                                             menuRef={selectedChatMenuRef}
                                                             isMenuOpen={isSelectedChatMenuOpen}
                                                             onMenuToggle={() => setIsSelectedChatMenuOpen((previous) => !previous)}
@@ -9340,8 +9475,34 @@ export default function DashboardApp() {
                                                     onModelOptionChange={setGlobalAskModelOptionId}
                                                     contextOptions={globalAskContextOptions}
                                                     selectedContextOptionIds={globalAskContextOptionIds}
-                                                    onContextOptionChange={setGlobalAskContextOptionIds}
-                                                    onDraftChange={setGlobalAskDraft}
+                                                    onContextOptionChange={(optionIds) => {
+                                                        setGlobalAskContextOptionIds(optionIds);
+                                                        const tabKey = activeLibraryTabKeyRef.current || '';
+                                                        if (!tabKey.startsWith('ask:')) return;
+                                                        const chatId = tabKey.substring(4);
+                                                        const runtime = chatRuntimeByIdRef.current.get(chatId);
+                                                        if (runtime) {
+                                                            chatRuntimeByIdRef.current.set(chatId, { ...runtime, contextOptionIds: optionIds });
+                                                        }
+                                                    }}
+                                                    onDraftChange={(draft) => {
+                                                        setGlobalAskDraft(draft);
+                                                        const tabKey = activeLibraryTabKeyRef.current || '';
+                                                        if (!tabKey.startsWith('ask:')) return;
+                                                        const chatId = tabKey.substring(4);
+                                                        const runtime = chatRuntimeByIdRef.current.get(chatId);
+                                                        if (runtime) {
+                                                            chatRuntimeByIdRef.current.set(chatId, { ...runtime, draft });
+                                                        }
+                                                    }}
+                                                    onCancel={() => {
+                                                        const tabKey = activeLibraryTabKeyRef.current || '';
+                                                        if (!tabKey.startsWith('ask:')) return;
+                                                        const runtime = chatRuntimeByIdRef.current.get(tabKey.substring(4));
+                                                        if (runtime?.requestId && runtime.isLoading) {
+                                                            void ipcRenderer.invoke('chat:v2:cancel', { requestId: runtime.requestId });
+                                                        }
+                                                    }}
                                                     onSelectLibraryItem={(kind, id) => selectLibraryItem({ type: kind, id })}
                                                     resolveCitationTitle={resolveCitationTitle}
                                                     onCreateNote={(text) => {
@@ -9377,6 +9538,11 @@ export default function DashboardApp() {
                                                     onSend={(payload?: GlobalAskSendPayload) => {
                                                         const text = String(payload?.prompt ?? globalAskDraft).trim();
                                                         if (!text || globalAskLoading) return;
+                                                        const currentTabKey = activeLibraryTabKeyRef.current || '';
+                                                        if (!currentTabKey.startsWith('ask:')) return;
+                                                        const currentChatId = currentTabKey.substring(4);
+                                                        const isNewChat = currentChatId === 'global';
+                                                        const chatId = isNewChat ? crypto.randomUUID() : currentChatId;
                                                         const historyForRequest = globalAskMessages
                                                             .slice(-16)
                                                             .map((entry) => ({
@@ -9392,12 +9558,51 @@ export default function DashboardApp() {
                                                             || (resolvedContextSelections.length === 1
                                                                 ? resolvedContextSelections[0]
                                                                 : resolvedContextSelections);
-                                                        const userMessage: AskMessage = { id: `u-${Date.now()}`, role: 'user', content: text, createdAt: Date.now() };
-                                                        const streamingMessage: AskMessage = { id: 'a-streaming', role: 'assistant', content: '', createdAt: Date.now() };
-                                                        setGlobalAskMessages((prev) => [...prev, userMessage, streamingMessage]);
-                                                        setGlobalAskDraft('');
-                                                        setGlobalAskLoading(true);
-                                                        setGlobalAskProgressSteps([]);
+                                                        const now = Date.now();
+                                                        const requestId = crypto.randomUUID();
+                                                        const assistantMessageId = `a-${requestId}`;
+                                                        const userMessage: AskMessage = { id: `u-${crypto.randomUUID()}`, role: 'user', content: text, createdAt: now };
+                                                        const streamingMessage: AskMessage = { id: assistantMessageId, role: 'assistant', content: '', createdAt: now };
+                                                        const clientMessages = [...globalAskMessages, userMessage, streamingMessage];
+                                                        const fallbackTitle = text.split('\n')[0].slice(0, 40).trim() || 'New Chat';
+                                                        const existingChat = chatsDataRef.current.chats.find((chat) => chat.id === chatId);
+                                                        const runtime: ChatRuntimeView = {
+                                                            chatId,
+                                                            requestId,
+                                                            assistantMessageId,
+                                                            messages: clientMessages,
+                                                            draft: '',
+                                                            isLoading: true,
+                                                            progressSteps: [],
+                                                            contextOptionIds: globalAskContextOptionIds,
+                                                            lastSequence: 0,
+                                                            isNewChat,
+                                                            initialTitle: isNewChat ? fallbackTitle : (existingChat?.title || 'Untitled Chat'),
+                                                            persisted: false,
+                                                        };
+                                                        chatRuntimeByIdRef.current.set(chatId, runtime);
+                                                        showChatRuntime(runtime);
+
+                                                        if (isNewChat) {
+                                                            const initialSynced = notesData.isAuthenticated === true && settings.syncSettings?.strictPrivacyMode !== true;
+                                                            const newSession: ChatSession = {
+                                                                id: chatId,
+                                                                title: fallbackTitle,
+                                                                messages: [...globalAskMessages, userMessage],
+                                                                isCloudSynced: initialSynced,
+                                                                createdAt: now,
+                                                                updatedAt: now,
+                                                                contextOptionIds: globalAskContextOptionIds,
+                                                            };
+                                                            setChatsData((previous) => ({ ...previous, chats: [...previous.chats, newSession] }));
+                                                            ipcRenderer.send('save-chat', newSession);
+                                                            chatRuntimeByIdRef.current.delete('global');
+                                                            setOpenLibraryTabs((previous) => previous.map((tab) => (
+                                                                tab.type === 'ask' && tab.id === 'global' ? { type: 'ask', id: chatId } : tab
+                                                            )));
+                                                            setActiveLibraryTabKey(`ask:${chatId}`);
+                                                            setActiveChatSessionId(chatId);
+                                                        }
 
                                                         const modelSel = payload?.modelSelection || fallbackModelSelection;
                                                         const modelOverride = modelSel.mode === 'byok'
@@ -9407,13 +9612,45 @@ export default function DashboardApp() {
                                                                 : undefined;
                                                         const providerOverride = modelSel.mode === 'byok' ? modelSel.provider : undefined;
 
-                                                        ipcRenderer.send('chat:send', {
+                                                        void ipcRenderer.invoke('chat:v2:start', {
+                                                            version: 2,
+                                                            requestId,
+                                                            assistantMessageId,
                                                             prompt: text,
                                                             chatHistory: historyForRequest,
                                                             modelOverride,
                                                             providerOverride,
                                                             contextSelection,
-                                                            chatId: activeLibraryTabKey,
+                                                            chatId,
+                                                            clientMessages,
+                                                            contextOptionIds: globalAskContextOptionIds,
+                                                            isNewChat,
+                                                            initialTitle: runtime.initialTitle,
+                                                        }).then((result: any) => {
+                                                            if (result?.accepted) return;
+                                                            const current = chatRuntimeByIdRef.current.get(chatId);
+                                                            if (!current || current.requestId !== requestId) return;
+                                                            applyChatStreamEvent({
+                                                                version: 2,
+                                                                requestId,
+                                                                chatId,
+                                                                assistantMessageId,
+                                                                sequence: current.lastSequence + 1,
+                                                                type: 'failed',
+                                                                message: result?.error || 'Chat request was not accepted.',
+                                                            });
+                                                        }).catch((error: unknown) => {
+                                                            const current = chatRuntimeByIdRef.current.get(chatId);
+                                                            if (!current || current.requestId !== requestId) return;
+                                                            applyChatStreamEvent({
+                                                                version: 2,
+                                                                requestId,
+                                                                chatId,
+                                                                assistantMessageId,
+                                                                sequence: current.lastSequence + 1,
+                                                                type: 'failed',
+                                                                message: error instanceof Error ? error.message : 'Failed to start chat.',
+                                                            });
                                                         });
                                                     }}
                                                 />
@@ -9436,7 +9673,7 @@ export default function DashboardApp() {
                                             isAuthenticated={notesData.isAuthenticated === true}
                                             isCloudSynced={selectedNote.isCloudSynced !== false}
                                             onCloudSyncToggle={toggleSelectedNoteCloudSync}
-                                            cloudSyncTooltip={!notesData.isAuthenticated ? 'Sign in to enable cloud sync' : selectedNote.isCloudSynced !== false ? 'Keep private on this device' : 'Sync this note to cloud'}
+                                            cloudSyncTooltip={!notesData.isAuthenticated ? 'Sign in to enable cloud sync' : selectedNote.isCloudSynced !== false ? 'Pause future sync; any remote copy will remain' : 'Enable cloud sync for this note'}
                                             rightActions={
                                                 <HoverTooltip label="Pop out note">
                                                     <button
@@ -9678,7 +9915,7 @@ export default function DashboardApp() {
                                             isAuthenticated={notesData.isAuthenticated === true}
                                             isCloudSynced={selectedRecording.isCloudSynced !== false}
                                             onCloudSyncToggle={() => void toggleSelectedRecordingCloudSync()}
-                                            cloudSyncTooltip={!notesData.isAuthenticated ? 'Sign in to enable cloud sync' : selectedRecording.isCloudSynced !== false ? 'Keep private on this device' : 'Sync this recording to cloud'}
+                                            cloudSyncTooltip={!notesData.isAuthenticated ? 'Sign in to enable cloud sync' : selectedRecording.isCloudSynced !== false ? 'Pause future sync; any remote copy will remain' : 'Enable cloud sync for this recording'}
                                             rightActions={
                                                 <>
                                                     <div className="inline-flex h-8 items-stretch gap-0.5 rounded-lg border es-global-outline p-0.5">
@@ -9978,7 +10215,7 @@ export default function DashboardApp() {
                                                     <div className="flex items-center justify-between mb-3">
                                                         <div className="flex items-center gap-2">
                                                             <Cloud size={18} className="text-sky-500" />
-                                                            <h3 className="text-sm font-semibold es-general-text">Sync recording to cloud?</h3>
+                                                            <h3 className="text-sm font-semibold es-general-text">Enable cloud sync?</h3>
                                                         </div>
                                                         <HoverTooltip label="Close">
                                                             <button
@@ -9990,7 +10227,7 @@ export default function DashboardApp() {
                                                         </HoverTooltip>
                                                     </div>
                                                     <p className="text-xs text-stone-600 leading-normal">
-                                                        Are you sure you want to sync "{recordingToSyncToCloud.title || 'Untitled recording'}" to the cloud? This will back up the recording and make it accessible across all your devices.
+                                                        Sync "{recordingToSyncToCloud.title || 'Untitled recording'}" to the cloud and make it available on your signed-in devices. Pausing sync later will stop future uploads but will not delete an existing remote copy.
                                                     </p>
                                                     <div className="mt-4 flex justify-end gap-2">
                                                         <button
@@ -10003,51 +10240,7 @@ export default function DashboardApp() {
                                                             className="px-3 py-1.5 text-xs font-semibold rounded-md bg-sky-600 text-white hover:bg-sky-700 transition-colors shadow-sm"
                                                             onClick={() => void confirmSyncRecordingToCloud()}
                                                         >
-                                                            Sync to Cloud
-                                                        </button>
-                                                    </div>
-                                                </div>
-                                            </div>
-                                        ) : null}
-
-                                        {noteToSyncToCloud ? (
-                                            <div
-                                                className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 backdrop-blur-sm p-6"
-                                                onClick={() => setNoteToSyncToCloud(null)}
-                                            >
-                                                <div
-                                                    className="w-full max-w-sm rounded-xl border es-global-outline es-general-background shadow-xl p-4"
-                                                    onClick={(event) => event.stopPropagation()}
-                                                >
-                                                    <div className="flex items-center justify-between mb-3">
-                                                        <div className="flex items-center gap-2">
-                                                            <Cloud size={18} className="text-sky-500" />
-                                                            <h3 className="text-sm font-semibold es-general-text">Sync note to cloud?</h3>
-                                                        </div>
-                                                        <HoverTooltip label="Close">
-                                                            <button
-                                                                className="p-1 rounded-md text-stone-400 hover:text-stone-600 es-general-item-hover transition-colors"
-                                                                onClick={() => setNoteToSyncToCloud(null)}
-                                                            >
-                                                                <X size={14} />
-                                                            </button>
-                                                        </HoverTooltip>
-                                                    </div>
-                                                    <p className="text-xs text-stone-600 leading-normal">
-                                                        Are you sure you want to sync "{noteToSyncToCloud.title || 'Untitled note'}" to the cloud? This will back up the note and make it accessible across all your devices.
-                                                    </p>
-                                                    <div className="mt-4 flex justify-end gap-2">
-                                                        <button
-                                                            className="px-3 py-1.5 text-xs font-semibold rounded-md border es-global-outline bg-transparent es-general-item-hover transition-colors shadow-sm"
-                                                            onClick={() => setNoteToSyncToCloud(null)}
-                                                        >
-                                                            Cancel
-                                                        </button>
-                                                        <button
-                                                            className="px-3 py-1.5 text-xs font-semibold rounded-md bg-sky-600 text-white hover:bg-sky-700 transition-colors shadow-sm"
-                                                            onClick={confirmSyncNoteToCloud}
-                                                        >
-                                                            Sync to Cloud
+                                                            Enable Sync
                                                         </button>
                                                     </div>
                                                 </div>
@@ -10095,7 +10288,7 @@ export default function DashboardApp() {
                                                                 <RecordingSummaryAnimation streamingSummaryText={streamingSummaryText} />
                                                             ) : selectedRecording.summary ? (
                                                                 <div className="es-md-prose es-writing-text max-w-none [&>*:first-child]:mt-0 [&>*:first-child]:pt-0">
-                                                                    <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={markdownComponents}>
+                                                                    <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={markdownComponents} urlTransform={markdownUrlTransform}>
                                                                         {selectedRecording.summary}
                                                                     </ReactMarkdown>
                                                                 </div>
@@ -10147,6 +10340,175 @@ export default function DashboardApp() {
                     </div>
                 </main>
             </div >
+            {chatToSyncToCloud ? (
+                <div
+                    className="fixed inset-0 z-[95] flex items-center justify-center bg-stone-900/40 backdrop-blur-sm p-6"
+                    onClick={() => setChatToSyncToCloud(null)}
+                >
+                    <div
+                        className="w-full max-w-sm rounded-xl border es-global-outline es-general-background shadow-xl p-4"
+                        onClick={(event) => event.stopPropagation()}
+                    >
+                        <div className="flex items-center justify-between mb-3">
+                            <div className="flex items-center gap-2">
+                                <Cloud size={18} className="text-sky-500" />
+                                <h3 className="text-sm font-semibold es-general-text">Enable cloud sync?</h3>
+                            </div>
+                            <HoverTooltip label="Close">
+                                <button
+                                    className="p-1 rounded-md text-stone-400 hover:text-stone-600 es-general-item-hover transition-colors"
+                                    onClick={() => setChatToSyncToCloud(null)}
+                                >
+                                    <X size={14} />
+                                </button>
+                            </HoverTooltip>
+                        </div>
+                        <p className="text-xs text-stone-600 leading-normal">
+                            Sync "{chatToSyncToCloud.title || 'Untitled Chat'}" to the cloud and make it available on your signed-in devices. Pausing sync later will stop future uploads but will not delete an existing remote copy.
+                        </p>
+                        <div className="mt-4 flex justify-end gap-2">
+                            <button
+                                className="px-3 py-1.5 text-xs font-semibold rounded-md border es-global-outline bg-transparent es-general-item-hover transition-colors shadow-sm"
+                                onClick={() => setChatToSyncToCloud(null)}
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                className="px-3 py-1.5 text-xs font-semibold rounded-md bg-sky-600 text-white hover:bg-sky-700 transition-colors shadow-sm"
+                                onClick={() => void confirmSyncChatToCloud()}
+                            >
+                                Enable Sync
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            ) : null}
+            {noteToSyncToCloud ? (
+                <div
+                    className="fixed inset-0 z-[95] flex items-center justify-center bg-stone-900/40 backdrop-blur-sm p-6"
+                    onClick={() => setNoteToSyncToCloud(null)}
+                >
+                    <div
+                        className="w-full max-w-sm rounded-xl border es-global-outline es-general-background shadow-xl p-4"
+                        onClick={(event) => event.stopPropagation()}
+                    >
+                        <div className="flex items-center justify-between mb-3">
+                            <div className="flex items-center gap-2">
+                                <Cloud size={18} className="text-sky-500" />
+                                <h3 className="text-sm font-semibold es-general-text">Enable cloud sync?</h3>
+                            </div>
+                            <HoverTooltip label="Close">
+                                <button
+                                    className="p-1 rounded-md text-stone-400 hover:text-stone-600 es-general-item-hover transition-colors"
+                                    onClick={() => setNoteToSyncToCloud(null)}
+                                >
+                                    <X size={14} />
+                                </button>
+                            </HoverTooltip>
+                        </div>
+                        <p className="text-xs text-stone-600 leading-normal">
+                            Sync "{noteToSyncToCloud.title || 'Untitled note'}" to the cloud and make it available on your signed-in devices. Pausing sync later will stop future uploads but will not delete an existing remote copy.
+                        </p>
+                        <div className="mt-4 flex justify-end gap-2">
+                            <button
+                                className="px-3 py-1.5 text-xs font-semibold rounded-md border es-global-outline bg-transparent es-general-item-hover transition-colors shadow-sm"
+                                onClick={() => setNoteToSyncToCloud(null)}
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                className="px-3 py-1.5 text-xs font-semibold rounded-md bg-sky-600 text-white hover:bg-sky-700 transition-colors shadow-sm"
+                                onClick={confirmSyncNoteToCloud}
+                            >
+                                Enable Sync
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            ) : null}
+            {isLegacySyncReviewOpen ? (
+                <div
+                    className="fixed inset-0 z-[100] flex items-center justify-center bg-stone-900/40 backdrop-blur-sm p-6"
+                    role="presentation"
+                    onClick={() => {
+                        if (!isLegacySyncReviewBusy) setIsLegacySyncReviewOpen(false);
+                    }}
+                >
+                    <div
+                        className="w-full max-w-lg rounded-2xl border es-global-outline es-general-background shadow-2xl p-5"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="legacy-sync-review-title"
+                        onClick={(event) => event.stopPropagation()}
+                    >
+                        <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-start gap-3 min-w-0">
+                                <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-100 text-blue-700">
+                                    <Cloud size={18} />
+                                </div>
+                                <div className="min-w-0">
+                                    <h2 id="legacy-sync-review-title" className="text-base font-semibold es-general-text">Review legacy sync state</h2>
+                                    <p className="mt-1 text-xs leading-relaxed es-general-secondary-text">
+                                        An older sync queue was quarantined during the migration. Nothing from it has been uploaded automatically, and your local notes, recordings, chats, and folders are unchanged.
+                                    </p>
+                                </div>
+                            </div>
+                            <button
+                                className="h-7 w-7 shrink-0 rounded-md inline-flex items-center justify-center es-general-item-hover es-general-text"
+                                onClick={() => setIsLegacySyncReviewOpen(false)}
+                                disabled={isLegacySyncReviewBusy}
+                                aria-label="Close sync review"
+                            >
+                                <X size={14} />
+                            </button>
+                        </div>
+
+                        <div className="mt-4 rounded-xl border es-global-separator bg-black/[0.03] px-3 py-2.5 text-xs es-general-secondary-text">
+                            <div className="flex items-center justify-between gap-3">
+                                <span>Quarantined on</span>
+                                <span className="font-medium es-general-text">
+                                    {legacySyncReview.quarantinedAt
+                                        ? new Date(legacySyncReview.quarantinedAt).toLocaleString()
+                                        : 'Unknown'}
+                                </span>
+                            </div>
+                            <div className="mt-1 flex items-center justify-between gap-3">
+                                <span>Legacy queue size</span>
+                                <span className="font-medium es-general-text">
+                                    {Number(legacySyncReview.payloadBytes || 0) > 0
+                                        ? `${Math.max(1, Math.ceil(Number(legacySyncReview.payloadBytes) / 1024))} KB`
+                                        : 'Not available'}
+                                </span>
+                            </div>
+                        </div>
+
+                        <p className="mt-4 text-xs leading-relaxed es-general-secondary-text">
+                            Keep it quarantined while you continue using the new sync system. Acknowledging this review only clears the warning; it does not upload, delete, or merge the legacy changes.
+                        </p>
+                        {legacySyncReviewError ? (
+                            <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                                {legacySyncReviewError}
+                            </div>
+                        ) : null}
+                        <div className="mt-5 flex items-center justify-end gap-2">
+                            <button
+                                className="px-3 py-1.5 text-xs font-semibold rounded-md border es-global-outline bg-transparent es-general-item-hover transition-colors disabled:opacity-50"
+                                onClick={() => setIsLegacySyncReviewOpen(false)}
+                                disabled={isLegacySyncReviewBusy}
+                            >
+                                Review later
+                            </button>
+                            <button
+                                className="px-3 py-1.5 text-xs font-semibold rounded-md bg-blue-600 text-white hover:bg-blue-700 transition-colors shadow-sm disabled:opacity-50"
+                                onClick={() => void acknowledgeLegacySyncReview()}
+                                disabled={isLegacySyncReviewBusy}
+                            >
+                                {isLegacySyncReviewBusy ? 'Saving…' : 'Acknowledge & keep quarantined'}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            ) : null}
             {isSettingsModalOpen ? (
                 <div
                     className="fixed inset-0 z-[90] flex items-center justify-center p-3 sm:p-6"
@@ -10251,9 +10613,7 @@ export default function DashboardApp() {
                                             settings={settings}
                                             authState={authState}
                                             modeLabel={modeLabel}
-                                            proKeyStatus={proKeyStatus}
                                             updateSettings={updateSettings}
-                                            fetchTempProKey={fetchTempProKey}
                                             logout={logout}
                                         />
                                     ) : activeSettingsTab === 'storageSync' ? (

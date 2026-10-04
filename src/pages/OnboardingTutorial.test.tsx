@@ -26,9 +26,18 @@ const mockIpc = {
     send: jest.fn(),
 };
 
-Object.defineProperty(window, 'require', {
+Object.defineProperty(window, 'escribolt', {
     configurable: true,
-    value: jest.fn(() => ({ ipcRenderer: mockIpc })),
+    value: {
+        request: (...args: any[]) => (mockIpc.invoke as any)(...args),
+        command: (...args: any[]) => (mockIpc.send as any)(...args),
+        subscribe: (channel: string, listener: (...args: any[]) => void) => {
+            const wrapped = (_event: any, ...args: any[]) => listener(...args);
+            mockIpc.on(channel, wrapped);
+            return () => (mockIpc.removeListener as any)(channel, wrapped);
+        },
+        openExternal: jest.fn(async () => ({ status: 'success' })),
+    },
 });
 
 Object.defineProperty(navigator, 'mediaDevices', {

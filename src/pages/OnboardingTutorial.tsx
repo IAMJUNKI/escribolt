@@ -17,8 +17,7 @@ import {
 } from 'lucide-react';
 import type { Note, RecordingItem, RecordModeStatus } from '../types';
 import OnboardingStepLayout from './OnboardingStepLayout';
-
-const { ipcRenderer } = window.require('electron');
+import { ipcRenderer } from '../electronBridge';
 
 type TutorialStepId = 'dictation' | 'recording' | 'quick-note';
 type TutorialTaskState = 'pending' | 'active' | 'completed' | 'skipped';

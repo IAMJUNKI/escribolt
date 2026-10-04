@@ -1,0 +1,109 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const preloadSource = fs.readFileSync(path.join(__dirname, 'escriboltPreload.js'), 'utf8');
+
+function loadPreload(surface, { precedingSurface = '' } = {}) {
+  let exposedBridge = null;
+  const invocations = [];
+  const commands = [];
+  const listeners = new Map();
+  const electron = {
+    contextBridge: {
+      exposeInMainWorld(name, bridge) {
+        assert.equal(name, 'escribolt');
+        exposedBridge = bridge;
+      },
+    },
+    ipcRenderer: {
+      invoke(channel, ...args) {
+        invocations.push([channel, ...args]);
+        return Promise.resolve({ status: 'success' });
+      },
+      send(channel, ...args) {
+        commands.push([channel, ...args]);
+      },
+      on(channel, listener) {
+        listeners.set(channel, listener);
+      },
+      removeListener(channel, listener) {
+        if (listeners.get(channel) === listener) listeners.delete(channel);
+      },
+    },
+  };
+  const argv = ['electron', 'app'];
+  if (precedingSurface) argv.push(`--escribolt-surface=${precedingSurface}`);
+  argv.push(`--escribolt-surface=${surface}`);
+
+  vm.runInNewContext(preloadSource, {
+    Error,
+    Object,
+    Set,
+    String,
+    TypeError,
+    process: { argv },
+    require(moduleName) {
+      if (moduleName === 'electron') return electron;
+      throw new Error(`Unexpected preload dependency: ${moduleName}`);
+    },
+  });
+
+  return { bridge: exposedBridge, commands, invocations, listeners };
+}
+
+test('dashboard exposes only its approved IPC capabilities', async () => {
+  const { bridge, invocations } = loadPreload('dashboard');
+  await bridge.request('auth:start-login');
+  await bridge.request('routing:v2:resolve', { capability: 'chat' });
+  await bridge.request('billing:open-portal');
+  await bridge.request('billing:get-subscription');
+  await bridge.request('chat:v2:active');
+  await bridge.request('sync:v2:set-cloud-policy', { entityType: 'note', id: 'note-1' });
+  await bridge.request('sync:v2:duplicate-to-current-account', { entityType: 'note', id: 'note-1' });
+  await bridge.request('sync:review-legacy', { action: 'acknowledge' });
+  assert.deepEqual(invocations.map(([channel]) => channel), [
+    'auth:start-login',
+    'routing:v2:resolve',
+    'billing:open-portal',
+    'billing:get-subscription',
+    'chat:v2:active',
+    'sync:v2:set-cloud-policy',
+    'sync:v2:duplicate-to-current-account',
+    'sync:review-legacy',
+  ]);
+  assert.throws(() => bridge.command('window-move', { x: 1, y: 2 }), /not allowed on dashboard/);
+});
+
+test('the appended BrowserWindow role wins over a preceding process argument', () => {
+  const { bridge } = loadPreload('widget', { precedingSurface: 'dashboard' });
+  assert.throws(() => bridge.request('get-auth-state'), /not allowed on widget/);
+  assert.doesNotThrow(() => bridge.request('get-ui-settings'));
+});
+
+test('subscriptions never expose the Electron event object', () => {
+  const { bridge, listeners } = loadPreload('sticky');
+  const received = [];
+  const unsubscribe = bridge.subscribe('load-note', (...args) => received.push(args));
+  listeners.get('load-note')({ sender: 'must-not-cross-the-bridge' }, { id: 'note-1' });
+  assert.deepEqual(received, [[{ id: 'note-1' }]]);
+  unsubscribe();
+  assert.equal(listeners.has('load-note'), false);
+});
+
+test('external links are available only on surfaces that render links', async () => {
+  const dashboard = loadPreload('dashboard');
+  const sticky = loadPreload('sticky');
+  const widget = loadPreload('widget');
+
+  await dashboard.bridge.openExternal('https://example.com/');
+  await sticky.bridge.openExternal('https://example.com/');
+  assert.deepEqual(dashboard.invocations, [['shell:open-external', 'https://example.com/']]);
+  assert.deepEqual(sticky.invocations, [['shell:open-external', 'https://example.com/']]);
+  const widgetResult = await widget.bridge.openExternal('https://example.com/');
+  assert.equal(widgetResult.status, 'error');
+  assert.equal(widgetResult.message, 'External links are not allowed on widget');
+  assert.deepEqual(widget.invocations, []);
+});

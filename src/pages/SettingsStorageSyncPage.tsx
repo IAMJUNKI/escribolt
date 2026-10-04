@@ -29,7 +29,7 @@ export default function SettingsStorageSyncPage({
                     <StorageDefaultRow
                         title="New library items"
                         description={authState.isLoggedIn
-                            ? 'This shared default controls whether new notes, quick notes, recordings, and chats start synced or private on this device.'
+                            ? 'This shared default controls whether new notes, quick notes, recordings, and chats start with cloud sync enabled or paused.'
                             : 'Cloud storage requires sign in. Existing local content stays on this device.'}
                         authState={authState}
                         isCloudStorageActive={storage.isCloudStorageActive}

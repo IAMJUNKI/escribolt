@@ -6,6 +6,8 @@ import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import HoverTooltip from './HoverTooltip';
+import { ipcRenderer, openExternal } from '../electronBridge';
+import { classifyMarkdownUrl, markdownUrlTransform } from '../security/urlPolicy';
 
 export interface AskMessage {
     id: string;
@@ -72,6 +74,7 @@ export interface GlobalAskTabProps {
     onContextOptionChange: (optionIds: string[]) => void;
     onDraftChange: (value: string) => void;
     onSend: (payload?: GlobalAskSendPayload) => void;
+    onCancel?: () => void;
     onSelectLibraryItem?: (kind: 'note' | 'recording', id: string) => void;
     resolveCitationTitle?: (kind: 'note' | 'recording', uuid: string) => string | null;
     onCreateNote?: (text: string) => void;
@@ -603,6 +606,7 @@ export default function GlobalAskTab({
     onContextOptionChange,
     onDraftChange,
     onSend,
+    onCancel,
     onSelectLibraryItem,
     resolveCitationTitle,
     onCreateNote,
@@ -671,7 +675,6 @@ export default function GlobalAskTab({
 
     const handleOpenLoginFlow = useCallback(() => {
         try {
-            const { ipcRenderer } = (window as any).require('electron');
             ipcRenderer.send('open-login-flow');
         } catch (err) {
             console.error('Failed to open login flow:', err);
@@ -698,7 +701,7 @@ export default function GlobalAskTab({
     const isStreaming = useMemo(() => {
         if (!isLoading) return false;
         const lastMsg = messages[messages.length - 1];
-        return lastMsg?.id === 'a-streaming' && !!lastMsg.content;
+        return lastMsg?.role === 'assistant' && !!lastMsg.content;
     }, [isLoading, messages]);
 
     useEffect(() => {
@@ -1110,9 +1113,10 @@ export default function GlobalAskTab({
 
     const renderers = useMemo(() => ({
         a: ({ href, children, ...props }: any) => {
-            if (href && href.startsWith('citation://')) {
-                const parts = href.slice(11).split('/');
-                const [kind, uuid] = parts;
+            const destination = classifyMarkdownUrl(href);
+            if (destination?.kind === 'citation') {
+                const kind = destination.citationKind;
+                const uuid = destination.id;
                 const num = typeof children === 'string' ? children :
                     Array.isArray(children) ? children[0] : '•';
 
@@ -1139,28 +1143,26 @@ export default function GlobalAskTab({
                     </button>
                 );
             }
+            if (!destination || destination.kind !== 'external') {
+                return <span {...props}>{children}</span>;
+            }
             const handleClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
-                if (href && (href.startsWith('http://') || href.startsWith('https://'))) {
-                    e.preventDefault();
-                    try {
-                        const { shell } = window.require('electron');
-                        shell.openExternal(href);
-                    } catch (err) {
-                        console.error('Failed to open external URL:', err);
-                    }
-                }
+                e.preventDefault();
+                e.stopPropagation();
+                void openExternal(destination.url);
             };
             return (
                 <a
-                    href={href}
+                    {...props}
+                    href={destination.url}
                     onClick={handleClick}
                     className="text-[var(--general-eye-catch)] underline hover:opacity-80"
-                    {...props}
                 >
                     {children}
                 </a>
             );
-        }
+        },
+        img: () => null,
     }), [onSelectLibraryItem, showTooltip, scheduleHideTooltip]);
 
     /* ─── Reasoning Trace (active, during loading) ─── */
@@ -1417,16 +1419,29 @@ export default function GlobalAskTab({
                             </HoverTooltip>
                         </div>
 
-                        <button
-                            type="button"
-                            onClick={() => submitDraft()}
-                            disabled={!draft.trim() || isLoading}
-                            className="w-7 h-7 rounded-full inline-flex items-center justify-center bg-[#4CAE6B] text-white hover:opacity-90 disabled:opacity-40 transition-all shadow-sm cursor-pointer"
-                            aria-label="Send message"
-                            title="Send"
-                        >
-                            <Send size={12} />
-                        </button>
+                        {isLoading ? (
+                            <button
+                                type="button"
+                                onClick={onCancel}
+                                disabled={!onCancel}
+                                className="w-7 h-7 rounded-full inline-flex items-center justify-center bg-stone-700 text-white hover:opacity-90 disabled:opacity-40 transition-all shadow-sm cursor-pointer"
+                                aria-label="Stop response"
+                                title="Stop response"
+                            >
+                                <X size={12} strokeWidth={3} />
+                            </button>
+                        ) : (
+                            <button
+                                type="button"
+                                onClick={() => submitDraft()}
+                                disabled={!draft.trim()}
+                                className="w-7 h-7 rounded-full inline-flex items-center justify-center bg-[#4CAE6B] text-white hover:opacity-90 disabled:opacity-40 transition-all shadow-sm cursor-pointer"
+                                aria-label="Send message"
+                                title="Send"
+                            >
+                                <Send size={12} />
+                            </button>
+                        )}
                     </div>
                 </div>
             </div>
@@ -1549,7 +1564,7 @@ export default function GlobalAskTab({
                                         <div key={msg.id} className="flex justify-center my-4 w-full relative group">
                                             <div className="w-full max-w-[96%] text-sm leading-relaxed text-[var(--general-text)] relative pb-6">
                                                 {/* Active reasoning trace for streaming message */}
-                                                {msg.id === 'a-streaming' && isLoading && renderReasoningTrace()}
+                                                {msgIndex === messages.length - 1 && isLoading && renderReasoningTrace()}
 
                                                 {/* Main response content — no visual container */}
                                                 <div className="es-md-prose es-general-text">
@@ -1557,14 +1572,14 @@ export default function GlobalAskTab({
                                                         remarkPlugins={[remarkGfm, remarkMath]}
                                                         rehypePlugins={[rehypeKatex]}
                                                         components={renderers}
-                                                        urlTransform={(url) => url}
+                                                        urlTransform={markdownUrlTransform}
                                                     >
                                                         {formattedContent(msg)}
                                                     </ReactMarkdown>
                                                 </div>
 
                                                 {/* Hover Toolbar (Time left bottom, Actions right bottom) */}
-                                                {msg.id !== 'a-streaming' && (
+                                                {!(msgIndex === messages.length - 1 && isLoading) && (
                                                     <>
                                                         <div className="absolute bottom-0 left-0 opacity-0 group-hover:opacity-100 transition-opacity duration-200 text-[10px] text-[var(--general-secondary-text)] select-none">
                                                             {formattedTime}
@@ -1634,10 +1649,10 @@ export default function GlobalAskTab({
                                 </div>
                                 <div className="min-w-0">
                                     <h4 className="text-sm font-bold text-[var(--general-text)]">
-                                        Try Pro
+                                        Start with free cloud credits
                                     </h4>
                                     <p className="mt-1 text-xs text-[var(--general-secondary-text)] leading-relaxed max-w-2xl">
-                                        Unlock top-tier AI models and agentic RAG to analyze your entire library of notes and recordings, get highly accurate answers, and supercharge your development speed.
+                                        Create an account to get limited cloud starter credits with no card required. Keep using Local mode for free, then upgrade to Pioneer or Founder only when you need more.
                                     </p>
                                 </div>
                             </div>
@@ -1646,7 +1661,7 @@ export default function GlobalAskTab({
                                     onClick={handleOpenLoginFlow}
                                     className="h-9 px-4 rounded-xl bg-gradient-to-r from-[#4CAE6B] to-emerald-500 text-white text-xs font-semibold hover:opacity-95 hover:scale-[1.02] active:scale-98 transition-all shadow-md shadow-[#4CAE6B]/15 flex items-center justify-center cursor-pointer"
                                 >
-                                    Get the free trial
+                                    Start free
                                 </button>
                                 <button
                                     onClick={() => {

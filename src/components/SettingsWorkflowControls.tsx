@@ -2,8 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Cloud, Lock, Sparkles } from 'lucide-react';
 import type { AuthState, ProcessingLocation, UiSettings, UsageSummary } from '../types';
 import { SettingsRow, SettingsSection } from './SettingsLayout';
-
-const { ipcRenderer } = window.require('electron');
+import { ipcRenderer } from '../electronBridge';
 
 const DEFAULT_SHORTCUTS: NonNullable<UiSettings['shortcuts']> = {
     dictationHoldPreset: 'fn_hold',

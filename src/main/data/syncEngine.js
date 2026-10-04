@@ -5,8 +5,15 @@ const {
   normalizeNoteEntry,
   normalizeRecordingEntry,
 } = require('./domainStores');
+const crypto = require('crypto');
+const { buildRemotePayload, createMutationId, queueCloudMutationsForCollections } = require('./cloudMutationService');
+const {
+  buildSyncV2PushChunks: buildNormalizedSyncV2PushChunks,
+  discoverSyncV2Capabilities,
+  hasMoreSyncV2PullPages,
+} = require('./syncV2Protocol');
 
-const SYNC_ENTITY_TYPES = ['folders', 'recordings', 'notes', 'chats'];
+const SYNC_ENTITY_TYPES = ['folders', 'recordings', 'transcripts', 'notes', 'chats'];
 
 function normalizePendingDeleteList(source = []) {
   const seen = new Set();
@@ -62,6 +69,7 @@ function loadSyncState({
     pendingDeletes: {
       folders: normalizePendingDeleteList(raw.pendingDeletes && raw.pendingDeletes.folders),
       recordings: normalizePendingDeleteList(raw.pendingDeletes && raw.pendingDeletes.recordings),
+      transcripts: normalizePendingDeleteList(raw.pendingDeletes && raw.pendingDeletes.transcripts),
       notes: normalizePendingDeleteList(raw.pendingDeletes && raw.pendingDeletes.notes),
       chats: normalizePendingDeleteList(raw.pendingDeletes && raw.pendingDeletes.chats),
     },
@@ -203,10 +211,15 @@ function buildDeletedItem(entry = {}) {
 
 function normalizeRemoteConflict(conflict = {}) {
   return {
+    conflictId: typeof conflict.conflictId === 'string' ? conflict.conflictId : '',
     entityType: typeof conflict.entityType === 'string' ? conflict.entityType : '',
     entityId: typeof conflict.entityId === 'string' ? conflict.entityId : '',
+    localId: typeof conflict.localId === 'string' ? conflict.localId : '',
     clientPayload: conflict.clientPayload && typeof conflict.clientPayload === 'object' ? conflict.clientPayload : {},
     serverPayload: conflict.serverPayload && typeof conflict.serverPayload === 'object' ? conflict.serverPayload : {},
+    clientVersion: Number.parseInt(conflict.clientVersion, 10) || 0,
+    serverVersion: Number.parseInt(conflict.serverVersion, 10) || 0,
+    reason: typeof conflict.reason === 'string' ? conflict.reason : '',
     createdAt: Number(conflict.createdAt || Date.now()) || Date.now(),
   };
 }
@@ -299,8 +312,10 @@ function normalizeSyncUpdatedAt(item = {}) {
   return Number(item.updatedAt || item.lastModified || item.createdAt || Date.now());
 }
 
-function shouldQueueLocalSyncItem(item = {}) {
+function shouldQueueLocalSyncItem(item = {}, { activeAccountId = '' } = {}) {
   if (!item || item.isCloudSynced !== true || item.deletedAt) return false;
+  if (!activeAccountId || String(item.syncAccountId || '') !== String(activeAccountId)) return false;
+  if (item.cloudPolicy === 'paused' || item.cloudState === 'paused' || item.cloudState === 'conflict') return false;
   const updatedAt = normalizeSyncUpdatedAt(item);
   const syncedAt = Number(item.syncedAt || 0);
   if (item.syncStatus === 'pending' || item.syncStatus === 'failed') return true;
@@ -309,8 +324,11 @@ function shouldQueueLocalSyncItem(item = {}) {
 
 function shouldRunSync({
   hasStoredAuthJwt,
+  getActiveAccountId = () => '',
 } = {}) {
-  return typeof hasStoredAuthJwt === 'function' && hasStoredAuthJwt();
+  return typeof hasStoredAuthJwt === 'function'
+    && hasStoredAuthJwt()
+    && !!String(getActiveAccountId() || '').trim();
 }
 
 function markRecordingsSyncPending({
@@ -357,27 +375,75 @@ function markFoldersSyncPending({
   }).filter(Boolean);
 }
 
+function resolveRemoteLocalIdentity(items = [], remoteId = '', accountId = '') {
+  const existing = items.find((entry) => (
+    String(entry.syncAccountId || '') === String(accountId || '')
+    && String(entry.cloudRemoteId || entry.id || '') === String(remoteId || '')
+  )) || null;
+  if (existing) return { existing, localId: existing.id };
+  // During the first verified full pull, an unbound local item with the exact
+  // canonical id is a legitimate match.  Bind it in place instead of creating
+  // a duplicate that strands the local vault copy.
+  const exactUnbound = items.find((entry) => (
+    String(entry.id || '') === String(remoteId || '')
+    && !String(entry.syncAccountId || '')
+    && !String(entry.cloudRemoteId || '')
+  )) || null;
+  if (exactUnbound) return { existing: exactUnbound, localId: exactUnbound.id };
+  const idCollision = items.some((entry) => (
+    String(entry.id || '') === String(remoteId || '')
+    && String(entry.syncAccountId || '') !== String(accountId || '')
+  ));
+  return {
+    existing: null,
+    localId: idCollision ? crypto.randomUUID() : remoteId,
+  };
+}
+
+function buildRemoteCloudMetadata(remoteRaw = {}, accountId = '') {
+  return {
+    cloudPolicy: 'enabled',
+    cloudRemoteId: String(remoteRaw.id || ''),
+    cloudState: 'synced',
+    isCloudSynced: true,
+    syncAccountId: String(accountId || ''),
+    syncStatus: 'synced',
+  };
+}
+
+function hasProtectedLocalCloudChange(item = {}) {
+  return item.cloudPolicy === 'paused'
+    || item.cloudState === 'paused'
+    || item.cloudState === 'pending'
+    || item.cloudState === 'conflict'
+    || item.cloudState === 'failed'
+    || item.syncStatus === 'pending'
+    || item.syncStatus === 'failed';
+}
+
 function mergeRemoteRecordings(items = [], {
   recordingsData = {},
+  accountId = '',
 } = {}) {
   const incoming = Array.isArray(items) ? items : [];
   if (!incoming.length) return false;
   recordingsData.recordings = Array.isArray(recordingsData.recordings) ? recordingsData.recordings : [];
   let changed = false;
-  const byId = new Map(recordingsData.recordings.map((entry) => [entry.id, entry]));
 
   incoming.forEach((remoteRaw) => {
+    const remoteId = String(remoteRaw && remoteRaw.id || '');
+    if (!remoteId) return;
+    const { existing, localId } = resolveRemoteLocalIdentity(recordingsData.recordings, remoteId, accountId);
     const remote = normalizeRecordingEntry({
       ...remoteRaw,
-      isCloudSynced: true,
-      syncStatus: 'synced',
+      ...buildRemoteCloudMetadata(remoteRaw, accountId),
+      id: localId,
     });
-    const existing = byId.get(remote.id);
 
     if (remote.deletedAt) {
       if (existing) {
-        recordingsData.recordings = recordingsData.recordings.filter((entry) => entry.id !== remote.id);
-        byId.delete(remote.id);
+        if (hasProtectedLocalCloudChange(existing)) return;
+        recordingsData.recordings = recordingsData.recordings.filter((entry) => entry.id !== existing.id);
         changed = true;
       }
       return;
@@ -385,7 +451,6 @@ function mergeRemoteRecordings(items = [], {
 
     if (!existing) {
       recordingsData.recordings.push(remote);
-      byId.set(remote.id, remote);
       changed = true;
       return;
     }
@@ -400,15 +465,69 @@ function mergeRemoteRecordings(items = [], {
         isCloudSynced: true,
         syncStatus: 'synced',
       });
-      const index = recordingsData.recordings.findIndex((entry) => entry.id === remote.id);
+      if (hasProtectedLocalCloudChange(existing)) return;
+      const index = recordingsData.recordings.findIndex((entry) => entry.id === existing.id);
       if (index >= 0) {
         recordingsData.recordings[index] = next;
-        byId.set(remote.id, next);
         changed = true;
       }
     }
   });
 
+  return changed;
+}
+
+// Transcripts are a tenant-scoped child entity on the server, while the
+// desktop vault stores the text on its recording row.  Keep a virtual local
+// identity (recording id) so transcript mutations still get their own binding,
+// cursor, conflict, and outbox lifecycle without duplicating local data.
+function mergeRemoteTranscripts(items = [], {
+  recordingsData = {},
+  accountId = '',
+} = {}) {
+  const recordings = Array.isArray(recordingsData.recordings) ? recordingsData.recordings : [];
+  let changed = false;
+  for (const remote of Array.isArray(items) ? items : []) {
+    const remoteId = String(remote && (remote.recordingId || remote.id) || '');
+    if (!remoteId) continue;
+    const index = recordings.findIndex((entry) => (
+      String(entry.id || '') === remoteId
+      || String(entry.transcriptId || '') === String(remote && remote.id || '')
+      || (String(entry.cloudRemoteId || '') === remoteId && String(entry.syncAccountId || '') === String(accountId || ''))
+    ));
+    if (index < 0) continue;
+    const existing = normalizeRecordingEntry(recordings[index]);
+    if (hasProtectedLocalCloudChange(existing)) continue;
+    const remoteVersion = Number.parseInt(remote.version, 10) || 1;
+    const localVersion = Number.parseInt(existing.version, 10) || 1;
+    if (remote.deletedAt) {
+      if (existing.transcript) {
+        recordings[index] = normalizeRecordingEntry({ ...existing, transcript: '', version: Math.max(localVersion, remoteVersion), updatedAt: remote.updatedAt || Date.now() });
+        changed = true;
+      }
+      continue;
+    }
+    if (remoteVersion > localVersion || (remoteVersion === localVersion && Number(remote.updatedAt || 0) >= Number(existing.updatedAt || 0))) {
+      const transcript = typeof remote.transcript === 'string'
+        ? remote.transcript
+        : (typeof remote.text === 'string' ? remote.text : existing.transcript || '');
+      if (transcript !== String(existing.transcript || '')) {
+        recordings[index] = normalizeRecordingEntry({
+          ...existing,
+          transcriptId: existing.transcriptId || String(remote.id || ''),
+          transcript,
+          version: remoteVersion,
+          updatedAt: remote.updatedAt || Date.now(),
+          cloudRemoteId: existing.cloudRemoteId || remoteId,
+          syncAccountId: accountId,
+          isCloudSynced: true,
+          cloudState: 'synced',
+          syncStatus: 'synced',
+        });
+        changed = true;
+      }
+    }
+  }
   return changed;
 }
 
@@ -463,6 +582,7 @@ function mergeRemoteFolders(items = [], {
   notesData = {},
   recordingsData = {},
   chatsData = {},
+  accountId = '',
 } = {}) {
   const incoming = Array.isArray(items) ? items : [];
   const result = {
@@ -474,23 +594,23 @@ function mergeRemoteFolders(items = [], {
   if (!incoming.length) return result;
   notesData.folders = Array.isArray(notesData.folders) ? notesData.folders : [];
 
-  const byId = new Map(notesData.folders.map((entry) => [entry.id, entry]));
-
   incoming.forEach((remoteRaw) => {
+    const remoteId = String(remoteRaw && remoteRaw.id || '');
+    if (!remoteId) return;
+    const { existing, localId } = resolveRemoteLocalIdentity(notesData.folders, remoteId, accountId);
     const remote = normalizeFolderEntry({
       ...remoteRaw,
-      isCloudSynced: true,
-      syncStatus: 'synced',
+      ...buildRemoteCloudMetadata(remoteRaw, accountId),
+      id: localId,
     });
     if (!remote) return;
-    const existing = byId.get(remote.id);
 
     if (remote.deletedAt) {
       if (existing) {
-        notesData.folders = notesData.folders.filter((entry) => entry.id !== remote.id);
-        byId.delete(remote.id);
+        if (hasProtectedLocalCloudChange(existing)) return;
+        notesData.folders = notesData.folders.filter((entry) => entry.id !== existing.id);
         result.foldersChanged = true;
-        const detached = detachItemsFromFolder(remote.id, {
+        const detached = detachItemsFromFolder(existing.id, {
           notesData,
           recordingsData,
           chatsData,
@@ -504,7 +624,6 @@ function mergeRemoteFolders(items = [], {
 
     if (!existing) {
       notesData.folders.push(remote);
-      byId.set(remote.id, remote);
       result.foldersChanged = true;
       return;
     }
@@ -519,10 +638,10 @@ function mergeRemoteFolders(items = [], {
         isCloudSynced: true,
         syncStatus: 'synced',
       });
-      const index = notesData.folders.findIndex((entry) => entry.id === remote.id);
+      if (hasProtectedLocalCloudChange(existing)) return;
+      const index = notesData.folders.findIndex((entry) => entry.id === existing.id);
       if (index >= 0 && next) {
         notesData.folders[index] = next;
-        byId.set(remote.id, next);
         result.foldersChanged = true;
       }
     }
@@ -539,28 +658,30 @@ function mergeRemoteNotes(items = [], {
   notesData = {},
   closeStickyNote,
   sendStickyNoteLoad,
+  accountId = '',
 } = {}) {
   const incoming = Array.isArray(items) ? items : [];
   if (!incoming.length) return false;
   notesData.notes = Array.isArray(notesData.notes) ? notesData.notes : [];
   let changed = false;
-  const byId = new Map(notesData.notes.map((entry) => [entry.id, entry]));
-
   incoming.forEach((remoteRaw) => {
+    const remoteId = String(remoteRaw && remoteRaw.id || '');
+    if (!remoteId) return;
+    const { existing, localId } = resolveRemoteLocalIdentity(notesData.notes, remoteId, accountId);
     const remote = normalizeNoteEntry({
       ...remoteRaw,
+      ...buildRemoteCloudMetadata(remoteRaw, accountId),
+      id: localId,
       lastModified: remoteRaw.updatedAt,
-      isCloudSynced: true,
     });
-    const existing = byId.get(remote.id);
 
     if (remote.deletedAt) {
       if (existing) {
-        notesData.notes = notesData.notes.filter((entry) => entry.id !== remote.id);
+        if (hasProtectedLocalCloudChange(existing)) return;
+        notesData.notes = notesData.notes.filter((entry) => entry.id !== existing.id);
         if (typeof closeStickyNote === 'function') {
-          closeStickyNote(remote.id);
+          closeStickyNote(existing.id);
         }
-        byId.delete(remote.id);
         changed = true;
       }
       return;
@@ -568,7 +689,6 @@ function mergeRemoteNotes(items = [], {
 
     if (!existing) {
       notesData.notes.push(remote);
-      byId.set(remote.id, remote);
       changed = true;
       return;
     }
@@ -582,13 +702,13 @@ function mergeRemoteNotes(items = [], {
         ...remote,
         isCloudSynced: true,
       });
-      const index = notesData.notes.findIndex((entry) => entry.id === remote.id);
+      if (hasProtectedLocalCloudChange(existing)) return;
+      const index = notesData.notes.findIndex((entry) => entry.id === existing.id);
       if (index >= 0) {
         notesData.notes[index] = next;
-        byId.set(remote.id, next);
         changed = true;
         if (typeof sendStickyNoteLoad === 'function') {
-          sendStickyNoteLoad(remote.id, next);
+          sendStickyNoteLoad(existing.id, next);
         }
       }
     }
@@ -599,25 +719,26 @@ function mergeRemoteNotes(items = [], {
 
 function mergeRemoteChats(items = [], {
   chatsData = {},
+  accountId = '',
 } = {}) {
   const incoming = Array.isArray(items) ? items : [];
   if (!incoming.length) return false;
   chatsData.chats = Array.isArray(chatsData.chats) ? chatsData.chats : [];
   let changed = false;
-  const byId = new Map(chatsData.chats.map((entry) => [entry.id, entry]));
-
   incoming.forEach((remoteRaw) => {
+    const remoteId = String(remoteRaw && remoteRaw.id || '');
+    if (!remoteId) return;
+    const { existing, localId } = resolveRemoteLocalIdentity(chatsData.chats, remoteId, accountId);
     const remote = normalizeChatEntry({
       ...remoteRaw,
-      isCloudSynced: true,
-      syncStatus: 'synced',
+      ...buildRemoteCloudMetadata(remoteRaw, accountId),
+      id: localId,
     });
-    const existing = byId.get(remote.id);
 
     if (remote.deletedAt) {
       if (existing) {
-        chatsData.chats = chatsData.chats.filter((entry) => entry.id !== remote.id);
-        byId.delete(remote.id);
+        if (hasProtectedLocalCloudChange(existing)) return;
+        chatsData.chats = chatsData.chats.filter((entry) => entry.id !== existing.id);
         changed = true;
       }
       return;
@@ -625,7 +746,6 @@ function mergeRemoteChats(items = [], {
 
     if (!existing) {
       chatsData.chats.push(remote);
-      byId.set(remote.id, remote);
       changed = true;
       return;
     }
@@ -640,10 +760,10 @@ function mergeRemoteChats(items = [], {
         isCloudSynced: true,
         syncStatus: 'synced',
       });
-      const index = chatsData.chats.findIndex((entry) => entry.id === remote.id);
+      if (hasProtectedLocalCloudChange(existing)) return;
+      const index = chatsData.chats.findIndex((entry) => entry.id === existing.id);
       if (index >= 0) {
         chatsData.chats[index] = next;
-        byId.set(remote.id, next);
         changed = true;
       }
     }
@@ -668,6 +788,7 @@ function markSyncEntitiesSynced(entityType, ids = [], versionMap = new Map(), {
       changed = true;
       return normalizeFolderEntry({
         ...normalized,
+        cloudState: 'synced',
         syncStatus: 'synced',
         syncedAt,
         version: versionMap.get(normalized.id) || normalized.version,
@@ -679,6 +800,7 @@ function markSyncEntitiesSynced(entityType, ids = [], versionMap = new Map(), {
       changed = true;
       return normalizeRecordingEntry({
         ...entry,
+        cloudState: 'synced',
         syncStatus: 'synced',
         syncedAt,
         version: versionMap.get(entry.id) || entry.version,
@@ -690,6 +812,7 @@ function markSyncEntitiesSynced(entityType, ids = [], versionMap = new Map(), {
       changed = true;
       return normalizeNoteEntry({
         ...entry,
+        cloudState: 'synced',
         syncStatus: 'synced',
         syncedAt,
         version: versionMap.get(entry.id) || entry.version,
@@ -701,6 +824,7 @@ function markSyncEntitiesSynced(entityType, ids = [], versionMap = new Map(), {
       changed = true;
       return normalizeChatEntry({
         ...entry,
+        cloudState: 'synced',
         syncStatus: 'synced',
         syncedAt,
         version: versionMap.get(entry.id) || entry.version,
@@ -723,28 +847,208 @@ function markSyncEntitiesFailed(entityType, ids = [], {
       const normalized = normalizeFolderEntry(entry);
       if (!normalized || !idSet.has(normalized.id)) return normalized;
       changed = true;
-      return normalizeFolderEntry({ ...normalized, syncStatus: 'failed' });
+      return normalizeFolderEntry({ ...normalized, cloudState: 'failed', syncStatus: 'failed' });
     }).filter(Boolean);
   } else if (entityType === 'recordings') {
     recordingsData.recordings = (recordingsData.recordings || []).map((entry) => {
       if (!idSet.has(entry.id)) return entry;
       changed = true;
-      return normalizeRecordingEntry({ ...entry, syncStatus: 'failed' });
+      return normalizeRecordingEntry({ ...entry, cloudState: 'failed', syncStatus: 'failed' });
     });
   } else if (entityType === 'notes') {
     notesData.notes = (notesData.notes || []).map((entry) => {
       if (!idSet.has(entry.id)) return entry;
       changed = true;
-      return normalizeNoteEntry({ ...entry, syncStatus: 'failed' });
+      return normalizeNoteEntry({ ...entry, cloudState: 'failed', syncStatus: 'failed' });
     });
   } else if (entityType === 'chats') {
     chatsData.chats = (chatsData.chats || []).map((entry) => {
       if (!idSet.has(entry.id)) return entry;
       changed = true;
-      return normalizeChatEntry({ ...entry, syncStatus: 'failed' });
+      return normalizeChatEntry({ ...entry, cloudState: 'failed', syncStatus: 'failed' });
     });
   }
   return changed;
+}
+
+function updateLocalSyncV2Entity(entityType, localId, updater, {
+  notesData = {},
+  recordingsData = {},
+  chatsData = {},
+} = {}) {
+  const specs = {
+    folders: { owner: notesData, key: 'folders', normalize: normalizeFolderEntry },
+    recordings: { owner: recordingsData, key: 'recordings', normalize: normalizeRecordingEntry },
+    transcripts: {
+      owner: recordingsData,
+      key: 'recordings',
+      normalize: normalizeRecordingEntry,
+      virtual: true,
+    },
+    notes: { owner: notesData, key: 'notes', normalize: normalizeNoteEntry },
+    chats: { owner: chatsData, key: 'chats', normalize: normalizeChatEntry },
+  };
+  const spec = specs[entityType];
+  if (!spec || typeof updater !== 'function') return false;
+  const list = Array.isArray(spec.owner[spec.key]) ? spec.owner[spec.key] : [];
+  const index = list.findIndex((item) => item && (spec.virtual
+    ? String(item.transcriptId || item.id) === String(localId) || item.id === localId || item.cloudRemoteId === localId
+    : item.id === localId));
+  if (index < 0) return false;
+  const currentRecording = spec.normalize(list[index]);
+  const current = spec.virtual ? {
+    id: currentRecording.id,
+    transcriptId: currentRecording.transcriptId || currentRecording.id,
+    recordingId: currentRecording.id,
+    transcript: currentRecording.transcript || '',
+    version: currentRecording.version,
+    updatedAt: currentRecording.updatedAt,
+    localRevision: currentRecording.localRevision,
+    cloudPolicy: currentRecording.cloudPolicy,
+    cloudState: currentRecording.cloudState,
+    syncStatus: currentRecording.syncStatus,
+    syncAccountId: currentRecording.syncAccountId,
+    cloudRemoteId: currentRecording.cloudRemoteId,
+    isCloudSynced: currentRecording.isCloudSynced,
+  } : currentRecording;
+  const nextInput = updater(current);
+  if (!nextInput) return false;
+  const next = spec.virtual
+    ? spec.normalize({
+      ...currentRecording,
+      ...nextInput,
+      id: currentRecording.id,
+      transcriptId: nextInput.id || nextInput.transcriptId || currentRecording.transcriptId,
+      transcript: nextInput.transcript || nextInput.text || '',
+    })
+    : spec.normalize(nextInput);
+  if (!next) return false;
+  list[index] = next;
+  spec.owner[spec.key] = list;
+  return true;
+}
+
+function applySyncV2PushResult(pushPayloadResult = {}, chunk = [], {
+  cloudSyncStore,
+  runLocalStateTransaction,
+  notesData = {},
+  recordingsData = {},
+  chatsData = {},
+  persistSyncEntityStores: saveEntityStores,
+  upsertPendingSyncConflict,
+  emitSyncStatus,
+} = {}) {
+  if (!cloudSyncStore) return;
+  const entriesByMutationId = new Map((Array.isArray(chunk) ? chunk : [])
+    .map((candidate) => [candidate.entry.mutationId, candidate.entry]));
+  const results = Array.isArray(pushPayloadResult.results) ? pushPayloadResult.results : [];
+  const changes = { folders: false, recordings: false, transcripts: false, notes: false, chats: false };
+
+  const apply = () => {
+    for (const result of results) {
+      const entry = entriesByMutationId.get(result && result.mutationId);
+      if (!entry) continue;
+      const binding = cloudSyncStore.getBindingForLocal(entry.entityType, entry.localId);
+      if (!binding || binding.accountId !== entry.accountId) continue;
+
+      if (result.status === 'applied' || result.status === 'noop') {
+        const canonicalVersion = Math.max(0, Number(result.canonicalVersion || result.canonicalItem?.version || 0));
+        const localItem = getLocalEntityItem(entry.entityType, entry.localId, {
+          notesData,
+          recordingsData,
+          chatsData,
+        });
+        const localMatchesAcknowledgedRevision = localItem
+          && Number(localItem.localRevision || 1) === Number(entry.localRevision || 1);
+        if (entry.operation !== 'delete' && localMatchesAcknowledgedRevision) {
+          changes[entry.entityType] = updateLocalSyncV2Entity(
+            entry.entityType,
+            entry.localId,
+            (current) => ({
+              ...current,
+              ...(result.canonicalItem && typeof result.canonicalItem === 'object' ? result.canonicalItem : {}),
+              id: entry.localId,
+              cloudRemoteId: binding.remoteId,
+              syncAccountId: binding.accountId,
+              cloudPolicy: 'enabled',
+              cloudState: 'synced',
+              isCloudSynced: true,
+              syncStatus: 'synced',
+              syncedAt: Date.now(),
+              localRevision: current.localRevision,
+              version: canonicalVersion || current.version,
+            }),
+            { notesData, recordingsData, chatsData },
+          ) || changes[entry.entityType];
+        }
+        const hasNewerLocalRevision = Number(binding.dirtyRevision || 0) > Number(entry.localRevision || 0)
+          || (localItem && Number(localItem.localRevision || 1) > Number(entry.localRevision || 1));
+        cloudSyncStore.upsertBinding({
+          accountId: binding.accountId,
+          entityType: entry.entityType,
+          localId: entry.localId,
+          remoteId: binding.remoteId,
+          policy: binding.policy,
+          syncState: hasNewerLocalRevision ? 'pending' : 'synced',
+          acknowledgedVersion: canonicalVersion,
+          observedVersion: canonicalVersion,
+          dirtyRevision: Math.max(Number(binding.dirtyRevision || 0), Number(entry.localRevision || 0)),
+        });
+        cloudSyncStore.acknowledgeMutation(entry.mutationId);
+        cloudSyncStore.rebasePendingMutations(
+          binding.accountId,
+          entry.entityType,
+          entry.localId,
+          canonicalVersion,
+        );
+        continue;
+      }
+
+      if (result.status === 'conflict') {
+        cloudSyncStore.setBindingSyncState(entry.entityType, entry.localId, 'conflict');
+        changes[entry.entityType] = updateLocalSyncV2Entity(
+          entry.entityType,
+          entry.localId,
+          (current) => ({ ...current, cloudState: 'conflict', syncStatus: 'failed' }),
+          { notesData, recordingsData, chatsData },
+        ) || changes[entry.entityType];
+        if (typeof upsertPendingSyncConflict === 'function') {
+          upsertPendingSyncConflict({
+            ...result,
+            localId: entry.localId,
+            entityId: String(result.entityId || binding.remoteId || entry.localId),
+            clientVersion: Number(result.clientVersion || entry.baseVersion + 1),
+            serverVersion: Number(result.serverVersion || result.serverPayload?.version || 0),
+            createdAt: Date.now(),
+          });
+        }
+        continue;
+      }
+
+      cloudSyncStore.recordMutationFailure(entry.mutationId, result.reason || result.code || 'rejected');
+      cloudSyncStore.setBindingSyncState(entry.entityType, entry.localId, 'failed');
+      changes[entry.entityType] = updateLocalSyncV2Entity(
+        entry.entityType,
+        entry.localId,
+        (current) => ({ ...current, cloudState: 'failed', syncStatus: 'failed' }),
+        { notesData, recordingsData, chatsData },
+      ) || changes[entry.entityType];
+    }
+
+    if (typeof saveEntityStores === 'function') saveEntityStores(changes);
+  };
+
+  if (typeof runLocalStateTransaction === 'function') runLocalStateTransaction(apply);
+  else apply();
+
+  const rejected = results.filter((result) => result && result.status === 'rejected');
+  if (rejected.length && typeof emitSyncStatus === 'function') {
+    emitSyncStatus({
+      level: 'error',
+      code: 'SYNC_MUTATION_REJECTED',
+      message: String(rejected[0].reason || rejected[0].code || 'A cloud mutation was rejected.'),
+    });
+  }
 }
 
 function persistSyncEntityStores(changeFlags = {}, {
@@ -752,7 +1056,7 @@ function persistSyncEntityStores(changeFlags = {}, {
   persistRecordingsData,
   persistChatsData,
 } = {}) {
-  if (changeFlags.recordings && typeof persistRecordingsData === 'function') {
+  if ((changeFlags.recordings || changeFlags.transcripts) && typeof persistRecordingsData === 'function') {
     persistRecordingsData({ triggerSync: false });
   }
   if ((changeFlags.notes || changeFlags.folders) && typeof persistNotesData === 'function') {
@@ -770,10 +1074,13 @@ function markAllCloudSyncItemsFailed({
   persistNotesData,
   persistRecordingsData,
   persistChatsData,
+  activeAccountId = '',
 } = {}) {
+  const belongsToActiveAccount = (entry) => !activeAccountId
+    || String(entry && entry.syncAccountId || '') === String(activeAccountId);
   notesData.folders = (notesData.folders || []).map((entry) => {
     const normalized = normalizeFolderEntry(entry);
-    if (normalized && normalized.isCloudSynced) {
+    if (normalized && normalized.isCloudSynced && belongsToActiveAccount(normalized)) {
       return normalizeFolderEntry({
         ...normalized,
         syncStatus: 'failed',
@@ -782,7 +1089,7 @@ function markAllCloudSyncItemsFailed({
     return normalized;
   }).filter(Boolean);
   recordingsData.recordings = (recordingsData.recordings || []).map((entry) => {
-    if (entry.isCloudSynced) {
+    if (entry.isCloudSynced && belongsToActiveAccount(entry)) {
       return normalizeRecordingEntry({
         ...entry,
         syncStatus: 'failed',
@@ -792,7 +1099,7 @@ function markAllCloudSyncItemsFailed({
   });
   notesData.notes = (notesData.notes || []).map((entry) => {
     const normalized = normalizeNoteEntry(entry);
-    if (normalized.isCloudSynced) {
+    if (normalized.isCloudSynced && belongsToActiveAccount(normalized)) {
       return normalizeNoteEntry({
         ...normalized,
         syncStatus: 'failed',
@@ -801,7 +1108,7 @@ function markAllCloudSyncItemsFailed({
     return normalized;
   });
   chatsData.chats = (chatsData.chats || []).map((entry) => {
-    if (entry.isCloudSynced) {
+    if (entry.isCloudSynced && belongsToActiveAccount(entry)) {
       return normalizeChatEntry({
         ...entry,
         syncStatus: 'failed',
@@ -840,6 +1147,23 @@ function getSyncEntityItems(entityType, {
 } = {}) {
   if (entityType === 'folders') return notesData.folders || [];
   if (entityType === 'recordings') return recordingsData.recordings || [];
+  if (entityType === 'transcripts') {
+    return (recordingsData.recordings || []).map((recording) => ({
+      id: recording.transcriptId || recording.id,
+      transcriptId: recording.transcriptId || recording.id,
+      recordingId: recording.id,
+      transcript: recording.transcript || '',
+      version: recording.version,
+      updatedAt: recording.updatedAt,
+      localRevision: recording.localRevision,
+      cloudPolicy: recording.cloudPolicy,
+      cloudState: recording.cloudState,
+      syncStatus: recording.syncStatus,
+      syncAccountId: recording.syncAccountId,
+      cloudRemoteId: recording.cloudRemoteId,
+      isCloudSynced: recording.isCloudSynced,
+    }));
+  }
   if (entityType === 'notes') return notesData.notes || [];
   if (entityType === 'chats') return chatsData.chats || [];
   return [];
@@ -859,17 +1183,24 @@ function getPendingDeleteMap(entityType, pendingDeletes = {}) {
 function buildSyncItemForOutbox(entityType, outboxEntry = {}, {
   pendingDeletes = {},
   stores = {},
+  activeAccountId = '',
 } = {}) {
   const pendingDelete = getPendingDeleteMap(entityType, pendingDeletes).get(outboxEntry.id);
   if (pendingDelete) {
     return buildDeletedItem(pendingDelete);
   }
   const localItem = getLocalEntityItem(entityType, outboxEntry.id, stores);
-  if (!localItem || localItem.isCloudSynced !== true) {
+  if (!localItem
+    || localItem.isCloudSynced !== true
+    || !activeAccountId
+    || String(localItem.syncAccountId || '') !== String(activeAccountId)
+    || localItem.cloudPolicy === 'paused'
+    || localItem.cloudState === 'paused') {
     return null;
   }
   return {
     ...localItem,
+    id: localItem.cloudRemoteId || localItem.id,
     updatedAt: normalizeSyncUpdatedAt(localItem),
   };
 }
@@ -880,11 +1211,12 @@ function refreshSyncOutboxFromLocalState({
   addSyncOutboxItem: queueSyncOutboxItem,
   persistSyncState: saveSyncState,
   entityTypes = SYNC_ENTITY_TYPES,
+  activeAccountId = '',
 } = {}) {
   let changed = false;
   for (const entityType of entityTypes) {
     for (const item of getSyncEntityItems(entityType, stores)) {
-      if (!shouldQueueLocalSyncItem(item)) continue;
+      if (!shouldQueueLocalSyncItem(item, { activeAccountId })) continue;
       const beforeLength = (syncState.outbox && syncState.outbox[entityType] || []).length;
       if (typeof queueSyncOutboxItem === 'function') {
         queueSyncOutboxItem(entityType, {
@@ -911,6 +1243,7 @@ function buildSyncPushChunks({
   maxItems = 0,
   maxBytes = 0,
   entityTypes = SYNC_ENTITY_TYPES,
+  activeAccountId = '',
 } = {}) {
   if (typeof refreshOutbox === 'function') {
     refreshOutbox();
@@ -924,6 +1257,7 @@ function buildSyncPushChunks({
       const item = buildSyncItemForOutbox(entityType, entry, {
         pendingDeletes: syncState.pendingDeletes,
         stores,
+        activeAccountId,
       });
       if (item) {
         candidates.push({ entityType, item });
@@ -1072,6 +1406,13 @@ async function resolveSyncConflict(conflict = {}, resolution, {
   getLocalEntityItem: findLocalEntityItem,
   requestJson,
   backendBaseUrl = '',
+  cloudSyncStore = null,
+  getActiveAccountId = () => '',
+  runLocalStateTransaction,
+  notesData = {},
+  recordingsData = {},
+  chatsData = {},
+  persistSyncEntityStores,
 } = {}) {
   const entityType = conflict.entityType;
   const entityId = conflict.entityId;
@@ -1087,25 +1428,91 @@ async function resolveSyncConflict(conflict = {}, resolution, {
     throw new Error('Not authenticated');
   }
 
+  const accountId = String(getActiveAccountId() || '').trim();
+  const binding = cloudSyncStore && accountId && typeof cloudSyncStore.getBindingForRemote === 'function'
+    ? cloudSyncStore.getBindingForRemote(accountId, entityType, entityId)
+    : null;
+  const localId = conflict.localId || (binding && binding.localId) || entityId;
+  const localItem = typeof findLocalEntityItem === 'function'
+    ? findLocalEntityItem(entityType, localId)
+    : null;
+
+  // Paused divergence conflicts are intentionally local records: there is no
+  // server conflict row to address until the user chooses a side.
+  if (String(conflict.conflictId || '').startsWith('paused:')) {
+    if (resolution === 'client_wins') {
+      if (!localItem || !cloudSyncStore || !accountId) throw new Error('Local item not found for conflict resolution');
+      const currentBinding = cloudSyncStore.getBindingForLocal(entityType, localId);
+      const remoteId = currentBinding && currentBinding.remoteId ? currentBinding.remoteId : entityId;
+      const revision = Math.max(1, Number(localItem.localRevision || 1));
+      const mutationId = createMutationId({ accountId, entityType, localId, localRevision: revision, operation: 'upsert' });
+      cloudSyncStore.queueMutation({
+        mutationId,
+        accountId,
+        entityType,
+        localId,
+        localRevision: revision,
+        baseVersion: Number(currentBinding && currentBinding.acknowledgedVersion || conflict.serverVersion || 0),
+        operation: 'upsert',
+        payload: buildRemotePayload(localItem, remoteId, { cloudSyncStore, accountId }),
+      });
+      cloudSyncStore.setBindingSyncState(entityType, localId, 'pending');
+      return { status: 'queued', conflictId: conflict.conflictId, entityType, entityId };
+    }
+    const canonical = conflict.serverPayload && typeof conflict.serverPayload === 'object'
+      ? conflict.serverPayload
+      : null;
+    if (!canonical || !localItem) throw new Error('Canonical paused content is unavailable');
+    const applyLocal = () => {
+      updateLocalSyncV2Entity(entityType, localId, (current) => ({
+        ...current,
+        ...canonical,
+        id: localId,
+        cloudRemoteId: (binding && binding.remoteId) || current.cloudRemoteId,
+        syncAccountId: accountId,
+        cloudPolicy: 'paused',
+        cloudState: 'paused',
+        syncStatus: 'synced',
+        syncedAt: Date.now(),
+        localRevision: current.localRevision,
+      }), { notesData, recordingsData, chatsData });
+      if (binding) {
+        cloudSyncStore.upsertBinding({
+          ...binding,
+          policy: 'paused',
+          syncState: 'paused',
+          acknowledgedVersion: Number(conflict.serverVersion || canonical.version || 0),
+          observedVersion: Number(conflict.serverVersion || canonical.version || 0),
+          observedPayload: canonical,
+          dirtyRevision: Number(localItem.localRevision || 1),
+        });
+        for (const outbox of cloudSyncStore.listOutbox(accountId)) {
+          if (outbox.entityType === entityType && outbox.localId === localId) cloudSyncStore.acknowledgeMutation(outbox.mutationId);
+        }
+      }
+      if (typeof persistSyncEntityStores === 'function') persistSyncEntityStores({ [entityType]: true });
+    };
+    if (typeof runLocalStateTransaction === 'function') runLocalStateTransaction(applyLocal); else applyLocal();
+    return { status: 'resolved', conflictId: conflict.conflictId, entityType, entityId };
+  }
+
   const payload = {
     resolution,
+    expectedServerVersion: Number(conflict.serverVersion || 0),
   };
 
   if (resolution === 'client_wins') {
-    const localItem = typeof findLocalEntityItem === 'function'
-      ? findLocalEntityItem(entityType, entityId)
-      : null;
     if (!localItem) {
       throw new Error('Local item not found for conflict resolution');
     }
-    payload.item = localItem;
+    payload.item = buildRemotePayload(localItem, entityId, { cloudSyncStore, accountId });
   }
 
   if (typeof requestJson !== 'function') {
     throw new Error('Sync conflict resolution is unavailable');
   }
   const result = await requestJson({
-    targetUrl: `${backendBaseUrl}/api/sync/conflicts/${entityType}/${encodeURIComponent(entityId)}/resolve`,
+    targetUrl: `${backendBaseUrl}/api/v2/sync/conflicts/${encodeURIComponent(conflict.conflictId)}/resolve`,
     method: 'POST',
     headers: {
       Authorization: `Bearer ${jwt}`,
@@ -1119,6 +1526,41 @@ async function resolveSyncConflict(conflict = {}, resolution, {
       : `Conflict resolution failed (${result.statusCode})`;
     throw new Error(message);
   }
+  const canonical = result.payload && result.payload.canonicalItem;
+  const canonicalVersion = Number(result.payload && result.payload.canonicalVersion || (canonical && canonical.version) || conflict.serverVersion || 0);
+  if (canonical && localItem) {
+    const applyCanonical = () => {
+      updateLocalSyncV2Entity(entityType, localId, (current) => ({
+        ...current,
+        ...canonical,
+        id: localId,
+        cloudRemoteId: (binding && binding.remoteId) || current.cloudRemoteId,
+        syncAccountId: accountId || current.syncAccountId,
+        cloudPolicy: current.cloudPolicy || 'enabled',
+        cloudState: 'synced',
+        syncStatus: 'synced',
+        syncedAt: Date.now(),
+        localRevision: current.localRevision,
+        version: canonicalVersion || current.version,
+      }), { notesData, recordingsData, chatsData });
+      if (binding && cloudSyncStore) {
+        cloudSyncStore.upsertBinding({
+          ...binding,
+          syncState: 'synced',
+          acknowledgedVersion: canonicalVersion,
+          observedVersion: canonicalVersion,
+          observedPayload: canonical,
+          dirtyRevision: Number(localItem.localRevision || 1),
+        });
+        for (const outbox of cloudSyncStore.listOutbox(accountId)) {
+          if (outbox.entityType === entityType && outbox.localId === localId) cloudSyncStore.acknowledgeMutation(outbox.mutationId);
+        }
+      }
+      if (typeof persistSyncEntityStores === 'function') persistSyncEntityStores({ [entityType]: true });
+    };
+    if (typeof runLocalStateTransaction === 'function') runLocalStateTransaction(applyCanonical); else applyCanonical();
+  }
+  return result.payload;
 }
 
 async function promptAndResolveConflict(conflict = {}, {
@@ -1187,15 +1629,22 @@ async function runSyncCycle({
   readAuthJwtWithAutoRefresh,
   emitSyncStatus,
   buildSyncPushChunks: buildPushChunks,
+  buildSyncV2PushChunks: buildV2PushChunks,
+  applySyncV2PushResult: applyV2PushResult,
+  reconcileSyncV2Outbox: reconcileV2Outbox,
+  persistSyncV2Cursors: persistV2Cursors,
+  discoverSyncV2: discoverV2 = discoverSyncV2Capabilities,
   requestJson,
   backendBaseUrl = '',
   scheduleSyncRateLimitRetry: scheduleRateLimitRetry,
   applyPushResultToLocalState: applyPushResult,
   getSyncState,
   persistSyncState: saveSyncState,
+  runLocalStateTransaction,
   syncPullLimit,
   mergeRemoteFolders: mergeFolders,
   mergeRemoteRecordings: mergeRecordings,
+  mergeRemoteTranscripts: mergeTranscripts,
   mergeRemoteNotes: mergeNotes,
   mergeRemoteChats: mergeChats,
   persistRecordingsData,
@@ -1207,6 +1656,8 @@ async function runSyncCycle({
   markAllCloudSyncItemsFailed: markAllFailed,
   classifySyncError: classifyError = classifySyncError,
   entityTypes = SYNC_ENTITY_TYPES,
+  getSyncEpoch = () => 0,
+  getActiveAccountId = () => '',
 } = {}) {
   if (typeof canRunSync === 'function' && !canRunSync()) {
     return;
@@ -1233,11 +1684,19 @@ async function runSyncCycle({
     emitSyncStart();
   }
 
+  const capturedSyncEpoch = Number(getSyncEpoch());
+  const capturedAccountId = String(getActiveAccountId() || '');
+  const isCurrentSyncContext = () => (
+    Number(getSyncEpoch()) === capturedSyncEpoch
+    && String(getActiveAccountId() || '') === capturedAccountId
+  );
+
   try {
     const hadJwtBeforeRefresh = typeof hasStoredAuthJwt === 'function' && hasStoredAuthJwt();
     const jwt = typeof readAuthJwtWithAutoRefresh === 'function'
       ? await readAuthJwtWithAutoRefresh()
       : '';
+    if (!isCurrentSyncContext()) return;
     if (!jwt) {
       if (typeof emitSyncStatus === 'function') {
         emitSyncStatus({
@@ -1251,51 +1710,36 @@ async function runSyncCycle({
       return;
     }
 
-    const pushChunks = typeof buildPushChunks === 'function' ? buildPushChunks() : [];
-    for (const pushPayload of pushChunks) {
-      const pushResult = await requestJson({
-        targetUrl: `${backendBaseUrl}/api/sync/push`,
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${jwt}`,
-        },
-        body: pushPayload,
-      });
-
-      if (pushResult.statusCode === 429) {
-        if (typeof scheduleRateLimitRetry === 'function') {
-          scheduleRateLimitRetry(pushResult, 'push');
-        }
-        return;
-      }
-
-      if (pushResult.statusCode < 200 || pushResult.statusCode >= 300) {
-        const error = new Error((pushResult.payload && pushResult.payload.error) || `Sync push failed (${pushResult.statusCode})`);
-        error.statusCode = pushResult.statusCode;
-        throw error;
-      }
-
-      if (typeof applyPushResult === 'function') {
-        applyPushResult(pushResult.payload || {});
-      }
-    }
-
+    const capabilities = await discoverV2({ requestJson, backendBaseUrl, jwt });
+    if (!isCurrentSyncContext()) return;
     const syncState = typeof getSyncState === 'function' ? getSyncState() : {};
-    syncState.lastPushAt = Date.now();
-    if (typeof saveSyncState === 'function') {
-      saveSyncState();
+    syncState.v2CapabilityCheckedAt = Date.now();
+    syncState.v2CapabilitySupported = capabilities.supported === true;
+    syncState.v2ProtocolVersion = Number(capabilities.protocolVersion || 0);
+    if (typeof saveSyncState === 'function') saveSyncState();
+    if (!capabilities.supported) {
+      if (typeof emitSyncStatus === 'function') {
+        emitSyncStatus({
+          level: 'warning',
+          code: 'SYNC_V2_REQUIRED',
+          message: 'Cloud sync is paused because the server does not support safe account-scoped sync v2.',
+        });
+      }
+      return;
     }
 
     const pullSince = Number(syncState.lastPullSince || 0);
     const pullCursors = normalizeSyncCursorMap(syncState.pullCursors);
     const pullQuery = `cursors=${encodeURIComponent(JSON.stringify(pullCursors))}&limit=${syncPullLimit}&since=${encodeURIComponent(String(pullSince))}`;
     const pullResult = await requestJson({
-      targetUrl: `${backendBaseUrl}/api/sync/pull?${pullQuery}`,
+      targetUrl: `${backendBaseUrl}/api/v2/sync/pull?${pullQuery}`,
       method: 'GET',
       headers: {
         Authorization: `Bearer ${jwt}`,
       },
     });
+
+    if (!isCurrentSyncContext()) return;
 
     if (pullResult.statusCode === 429) {
       if (typeof scheduleRateLimitRetry === 'function') {
@@ -1309,30 +1753,39 @@ async function runSyncCycle({
     }
 
     const pulled = pullResult.payload || {};
-    const pulledFolders = Array.isArray(pulled.folders)
-      ? pulled.folders
-      : (Array.isArray(pulled.spaces) ? pulled.spaces : []);
-    const folderMergeResult = typeof mergeFolders === 'function' ? mergeFolders(pulledFolders) : {};
-    const recordingsChanged = typeof mergeRecordings === 'function' && mergeRecordings(pulled.recordings || []);
-    const notesChanged = typeof mergeNotes === 'function' && mergeNotes(pulled.notes || []);
-    const chatsChanged = typeof mergeChats === 'function' && mergeChats(pulled.chats || []);
+    let folderMergeResult = {};
+    let recordingsChanged = false;
+    let transcriptsChanged = false;
+    let notesChanged = false;
+    let chatsChanged = false;
+    const applyPullPage = () => {
+      const pulledFolders = Array.isArray(pulled.folders)
+        ? pulled.folders
+        : (Array.isArray(pulled.spaces) ? pulled.spaces : []);
+      folderMergeResult = typeof mergeFolders === 'function' ? mergeFolders(pulledFolders) : {};
+      recordingsChanged = typeof mergeRecordings === 'function' && mergeRecordings(pulled.recordings || []);
+      transcriptsChanged = typeof mergeTranscripts === 'function' && mergeTranscripts(pulled.transcripts || []);
+      notesChanged = typeof mergeNotes === 'function' && mergeNotes(pulled.notes || []);
+      chatsChanged = typeof mergeChats === 'function' && mergeChats(pulled.chats || []);
 
-    if ((recordingsChanged || folderMergeResult.recordingsChanged) && typeof persistRecordingsData === 'function') {
-      persistRecordingsData({ triggerSync: false });
-    }
-    if ((notesChanged || folderMergeResult.foldersChanged || folderMergeResult.notesChanged)
-      && typeof persistNotesData === 'function') {
-      persistNotesData({ triggerSync: false });
-    }
-    if ((chatsChanged || folderMergeResult.chatsChanged) && typeof persistChatsData === 'function') {
-      persistChatsData({ triggerSync: false });
-    }
+      if ((recordingsChanged || transcriptsChanged || folderMergeResult.recordingsChanged) && typeof persistRecordingsData === 'function') {
+        persistRecordingsData({ triggerSync: false });
+      }
+      if ((notesChanged || folderMergeResult.foldersChanged || folderMergeResult.notesChanged)
+        && typeof persistNotesData === 'function') {
+        persistNotesData({ triggerSync: false });
+      }
+      if ((chatsChanged || folderMergeResult.chatsChanged) && typeof persistChatsData === 'function') {
+        persistChatsData({ triggerSync: false });
+      }
 
-    syncState.lastPullSince = Number(pulled.nextSince || pullSince || 0);
-    syncState.pullCursors = normalizeSyncCursorMap(pulled.cursors || pullCursors);
-    if (typeof saveSyncState === 'function') {
-      saveSyncState();
-    }
+      syncState.lastPullSince = Number(pulled.nextSince || pullSince || 0);
+      syncState.pullCursors = normalizeSyncCursorMap(pulled.cursors || pullCursors);
+      if (typeof persistV2Cursors === 'function') persistV2Cursors(syncState.pullCursors);
+      if (typeof saveSyncState === 'function') saveSyncState();
+    };
+    if (typeof runLocalStateTransaction === 'function') runLocalStateTransaction(applyPullPage);
+    else applyPullPage();
 
     const conflicts = Array.isArray(pulled.conflicts) ? pulled.conflicts.map((entry) => normalizeRemoteConflict(entry)) : [];
     if (typeof replaceConflicts === 'function') {
@@ -1353,22 +1806,57 @@ async function runSyncCycle({
       }
     }
 
-    const hasMorePullPages = entityTypes.some((entityType) => {
-      const items = Array.isArray(pulled[entityType]) ? pulled[entityType] : [];
-      return items.length >= syncPullLimit;
-    });
-    const hasMorePush = entityTypes.some((entityType) => (
-      Array.isArray(syncState.outbox && syncState.outbox[entityType])
-      && syncState.outbox[entityType].length > 0
-    ));
-    if ((hasMorePullPages || hasMorePush) && typeof scheduleSyncRun === 'function') {
+    const hasMorePullPages = hasMoreSyncV2PullPages(pulled, syncPullLimit);
+    if (!syncState.v2InitialPullComplete) {
+      syncState.v2InitialPullComplete = !hasMorePullPages;
+      if (typeof saveSyncState === 'function') saveSyncState();
+    }
+    if (!syncState.v2InitialPullComplete) {
+      if (typeof scheduleSyncRun === 'function') scheduleSyncRun(500);
+      return;
+    }
+
+    if (typeof reconcileV2Outbox === 'function') reconcileV2Outbox();
+    const pushChunks = typeof buildV2PushChunks === 'function'
+      ? buildV2PushChunks()
+      : (typeof buildPushChunks === 'function' ? buildPushChunks() : []);
+    for (const pushChunk of pushChunks) {
+      const mutations = Array.isArray(pushChunk)
+        ? pushChunk.map((candidate) => candidate.mutation)
+        : [];
+      if (!mutations.length) continue;
+      const pushResult = await requestJson({
+        targetUrl: `${backendBaseUrl}/api/v2/sync/push`,
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${jwt}`,
+          'X-Escribolt-Sync-Version': '2',
+        },
+        body: { mutations },
+      });
+      if (!isCurrentSyncContext()) return;
+      if (pushResult.statusCode === 429) {
+        if (typeof scheduleRateLimitRetry === 'function') scheduleRateLimitRetry(pushResult, 'push');
+        return;
+      }
+      if (pushResult.statusCode < 200 || pushResult.statusCode >= 300) {
+        const error = new Error((pushResult.payload && pushResult.payload.error) || `Sync v2 push failed (${pushResult.statusCode})`);
+        error.statusCode = pushResult.statusCode;
+        throw error;
+      }
+      if (typeof applyV2PushResult === 'function') {
+        applyV2PushResult(pushResult.payload || {}, pushChunk);
+      }
+    }
+    syncState.lastPushAt = Date.now();
+    if (typeof saveSyncState === 'function') saveSyncState();
+
+    if (hasMorePullPages && typeof scheduleSyncRun === 'function') {
       scheduleSyncRun(500);
     }
 
   } catch (error) {
-    if (typeof markAllFailed === 'function') {
-      markAllFailed();
-    }
+    if (!isCurrentSyncContext()) return;
     const classified = classifyError(error);
     if (typeof emitSyncStatus === 'function') {
       emitSyncStatus({
@@ -1483,12 +1971,14 @@ function createSyncStateController({
     syncStore,
     defaultSyncState,
   });
-  let pendingSyncConflicts = [];
+  let pendingSyncConflicts = getPendingSyncConflicts(syncState.pendingSyncConflictsV2 || []);
   let syncIntervalHandle = null;
   let syncRunTimeout = null;
   let syncInFlight = false;
   let syncRerunRequested = false;
   let syncBackoffUntil = 0;
+  let syncEpoch = 0;
+  let activeAccountId = typeof syncStore?.getScope === 'function' ? syncStore.getScope() : '';
 
   function getSyncState() {
     return syncState;
@@ -1498,11 +1988,40 @@ function createSyncStateController({
     syncState = nextState;
   }
 
+  function switchAccountScope(accountId = '') {
+    const nextAccountId = String(accountId || '').trim() || 'guest';
+    syncEpoch += 1;
+    activeAccountId = nextAccountId;
+    if (syncIntervalHandle) {
+      clearIntervalFn(syncIntervalHandle);
+      syncIntervalHandle = null;
+    }
+    if (syncRunTimeout) {
+      clearTimeoutFn(syncRunTimeout);
+      syncRunTimeout = null;
+    }
+    syncRerunRequested = false;
+    syncBackoffUntil = 0;
+    if (syncStore && typeof syncStore.setScope === 'function') {
+      syncStore.setScope(nextAccountId);
+    }
+    syncState = loadSyncState({ syncStore, defaultSyncState });
+    pendingSyncConflicts = getPendingSyncConflicts(syncState.pendingSyncConflictsV2 || []);
+    emitSyncConflictsUpdated();
+    return syncState;
+  }
+
   function controllerPersistSyncState() {
     return persistSyncState({
       syncStore,
       getSyncState,
     });
+  }
+
+  function setPendingSyncConflictsAndPersist(nextConflicts) {
+    pendingSyncConflicts = getPendingSyncConflicts(nextConflicts);
+    syncState.pendingSyncConflictsV2 = pendingSyncConflicts;
+    controllerPersistSyncState();
   }
 
   function controllerAddSyncOutboxItem(entityType, entry = {}, options = {}) {
@@ -1559,9 +2078,7 @@ function createSyncStateController({
   function controllerUpsertPendingSyncConflict(conflict) {
     return upsertPendingSyncConflict(conflict, {
       getPendingSyncConflicts: () => pendingSyncConflicts,
-      setPendingSyncConflicts: (nextConflicts) => {
-        pendingSyncConflicts = nextConflicts;
-      },
+      setPendingSyncConflicts: setPendingSyncConflictsAndPersist,
       sendSyncConflict: (normalized) => {
         const dashboardWindow = getDashboardWindow();
         if (dashboardWindow && !dashboardWindow.isDestroyed()) {
@@ -1575,18 +2092,34 @@ function createSyncStateController({
   function controllerRemovePendingSyncConflict(entityType, entityId) {
     return removePendingSyncConflict(entityType, entityId, {
       getPendingSyncConflicts: () => pendingSyncConflicts,
-      setPendingSyncConflicts: (nextConflicts) => {
-        pendingSyncConflicts = nextConflicts;
-      },
+      setPendingSyncConflicts: setPendingSyncConflictsAndPersist,
       emitSyncConflictsUpdated,
     });
   }
 
   function controllerReplacePendingSyncConflicts(conflicts = []) {
+    const localOnly = pendingSyncConflicts.filter((conflict) => (
+      conflict.reason === 'remote_changed_while_paused'
+      || String(conflict.conflictId || '').startsWith('paused:')
+    ));
+    const merged = new Map(localOnly.map((conflict) => [buildSyncConflictKey(conflict), conflict]));
+    for (const conflict of Array.isArray(conflicts) ? conflicts : []) {
+      const normalized = normalizeRemoteConflict(conflict);
+      if (!normalized.localId && cloudSyncStore && typeof cloudSyncStore.getBindingForRemote === 'function') {
+        const accountId = String(getActiveAccountId() || '');
+        const binding = accountId
+          ? cloudSyncStore.getBindingForRemote(accountId, normalized.entityType, normalized.entityId)
+          : null;
+        if (binding) normalized.localId = binding.localId;
+      }
+      merged.set(buildSyncConflictKey(normalized), normalized);
+    }
     return replacePendingSyncConflicts(conflicts, {
-      setPendingSyncConflicts: (nextConflicts) => {
-        pendingSyncConflicts = nextConflicts;
-      },
+      setPendingSyncConflicts: (nextConflicts) => setPendingSyncConflictsAndPersist([
+        ...Array.from(merged.values()).filter((item) => !Array.isArray(nextConflicts)
+          || !nextConflicts.some((candidate) => buildSyncConflictKey(candidate) === buildSyncConflictKey(item))),
+        ...nextConflicts,
+      ]),
       emitSyncConflictsUpdated,
     });
   }
@@ -1664,6 +2197,8 @@ function createSyncStateController({
     emitSyncConflictsUpdated,
     emitSyncStatus,
     getPendingSyncConflicts: controllerGetPendingSyncConflicts,
+    getActiveAccountId: () => activeAccountId === 'guest' ? '' : activeAccountId,
+    getSyncEpoch: () => syncEpoch,
     getSyncBackoffUntil,
     getSyncInFlight,
     getSyncRerunRequested,
@@ -1678,6 +2213,7 @@ function createSyncStateController({
     setSyncInFlight,
     setSyncRerunRequested,
     setSyncState,
+    switchAccountScope,
     upsertPendingSyncConflict: controllerUpsertPendingSyncConflict,
   };
 }
@@ -1711,6 +2247,7 @@ function createSyncOperationsController({
   removePendingDeleteByIds,
   removePendingSyncConflict,
   replacePendingSyncConflicts,
+  upsertPendingSyncConflict,
   getSyncBackoffUntil,
   setSyncBackoffUntil,
   emitSyncStatus,
@@ -1719,7 +2256,88 @@ function createSyncOperationsController({
   setSyncInFlight,
   getSyncRerunRequested,
   setSyncRerunRequested,
+  getSyncEpoch = () => 0,
+  getActiveAccountId = () => '',
+  cloudSyncStore = null,
+  runLocalStateTransaction = null,
 } = {}) {
+  function resolveLocalFolderId(remoteFolderId) {
+    const remoteId = String(remoteFolderId || '').trim();
+    if (!remoteId) return '';
+    if (!cloudSyncStore) return remoteId;
+    const accountId = String(getActiveAccountId() || '');
+    if (!accountId) return '';
+    const binding = cloudSyncStore.getBindingForRemote(accountId, 'folders', remoteId);
+    return binding ? binding.localId : '';
+  }
+
+  function remapRemoteFolderReferences(items = []) {
+    return (Array.isArray(items) ? items : []).map((item) => ({
+      ...item,
+      folderId: resolveLocalFolderId(item && item.folderId),
+    }));
+  }
+
+  function persistRemoteBindings(entityType, remoteItems, localItems) {
+    if (!cloudSyncStore || typeof cloudSyncStore.upsertBinding !== 'function') return;
+    const accountId = String(getActiveAccountId() || '');
+    if (!accountId) return;
+    for (const remote of Array.isArray(remoteItems) ? remoteItems : []) {
+      if (!remote || !remote.id) continue;
+      const local = (Array.isArray(localItems) ? localItems : []).find((entry) => (
+        String(entry.syncAccountId || '') === accountId
+        && (
+          String(entry.cloudRemoteId || entry.id || '') === String(remote.id)
+          || (entityType === 'transcripts' && String(entry.transcriptId || '') === String(remote.id))
+          || (entityType === 'transcripts' && String(entry.recordingId || '') === String(remote.recordingId || ''))
+          || (entityType === 'transcripts'
+            && cloudSyncStore
+            && String(cloudSyncStore.getBindingForLocal('recordings', entry.recordingId)?.remoteId || '')
+              === String(remote.recordingId || ''))
+        )
+      ));
+      if (!local) continue;
+      if (local.cloudPolicy === 'paused' || local.cloudState === 'paused') {
+        const currentBinding = cloudSyncStore.getBindingForLocal(entityType, local.id);
+        if (!currentBinding) {
+          cloudSyncStore.upsertBinding({
+            accountId,
+            entityType,
+            localId: local.id,
+            remoteId: remote.id,
+            policy: 'paused',
+            syncState: 'paused',
+            acknowledgedVersion: Number(local.version || 0),
+            observedVersion: Number(remote.version || 0),
+            observedPayload: remote,
+            dirtyRevision: Number(local.localRevision || 1),
+          });
+        } else {
+          cloudSyncStore.observeRemoteVersion(accountId, entityType, remote.id, remote.version, remote);
+        }
+        continue;
+      }
+      if (hasProtectedLocalCloudChange(local)) {
+        const currentBinding = cloudSyncStore.getBindingForLocal(entityType, local.id);
+        if (currentBinding) {
+          cloudSyncStore.observeRemoteVersion(accountId, entityType, remote.id, remote.version, remote);
+        }
+        continue;
+      }
+      cloudSyncStore.upsertBinding({
+        accountId,
+        entityType,
+        localId: local.id,
+        remoteId: remote.id,
+        policy: local.cloudPolicy === 'paused' ? 'paused' : 'enabled',
+        syncState: local.cloudPolicy === 'paused' ? 'paused' : 'synced',
+        acknowledgedVersion: Number(remote.version || 0),
+        observedVersion: Number(remote.version || 0),
+        observedPayload: remote,
+        dirtyRevision: Number(local.localRevision || 1),
+      });
+    }
+  }
   function controllerMarkRecordingsSyncPending() {
     return markRecordingsSyncPending({
       recordingsData,
@@ -1741,6 +2359,7 @@ function createSyncOperationsController({
   function controllerShouldRunSync() {
     return shouldRunSync({
       hasStoredAuthJwt,
+      getActiveAccountId,
     });
   }
 
@@ -1769,6 +2388,13 @@ function createSyncOperationsController({
       getLocalEntityItem: controllerGetLocalEntityItem,
       requestJson,
       backendBaseUrl,
+      cloudSyncStore,
+      getActiveAccountId,
+      runLocalStateTransaction,
+      notesData,
+      recordingsData,
+      chatsData,
+      persistSyncEntityStores: controllerPersistSyncEntityStores,
     });
   }
 
@@ -1782,9 +2408,23 @@ function createSyncOperationsController({
   }
 
   function controllerMergeRemoteRecordings(items = []) {
-    return mergeRemoteRecordings(items, {
+    const remapped = remapRemoteFolderReferences(items);
+    const changed = mergeRemoteRecordings(remapped, {
       recordingsData,
+      accountId: getActiveAccountId(),
     });
+    persistRemoteBindings('recordings', items, recordingsData.recordings);
+    return changed;
+  }
+
+  function controllerMergeRemoteTranscripts(items = []) {
+    const changed = mergeRemoteTranscripts(items, {
+      recordingsData,
+      accountId: getActiveAccountId(),
+    });
+    const virtualItems = getSyncEntityItems('transcripts', { recordingsData });
+    persistRemoteBindings('transcripts', items, virtualItems);
+    return changed;
   }
 
   function controllerDetachItemsFromFolder(folderId) {
@@ -1792,29 +2432,48 @@ function createSyncOperationsController({
       notesData,
       recordingsData,
       chatsData,
+      accountId: getActiveAccountId(),
     });
   }
 
   function controllerMergeRemoteFolders(items = []) {
-    return mergeRemoteFolders(items, {
+    const changed = mergeRemoteFolders(items, {
       notesData,
       recordingsData,
       chatsData,
+      accountId: getActiveAccountId(),
     });
+    persistRemoteBindings('folders', items, notesData.folders);
+    notesData.folders = (notesData.folders || []).map((folder) => {
+      if (String(folder.syncAccountId || '') !== String(getActiveAccountId() || '') || !folder.parentId) return folder;
+      return normalizeFolderEntry({
+        ...folder,
+        parentId: resolveLocalFolderId(folder.parentId),
+      });
+    }).filter(Boolean);
+    return changed;
   }
 
   function controllerMergeRemoteNotes(items = []) {
-    return mergeRemoteNotes(items, {
+    const remapped = remapRemoteFolderReferences(items);
+    const changed = mergeRemoteNotes(remapped, {
       notesData,
       closeStickyNote,
       sendStickyNoteLoad,
+      accountId: getActiveAccountId(),
     });
+    persistRemoteBindings('notes', items, notesData.notes);
+    return changed;
   }
 
   function controllerMergeRemoteChats(items = []) {
-    return mergeRemoteChats(items, {
+    const remapped = remapRemoteFolderReferences(items);
+    const changed = mergeRemoteChats(remapped, {
       chatsData,
+      accountId: getActiveAccountId(),
     });
+    persistRemoteBindings('chats', items, chatsData.chats);
+    return changed;
   }
 
   function controllerScheduleSyncRateLimitRetry(result = {}, phase = 'sync') {
@@ -1836,6 +2495,7 @@ function createSyncOperationsController({
       },
       addSyncOutboxItem,
       persistSyncState,
+      activeAccountId: getActiveAccountId(),
     });
   }
 
@@ -1852,7 +2512,60 @@ function createSyncOperationsController({
       persistSyncState,
       maxItems: syncPushMaxItems,
       maxBytes: syncPushMaxBytes,
+      activeAccountId: getActiveAccountId(),
     });
+  }
+
+  function controllerReconcileSyncV2Outbox() {
+    if (!cloudSyncStore) return [];
+    const reconcile = () => queueCloudMutationsForCollections({
+      cloudSyncStore,
+      accountId: getActiveAccountId(),
+      collections: {
+        folders: notesData.folders,
+        recordings: recordingsData.recordings,
+        transcripts: getSyncEntityItems('transcripts', { recordingsData }),
+        notes: notesData.notes,
+        chats: chatsData.chats,
+      },
+    });
+    return typeof runLocalStateTransaction === 'function'
+      ? runLocalStateTransaction(reconcile)
+      : reconcile();
+  }
+
+  function controllerBuildSyncV2PushChunks() {
+    if (!cloudSyncStore) return [];
+    const accountId = String(getActiveAccountId() || '');
+    if (!accountId) return [];
+    return buildNormalizedSyncV2PushChunks({
+      outboxEntries: cloudSyncStore.listOutbox(accountId, { limit: 500 }),
+      getBindingForLocal: (entityType, localId) => cloudSyncStore.getBindingForLocal(entityType, localId),
+      maxItems: syncPushMaxItems,
+      maxBytes: syncPushMaxBytes,
+    });
+  }
+
+  function controllerApplySyncV2PushResult(result, chunk) {
+    return applySyncV2PushResult(result, chunk, {
+      cloudSyncStore,
+      runLocalStateTransaction,
+      notesData,
+      recordingsData,
+      chatsData,
+      persistSyncEntityStores: controllerPersistSyncEntityStores,
+      upsertPendingSyncConflict,
+      emitSyncStatus,
+    });
+  }
+
+  function controllerPersistSyncV2Cursors(cursors = {}) {
+    if (!cloudSyncStore) return;
+    const accountId = String(getActiveAccountId() || '');
+    if (!accountId) return;
+    for (const entityType of SYNC_ENTITY_TYPES) {
+      cloudSyncStore.setCursor(accountId, entityType, cursors[entityType] || {});
+    }
   }
 
   function controllerMarkSyncEntitiesSynced(entityType, ids = [], versionMap = new Map()) {
@@ -1876,6 +2589,7 @@ function createSyncOperationsController({
       persistNotesData,
       persistRecordingsData,
       persistChatsData,
+      activeAccountId: getActiveAccountId(),
     });
   }
 
@@ -1899,6 +2613,7 @@ function createSyncOperationsController({
       persistNotesData,
       persistRecordingsData,
       persistChatsData,
+      activeAccountId: getActiveAccountId(),
     });
   }
 
@@ -1927,6 +2642,10 @@ function createSyncOperationsController({
       readAuthJwtWithAutoRefresh,
       emitSyncStatus,
       buildSyncPushChunks: controllerBuildSyncPushChunks,
+      buildSyncV2PushChunks: controllerBuildSyncV2PushChunks,
+      applySyncV2PushResult: controllerApplySyncV2PushResult,
+      reconcileSyncV2Outbox: controllerReconcileSyncV2Outbox,
+      persistSyncV2Cursors: controllerPersistSyncV2Cursors,
       requestJson,
       backendBaseUrl,
       scheduleSyncRateLimitRetry: controllerScheduleSyncRateLimitRetry,
@@ -1936,6 +2655,7 @@ function createSyncOperationsController({
       syncPullLimit,
       mergeRemoteFolders: controllerMergeRemoteFolders,
       mergeRemoteRecordings: controllerMergeRemoteRecordings,
+      mergeRemoteTranscripts: controllerMergeRemoteTranscripts,
       mergeRemoteNotes: controllerMergeRemoteNotes,
       mergeRemoteChats: controllerMergeRemoteChats,
       persistRecordingsData,
@@ -1949,12 +2669,16 @@ function createSyncOperationsController({
       promptAndResolveConflict: controllerPromptAndResolveConflict,
       markAllCloudSyncItemsFailed: controllerMarkAllCloudSyncItemsFailed,
       classifySyncError,
+      getSyncEpoch,
+      getActiveAccountId,
+      runLocalStateTransaction,
     });
   }
 
   return {
     applyPushResultToLocalState: controllerApplyPushResultToLocalState,
     buildSyncPushChunks: controllerBuildSyncPushChunks,
+    buildSyncV2PushChunks: controllerBuildSyncV2PushChunks,
     detachItemsFromFolder: controllerDetachItemsFromFolder,
     getLocalEntityItem: controllerGetLocalEntityItem,
     getSyncIntervalMs: controllerGetSyncIntervalMs,
@@ -1968,6 +2692,7 @@ function createSyncOperationsController({
     mergeRemoteFolders: controllerMergeRemoteFolders,
     mergeRemoteNotes: controllerMergeRemoteNotes,
     mergeRemoteRecordings: controllerMergeRemoteRecordings,
+    mergeRemoteTranscripts: controllerMergeRemoteTranscripts,
     persistSyncEntityStores: controllerPersistSyncEntityStores,
     promptAndResolveConflict: controllerPromptAndResolveConflict,
     refreshSyncOutboxFromLocalState: controllerRefreshSyncOutboxFromLocalState,
@@ -1982,6 +2707,7 @@ module.exports = {
   SYNC_ENTITY_TYPES,
   addPendingDelete,
   addSyncOutboxItem,
+  applySyncV2PushResult,
   applyPushResultToLocalState,
   buildDeletedItem,
   buildSyncItemForOutbox,
@@ -2012,6 +2738,7 @@ module.exports = {
   mergeRemoteFolders,
   mergeRemoteNotes,
   mergeRemoteRecordings,
+  mergeRemoteTranscripts,
   normalizePendingDeleteList,
   normalizeRemoteConflict,
   normalizeSyncCursor,
@@ -2033,4 +2760,5 @@ module.exports = {
   shouldRunSync,
   promptAndResolveConflict,
   upsertPendingSyncConflict,
+  updateLocalSyncV2Entity,
 };

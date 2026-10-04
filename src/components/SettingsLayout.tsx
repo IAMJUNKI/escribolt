@@ -3,6 +3,7 @@ import React from 'react';
 type SettingsPageProps = {
     title: string;
     description?: string;
+    headerAction?: React.ReactNode;
     children: React.ReactNode;
 };
 
@@ -25,11 +26,14 @@ type SettingsSwitchProps = {
     ariaLabel: string;
 };
 
-export function SettingsPage({ title, description, children }: SettingsPageProps) {
+export function SettingsPage({ title, description, headerAction, children }: SettingsPageProps) {
     return (
         <div className="min-h-full es-general-background">
             <div className="mx-auto w-full max-w-5xl px-10 py-8">
-                <h1 className="text-3xl font-semibold tracking-tight es-general-text">{title}</h1>
+                <div className="flex items-start justify-between gap-4">
+                    <h1 className="text-3xl font-semibold tracking-tight es-general-text">{title}</h1>
+                    {headerAction ? <div className="shrink-0">{headerAction}</div> : null}
+                </div>
                 {description ? (
                     <p className="mt-3 max-w-3xl text-base leading-relaxed es-general-secondary-text">{description}</p>
                 ) : null}

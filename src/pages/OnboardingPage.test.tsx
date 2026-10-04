@@ -22,10 +22,20 @@ const mockIpc = {
     removeListener: jest.fn(),
     send: jest.fn(),
 };
+const mockOpenExternal = jest.fn(async () => ({ status: 'success' as const }));
 
-Object.defineProperty(window, 'require', {
+Object.defineProperty(window, 'escribolt', {
     configurable: true,
-    value: jest.fn(() => ({ ipcRenderer: mockIpc })),
+    value: {
+        request: (...args: any[]) => (mockIpc.invoke as any)(...args),
+        command: (...args: any[]) => (mockIpc.send as any)(...args),
+        subscribe: (channel: string, listener: (...args: any[]) => void) => {
+            const wrapped = (_event: any, ...args: any[]) => listener(...args);
+            mockIpc.on(channel, wrapped);
+            return () => mockIpc.removeListener(channel, wrapped);
+        },
+        openExternal: mockOpenExternal,
+    },
 });
 
 const OnboardingPage = require('./OnboardingPage').default;
@@ -64,6 +74,13 @@ describe('OnboardingPage setup flow', () => {
         permissionMode = 'granted';
         mockIpc.invoke.mockReset().mockImplementation(invokeIpc);
         mockIpc.send.mockClear();
+        mockOpenExternal.mockClear();
+    });
+
+    it('opens the welcome link through the validated desktop bridge', () => {
+        renderPage();
+        fireEvent.click(screen.getByRole('link', { name: /learn more about escribolt/i }));
+        expect(mockOpenExternal).toHaveBeenCalledWith('https://escribolt.app/');
     });
 
     it('uses real overall progress instead of starting at 25 percent', async () => {
@@ -101,7 +118,7 @@ describe('OnboardingPage setup flow', () => {
         await waitFor(() => expect(permissionsContinue).toBeEnabled(), { timeout: 4000 });
         fireEvent.click(permissionsContinue);
 
-        fireEvent.click(await screen.findByText('Cloud — Free Trial'));
+        fireEvent.click(await screen.findByText('Cloud — Starter access'));
         fireEvent.click(screen.getByRole('button', { name: /^sign in$/i }));
         expect(mockIpc.send).toHaveBeenCalledWith('open-login-flow');
     });

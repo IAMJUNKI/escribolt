@@ -14,8 +14,8 @@ import {
 import type { UiSettings, AuthState, Note, RecordingItem, RecordModeStatus } from '../types';
 import OnboardingTutorial from './OnboardingTutorial';
 import OnboardingStepLayout from './OnboardingStepLayout';
+import { ipcRenderer, openExternal } from '../electronBridge';
 
-const { ipcRenderer } = window.require('electron');
 const PERMISSION_ILLUSTRATION_BASE_URL = `${process.env.PUBLIC_URL || ''}/onboarding-permissions`;
 
 export interface OnboardingPageProps {
@@ -567,8 +567,12 @@ export default function OnboardingPage({
 
                             <a
                                 href="https://escribolt.app"
-                                target="_blank"
                                 rel="noreferrer"
+                                onClick={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    void openExternal('https://escribolt.app/');
+                                }}
                                 className="text-[11px] es-general-secondary-text hover:es-general-text underline transition-colors"
                             >
                                 Learn more about Escribolt
@@ -608,11 +612,11 @@ export default function OnboardingPage({
                                         </div>
                                         <div className="flex-1">
                                             <div className="flex items-center justify-between">
-                                                <span className="text-sm font-bold es-general-text">Cloud — Free Trial</span>
+                                                <span className="text-sm font-bold es-general-text">Cloud — Starter access</span>
                                                 {accountChoice === 'login' && <Check size={16} className="text-emerald-500" />}
                                             </div>
                                             <p className="text-xs es-general-secondary-text mt-1 leading-relaxed">
-                                                Includes free AI transcription, speaker identification, and sync across devices.
+                                                Sign in to start limited cloud credits with no card required. Includes faster transcription, AI summaries and queries, and sync across devices; upgrade later when you choose.
                                             </p>
                                         </div>
                                     </button>

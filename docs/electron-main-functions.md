@@ -143,7 +143,7 @@
 | computeDeviceIdHash | src/main/ai/authAndBilling.js | Computes a salted device hash for auth requests. |
 | getDeviceIdHash | src/main/ai/authAndBilling.js | Returns a valid device hash for auth flows. |
 | createDeviceIdHashResolver | src/main/ai/authAndBilling.js | Creates cached device hash helpers. |
-| handleCloudTrialExhausted | src/main/ai/authAndBilling.js | Handles cloud trial exhaustion side effects. |
+| handleCloudTrialExhausted | src/main/ai/authAndBilling.js | Handles cloud starter-credit exhaustion side effects. |
 | fetchCurrentUsageSummary | src/main/ai/authAndBilling.js | Fetches current Pro usage information. |
 | switchToLocalProcessingAfterAuthLoss | src/main/ai/authAndBilling.js | Switches settings back to local processing after auth loss. |
 | applyCloudProcessingDefaultsForEligibleAccount | src/main/ai/authAndBilling.js | Applies cloud processing defaults for eligible Pro accounts. |

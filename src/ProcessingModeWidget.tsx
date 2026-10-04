@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Cloud, Lock } from 'lucide-react';
+import { ipcRenderer } from './electronBridge';
 
 type ProcessingLocation = 'local' | 'cloud';
 
@@ -8,8 +9,6 @@ type WidgetState = {
     effectiveMode?: string;
     cloudAvailable?: boolean;
 };
-
-const { ipcRenderer } = window.require('electron');
 
 type ProcessingModeWidgetProps = {
     theme?: 'black' | 'white';

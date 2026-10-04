@@ -7,6 +7,7 @@ import {
     useProcessingSettings,
 } from '../components/SettingsWorkflowControls';
 import Modal from '../components/Modal';
+import { ipcRenderer, isElectronBridgeAvailable } from '../electronBridge';
 import {
     NOVA3_MONOLINGUAL_LANGUAGE_OPTIONS,
     findNova3MonolingualLanguageLabel,
@@ -108,8 +109,7 @@ export default function SettingsDictationPage({
     }, [localLanguageSearchQuery]);
 
     const refreshLocalSttStatus = React.useCallback(async (warm = false) => {
-        const ipcRenderer = (window as any).require?.('electron')?.ipcRenderer;
-        if (!ipcRenderer) {
+        if (!isElectronBridgeAvailable()) {
             const fallback = normalizeLocalSttStatus({
                 status: 'error',
                 message: 'Local speech status is unavailable.',
@@ -221,8 +221,7 @@ export default function SettingsDictationPage({
 
     React.useEffect(() => {
         if (!isLocalSpeechRoute) return undefined;
-        const ipcRenderer = (window as any).require?.('electron')?.ipcRenderer;
-        if (!ipcRenderer) return undefined;
+        if (!isElectronBridgeAvailable()) return undefined;
 
         const handleLocalSttStatusChanged = (_event: any, payload: any = {}) => {
             if (!payload?.localStt) return;

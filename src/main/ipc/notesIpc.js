@@ -4,6 +4,7 @@ function createFolder(payload, {
   notesData,
   normalizeFolderEntry,
   hasStoredAuthJwt,
+  getActiveAccountId = () => '',
   isStrictPrivacyModeEnabled,
   persistNotesData,
 } = {}) {
@@ -17,7 +18,8 @@ function createFolder(payload, {
   const existingFolderIds = new Set((notesData.folders || []).map((folder) => folder.id));
   const parentId = requestedParentId && existingFolderIds.has(requestedParentId) ? requestedParentId : '';
   const now = Date.now();
-  const shouldCloudSync = hasStoredAuthJwt() && !isStrictPrivacyModeEnabled();
+  const syncAccountId = String(getActiveAccountId() || '').trim();
+  const shouldCloudSync = hasStoredAuthJwt() && Boolean(syncAccountId) && !isStrictPrivacyModeEnabled();
   const newFolder = normalizeFolderEntry({
     id: crypto.randomUUID(),
     name: nextName,
@@ -27,6 +29,11 @@ function createFolder(payload, {
     version: 1,
     isCloudSynced: shouldCloudSync,
     syncStatus: shouldCloudSync ? 'pending' : 'synced',
+    cloudPolicy: shouldCloudSync ? 'enabled' : 'paused',
+    cloudState: shouldCloudSync ? 'pending' : 'local-only',
+    syncAccountId: shouldCloudSync ? syncAccountId : '',
+    cloudRemoteId: '',
+    localRevision: 1,
   });
   if (!newFolder) return;
   notesData.folders.push(newFolder);
@@ -66,6 +73,7 @@ function renameFolder(payload, {
       ? (Number.parseInt(current.version, 10) || 1) + 1
       : (Number.parseInt(current.version, 10) || 1),
     syncStatus: current.isCloudSynced ? 'pending' : current.syncStatus,
+    localRevision: (Number.parseInt(current.localRevision, 10) || 1) + 1,
   });
   persistNotesData();
 }
@@ -82,19 +90,14 @@ function deleteFolder(folderId, {
   persistNotesData,
   persistRecordingsData,
   persistChatsData,
+  persistDomainBatch,
 } = {}) {
   const normalizedFolderId = typeof folderId === 'string' ? folderId.trim() : '';
   if (!normalizedFolderId) return;
   const folderToDelete = notesData.folders.find((folder) => folder.id === normalizedFolderId);
   if (!folderToDelete) return;
   const normalizedFolderToDelete = normalizeFolderEntry(folderToDelete);
-  if (normalizedFolderToDelete && normalizedFolderToDelete.isCloudSynced) {
-    addPendingDelete('folders', {
-      id: normalizedFolderToDelete.id,
-      updatedAt: Date.now(),
-      version: (Number.parseInt(normalizedFolderToDelete.version, 10) || 1) + 1,
-    });
-  }
+  const deletedAt = Date.now();
   const parentForChildren = typeof folderToDelete.parentId === 'string' ? folderToDelete.parentId : '';
   notesData.folders = notesData.folders
     .filter((folder) => folder.id !== normalizedFolderId)
@@ -109,6 +112,7 @@ function deleteFolder(folderId, {
         version: normalizedChild.isCloudSynced
           ? (Number.parseInt(normalizedChild.version, 10) || 1) + 1
           : (Number.parseInt(normalizedChild.version, 10) || 1),
+        localRevision: (Number.parseInt(normalizedChild.localRevision, 10) || 1) + 1,
         syncStatus: normalizedChild.isCloudSynced ? 'pending' : normalizedChild.syncStatus,
       });
     });
@@ -120,6 +124,7 @@ function deleteFolder(folderId, {
       lastModified: Date.now(),
       updatedAt: Date.now(),
       version: (Number.parseInt(note.version, 10) || 1) + 1,
+      localRevision: (Number.parseInt(note.localRevision, 10) || 1) + 1,
     });
   });
   recordingsData.recordings = recordingsData.recordings.map((entry) => {
@@ -131,6 +136,7 @@ function deleteFolder(folderId, {
       updatedAt: Date.now(),
       syncStatus: normalized.isCloudSynced ? 'pending' : normalized.syncStatus,
       version: (Number.parseInt(normalized.version, 10) || 1) + 1,
+      localRevision: (Number.parseInt(normalized.localRevision, 10) || 1) + 1,
     });
   });
   chatsData.chats = chatsData.chats.map((entry) => {
@@ -144,11 +150,24 @@ function deleteFolder(folderId, {
       version: normalized.isCloudSynced
         ? (Number.parseInt(normalized.version, 10) || 1) + 1
         : (Number.parseInt(normalized.version, 10) || 1),
+      localRevision: (Number.parseInt(normalized.localRevision, 10) || 1) + 1,
     });
   });
-  persistNotesData();
-  persistRecordingsData();
-  persistChatsData();
+  if (typeof persistDomainBatch === 'function') {
+    persistDomainBatch({
+      cloudDeletions: normalizedFolderToDelete
+        ? [{ entityType: 'folders', item: normalizedFolderToDelete, deletedAt }]
+        : [],
+    });
+  } else {
+    persistNotesData({
+      cloudDeletions: normalizedFolderToDelete
+        ? [{ entityType: 'folders', item: normalizedFolderToDelete, deletedAt }]
+        : [],
+    });
+    persistRecordingsData();
+    persistChatsData();
+  }
 }
 
 function deleteNote(noteId, {
@@ -158,16 +177,11 @@ function deleteNote(noteId, {
   addPendingDelete,
   persistNotesData,
   persistRecordingsData,
+  persistDomainBatch,
   closeStickyWindow = () => {},
 } = {}) {
   const existing = notesData.notes.find((note) => note.id === noteId);
-  if (existing && existing.isCloudSynced) {
-    addPendingDelete('notes', {
-      id: existing.id,
-      updatedAt: Date.now(),
-      version: (Number.parseInt(existing.version, 10) || 1) + 1,
-    });
-  }
+  const deletedAt = Date.now();
 
   notesData.notes = notesData.notes.filter((note) => note.id !== noteId);
   recordingsData.recordings = recordingsData.recordings.map((entry) => {
@@ -181,10 +195,23 @@ function deleteNote(noteId, {
       updatedAt: Date.now(),
       syncStatus: normalized.isCloudSynced ? 'pending' : normalized.syncStatus,
       version: (Number.parseInt(normalized.version, 10) || 1) + 1,
+      localRevision: (Number.parseInt(normalized.localRevision, 10) || 1) + 1,
     });
   });
-  persistNotesData();
-  persistRecordingsData();
+  if (typeof persistDomainBatch === 'function') {
+    persistDomainBatch({
+      cloudDeletions: existing
+        ? [{ entityType: 'notes', item: existing, deletedAt }]
+        : [],
+    });
+  } else {
+    persistNotesData({
+      cloudDeletions: existing
+        ? [{ entityType: 'notes', item: existing, deletedAt }]
+        : [],
+    });
+    persistRecordingsData();
+  }
   closeStickyWindow(noteId);
 }
 
@@ -193,6 +220,7 @@ function saveNoteDataFromInput(noteDataInput = {}, {
   normalizeNoteEntry,
   hasNoteMutableFieldChanges,
   isStrictPrivacyModeEnabled,
+  getActiveAccountId = () => '',
   persistNotesData,
 } = {}) {
   if (!noteDataInput || typeof noteDataInput !== 'object' || typeof noteDataInput.id !== 'string') {
@@ -214,6 +242,27 @@ function saveNoteDataFromInput(noteDataInput = {}, {
   let didMutate = false;
   if (idx !== -1) {
     const current = normalizeNoteEntry(notesData.notes[idx]);
+    if (Object.prototype.hasOwnProperty.call(payload, 'isCloudSynced')) {
+      if (payload.isCloudSynced === true) {
+        const activeAccountId = String(getActiveAccountId() || '').trim();
+        if (current.syncAccountId && current.syncAccountId !== activeAccountId) {
+          return {
+            didMutate: false,
+            updatedNote: current,
+            error: 'account_mismatch',
+            message: 'This note is bound to another account. Duplicate it to sync with the active account.',
+          };
+        }
+        payload.isCloudSynced = Boolean(activeAccountId);
+        payload.cloudPolicy = activeAccountId ? 'enabled' : 'paused';
+        payload.cloudState = activeAccountId ? 'pending' : 'local-only';
+        payload.syncAccountId = activeAccountId;
+        if (current.syncAccountId !== activeAccountId) payload.cloudRemoteId = '';
+      } else {
+        payload.cloudPolicy = 'paused';
+        payload.cloudState = current.syncAccountId ? 'paused' : 'local-only';
+      }
+    }
     const mergedCandidate = normalizeNoteEntry({
       ...current,
       ...payload,
@@ -231,6 +280,7 @@ function saveNoteDataFromInput(noteDataInput = {}, {
           ? (Number.parseInt(current.version, 10) || 1) + 1
           : (Number.parseInt(current.version, 10) || 1),
         syncStatus: mergedCandidate.isCloudSynced ? 'pending' : 'synced',
+        localRevision: (Number.parseInt(current.localRevision, 10) || 1) + 1,
       });
       updatedNote = notesData.notes[idx];
       didMutate = true;
@@ -239,6 +289,11 @@ function saveNoteDataFromInput(noteDataInput = {}, {
     }
   } else {
     const now = Date.now();
+    const activeAccountId = String(getActiveAccountId() || '').trim();
+    const requestedCloudSync = typeof payload.isCloudSynced === 'boolean'
+      ? payload.isCloudSynced
+      : !isStrictPrivacyModeEnabled();
+    const shouldCloudSync = requestedCloudSync && Boolean(activeAccountId);
     updatedNote = normalizeNoteEntry({
       ...payload,
       folderId: resolveFolderId(payload.folderId),
@@ -246,12 +301,13 @@ function saveNoteDataFromInput(noteDataInput = {}, {
       lastModified: now,
       updatedAt: now,
       version: 1,
-      isCloudSynced: typeof payload.isCloudSynced === 'boolean'
-        ? payload.isCloudSynced
-        : !isStrictPrivacyModeEnabled(),
-      syncStatus: (typeof payload.isCloudSynced === 'boolean' ? payload.isCloudSynced : !isStrictPrivacyModeEnabled())
-        ? 'pending'
-        : 'synced',
+      isCloudSynced: shouldCloudSync,
+      syncStatus: shouldCloudSync ? 'pending' : 'synced',
+      cloudPolicy: shouldCloudSync ? 'enabled' : 'paused',
+      cloudState: shouldCloudSync ? 'pending' : 'local-only',
+      syncAccountId: shouldCloudSync ? activeAccountId : '',
+      cloudRemoteId: '',
+      localRevision: 1,
     });
     notesData.notes.push(updatedNote);
     didMutate = true;
@@ -274,6 +330,7 @@ function registerNotesIpc({
   normalizeChatEntry,
   hasNoteMutableFieldChanges,
   hasStoredAuthJwt,
+  getActiveAccountId = () => '',
   isStrictPrivacyModeEnabled,
   addPendingDelete,
   persistNotesData,
@@ -293,6 +350,7 @@ function registerNotesIpc({
       notesData: getNotesData(),
       normalizeFolderEntry,
       hasStoredAuthJwt,
+      getActiveAccountId,
       isStrictPrivacyModeEnabled,
       persistNotesData,
     });
@@ -340,6 +398,7 @@ function registerNotesIpc({
       normalizeNoteEntry,
       hasNoteMutableFieldChanges,
       isStrictPrivacyModeEnabled,
+      getActiveAccountId,
       persistNotesData,
     });
     notifyStickyNoteSaved({ event, noteDataInput, ...result });

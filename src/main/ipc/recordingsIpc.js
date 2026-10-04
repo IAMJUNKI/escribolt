@@ -77,12 +77,37 @@ async function importAudioFile({
 
 function updateRecordingMetadataHandler(payload = {}, {
   updateRecordingMetadata,
+  getRecordingById = () => null,
+  getActiveAccountId = () => '',
 } = {}) {
   const recordingId = payload.id;
   if (!recordingId || typeof recordingId !== 'string') {
     return { status: 'error', message: 'Recording id is required' };
   }
-  const updated = updateRecordingMetadata(recordingId, payload);
+  const updates = { ...payload };
+  if (Object.prototype.hasOwnProperty.call(updates, 'isCloudSynced')) {
+    const current = getRecordingById(recordingId) || {};
+    if (updates.isCloudSynced === true) {
+      const activeAccountId = String(getActiveAccountId() || '').trim();
+      if (current.syncAccountId && current.syncAccountId !== activeAccountId) {
+        return {
+          status: 'error',
+          code: 'ACCOUNT_MISMATCH',
+          message: 'This recording is bound to another account. Duplicate it to sync with the active account.',
+          recording: current,
+        };
+      }
+      updates.isCloudSynced = Boolean(activeAccountId);
+      updates.cloudPolicy = activeAccountId ? 'enabled' : 'paused';
+      updates.cloudState = activeAccountId ? 'pending' : 'local-only';
+      updates.syncAccountId = activeAccountId;
+      if (current.syncAccountId !== activeAccountId) updates.cloudRemoteId = '';
+    } else {
+      updates.cloudPolicy = 'paused';
+      updates.cloudState = current.syncAccountId ? 'paused' : 'local-only';
+    }
+  }
+  const updated = updateRecordingMetadata(recordingId, updates);
   if (!updated) {
     return { status: 'error', message: 'Recording not found' };
   }
@@ -218,6 +243,7 @@ function registerRecordingsIpc({
   getParentWindow,
   getSortedRecordings,
   hasStoredAuthJwt,
+  getActiveAccountId = () => '',
   transcribeImportedAudioFile,
   probeAudioDurationMs,
   getFfmpegBinaryPath,
@@ -251,6 +277,8 @@ function registerRecordingsIpc({
 
   ipcMain.handle('recordings:update-metadata', (_event, payload = {}) => updateRecordingMetadataHandler(payload, {
     updateRecordingMetadata,
+    getRecordingById,
+    getActiveAccountId,
   }));
 
   ipcMain.handle('recordings:update-transcript', (_event, payload = {}) => updateRecordingTranscriptHandler(payload, {

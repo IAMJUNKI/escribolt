@@ -1,5 +1,9 @@
 const crypto = require('crypto');
 
+function fingerprintSecret(value) {
+  return crypto.createHash('sha256').update(String(value || '')).digest('hex');
+}
+
 function computeDeviceIdHash({
   machineIdSync,
   deviceIdHashSalt,
@@ -81,7 +85,7 @@ function handleCloudTrialExhausted({
     persistSettings();
   }
 
-  const message = 'Cloud Trial Exhausted. Switched to Local processing';
+  const message = 'Cloud starter credits exhausted. Switched to Local processing';
   const now = Date.now();
   if ((now - getLastNoticeAt()) > 10_000) {
     setLastNoticeAt(now);
@@ -127,6 +131,30 @@ async function fetchCurrentUsageSummary({
   }
 
   return result.payload || { error: 'Empty usage response' };
+}
+
+async function fetchSubscriptionState({
+  backendBaseUrl,
+  proRequestWithAutoRefresh,
+  requestJson,
+} = {}) {
+  const result = await proRequestWithAutoRefresh((jwt) => requestJson({
+    targetUrl: `${backendBaseUrl}/api/billing/subscription`,
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${jwt}`,
+    },
+  }));
+
+  if (result.statusCode < 200 || result.statusCode >= 300) {
+    return {
+      error: (result.payload && result.payload.error)
+        ? result.payload.error
+        : `Subscription request failed with status ${result.statusCode}`,
+    };
+  }
+
+  return result.payload || { error: 'Empty subscription response' };
 }
 
 function switchToLocalProcessingAfterAuthLoss({
@@ -214,13 +242,21 @@ async function proRequestWithAutoRefresh({
   broadcastAuthState,
   switchToLocalProcessingAfterAuthLoss,
   handleCloudTrialExhausted,
+  captureAuthContext = () => null,
+  isAuthContextCurrent = () => true,
 } = {}) {
   let jwt = await readAuthJwtWithAutoRefresh();
   if (!jwt) {
     throw new Error('PRO authentication is required (no valid token)');
   }
+  const requestContext = captureAuthContext();
 
   const result = await callFn(jwt);
+  if (!isAuthContextCurrent(requestContext)) {
+    const error = new Error('Authentication session changed while the request was in progress');
+    error.code = 'AUTH_SESSION_CHANGED';
+    throw error;
+  }
 
   if (result && result.statusCode === 403 && result.payload && result.payload.code === 'TRIAL_EXHAUSTED') {
     handleCloudTrialExhausted(result.payload);
@@ -234,22 +270,39 @@ async function proRequestWithAutoRefresh({
     && (result.payload.code === 'TOKEN_EXPIRED' || result.payload.error === 'Token expired');
 
   if (!isTokenExpired) {
-    clearAuthJwt();
-    broadcastAuthState();
-    switchToLocalProcessingAfterAuthLoss('pro-auth-401');
+    if (isAuthContextCurrent(requestContext)) {
+      clearAuthJwt();
+      broadcastAuthState();
+      switchToLocalProcessingAfterAuthLoss('pro-auth-401');
+    }
     return result;
   }
 
   console.log('[auth] 401 TOKEN_EXPIRED received — attempting refresh and retry');
   const refreshedJwt = await refreshAuthToken();
   if (!refreshedJwt) {
-    clearAuthJwt();
-    broadcastAuthState();
-    switchToLocalProcessingAfterAuthLoss('pro-auth-refresh-failed');
+    if (isAuthContextCurrent(requestContext)) {
+      clearAuthJwt();
+      broadcastAuthState();
+      switchToLocalProcessingAfterAuthLoss('pro-auth-refresh-failed');
+    }
     return result;
   }
 
+  const refreshedContext = captureAuthContext();
+  if (requestContext && refreshedContext
+    && requestContext.accountId
+    && refreshedContext.accountId !== requestContext.accountId) {
+    const error = new Error('Authentication account changed during token refresh');
+    error.code = 'AUTH_SESSION_CHANGED';
+    throw error;
+  }
   const retried = await callFn(refreshedJwt);
+  if (!isAuthContextCurrent(refreshedContext)) {
+    const error = new Error('Authentication session changed while the retried request was in progress');
+    error.code = 'AUTH_SESSION_CHANGED';
+    throw error;
+  }
   if (retried && retried.statusCode === 403 && retried.payload && retried.payload.code === 'TRIAL_EXHAUSTED') {
     handleCloudTrialExhausted(retried.payload);
   }
@@ -265,19 +318,38 @@ async function refreshAuthToken({
   getStoredAuthProfile,
   writeAuthJwt,
   writeAuthProfile,
+  writeAuthSession,
   broadcastAuthState,
   logger = console,
 } = {}) {
-  if (state.refreshInFlight) {
-    return state.refreshInFlight;
+  const storedRefreshToken = readStoredRefreshToken();
+  if (!storedRefreshToken) {
+    logger.warn('[auth] No refresh token available — cannot auto-refresh');
+    return null;
+  }
+  const storedProfileAtStart = getStoredAuthProfile();
+  const captured = {
+    epoch: Number(state.authEpoch || 0),
+    accountId: String(storedProfileAtStart.accountId || ''),
+    refreshTokenFingerprint: fingerprintSecret(storedRefreshToken),
+  };
+  if (state.refreshInFlight
+    && state.refreshInFlight.epoch === captured.epoch
+    && state.refreshInFlight.accountId === captured.accountId
+    && state.refreshInFlight.refreshTokenFingerprint === captured.refreshTokenFingerprint) {
+    return state.refreshInFlight.promise;
+  }
+  if (state.refreshInFlight && state.refreshInFlight.abortController) {
+    state.refreshInFlight.abortController.abort();
   }
 
-  state.refreshInFlight = (async () => {
-    const storedRefreshToken = readStoredRefreshToken();
-    if (!storedRefreshToken) {
-      logger.warn('[auth] No refresh token available — cannot auto-refresh');
-      return null;
-    }
+  const abortController = new AbortController();
+  const inFlight = {
+    ...captured,
+    abortController,
+    promise: null,
+  };
+  inFlight.promise = (async () => {
 
     try {
       const result = await requestJson({
@@ -287,6 +359,7 @@ async function refreshAuthToken({
           refreshToken: storedRefreshToken,
           deviceIdHash: getDeviceIdHash(),
         },
+        signal: abortController.signal,
       });
 
       if (result.statusCode < 200 || result.statusCode >= 300) {
@@ -302,36 +375,66 @@ async function refreshAuthToken({
         return null;
       }
 
-      const storedProfile = getStoredAuthProfile();
-      writeAuthJwt(newAccessToken, 'refresh');
-      writeAuthProfile({
+      const currentRefreshToken = readStoredRefreshToken();
+      const currentProfile = getStoredAuthProfile();
+      if (
+        Number(state.authEpoch || 0) !== captured.epoch
+        || String(currentProfile.accountId || '') !== captured.accountId
+        || fingerprintSecret(currentRefreshToken) !== captured.refreshTokenFingerprint
+      ) {
+        logger.warn('[auth] Discarded a stale refresh response after session change.');
+        return null;
+      }
+
+      const responseUser = result.payload && result.payload.user && typeof result.payload.user === 'object'
+        ? result.payload.user
+        : {};
+      const responseAccountId = String(
+        result.payload && result.payload.accountId
+        || responseUser.accountId
+        || responseUser.id
+        || '',
+      );
+      if (!responseAccountId || (captured.accountId && responseAccountId !== captured.accountId)) {
+        logger.warn('[auth] Refresh response account did not match the active session.');
+        return null;
+      }
+      const nextSession = {
+        accessToken: newAccessToken,
         refreshToken: result.payload && typeof result.payload.refreshToken === 'string'
           ? result.payload.refreshToken
           : storedRefreshToken,
-        email: result.payload && result.payload.user && typeof result.payload.user.email === 'string'
-          ? result.payload.user.email
-          : String(storedProfile.email || ''),
-        displayName: result.payload && result.payload.user && typeof result.payload.user.displayName === 'string'
-          ? result.payload.user.displayName
-          : String(storedProfile.displayName || ''),
-        plan: result.payload && result.payload.user && typeof result.payload.user.plan === 'string'
-          ? result.payload.user.plan
-          : String(storedProfile.plan || ''),
-      });
+        email: typeof responseUser.email === 'string' ? responseUser.email : String(currentProfile.email || ''),
+        displayName: typeof responseUser.displayName === 'string'
+          ? responseUser.displayName
+          : String(currentProfile.displayName || ''),
+        plan: typeof responseUser.plan === 'string' ? responseUser.plan : String(currentProfile.plan || ''),
+        accountId: responseAccountId,
+      };
+      if (typeof writeAuthSession === 'function') {
+        writeAuthSession(nextSession, 'refresh');
+      } else {
+        writeAuthJwt(newAccessToken, 'refresh');
+        writeAuthProfile(nextSession);
+      }
+      state.authEpoch = captured.epoch + 1;
 
       broadcastAuthState();
       logger.log('[auth] Token refreshed successfully');
       return newAccessToken;
     } catch (err) {
-      logger.error('[auth] Token refresh failed:', err.message);
+      if (err && err.name !== 'AbortError') {
+        logger.error('[auth] Token refresh failed:', err.message);
+      }
       return null;
     }
   })();
+  state.refreshInFlight = inFlight;
 
   try {
-    return await state.refreshInFlight;
+    return await inFlight.promise;
   } finally {
-    state.refreshInFlight = null;
+    if (state.refreshInFlight === inFlight) state.refreshInFlight = null;
   }
 }
 
@@ -343,7 +446,10 @@ async function readAuthJwtWithAutoRefresh({
   broadcastAuthState,
   switchToLocalProcessingAfterAuthLoss,
   logger = console,
+  captureAuthContext = () => null,
+  isAuthContextCurrent = () => true,
 } = {}) {
+  const requestContext = captureAuthContext();
   const jwt = readAuthJwt();
   if (!jwt) return null;
 
@@ -355,6 +461,11 @@ async function readAuthJwtWithAutoRefresh({
   const refreshedJwt = await refreshAuthToken();
   if (refreshedJwt) {
     return refreshedJwt;
+  }
+
+  if (!isAuthContextCurrent(requestContext)) {
+    logger.warn('[auth] Ignored a stale auto-refresh failure after the session changed.');
+    return null;
   }
 
   logger.warn('[auth] Auto-refresh failed — clearing auth state');
@@ -372,6 +483,7 @@ function createAuthRefreshController({
   getStoredAuthProfile,
   writeAuthJwt,
   writeAuthProfile,
+  writeAuthSession,
   broadcastAuthState,
   readAuthJwt,
   isJwtExpiringSoon,
@@ -380,6 +492,7 @@ function createAuthRefreshController({
   logger = console,
 } = {}) {
   const state = {
+    authEpoch: 0,
     refreshInFlight: null,
   };
   const context = {
@@ -391,19 +504,60 @@ function createAuthRefreshController({
     getStoredAuthProfile,
     writeAuthJwt,
     writeAuthProfile,
+    writeAuthSession,
     broadcastAuthState,
     logger,
   };
+
+  function invalidateAuthSession() {
+    state.authEpoch += 1;
+    if (state.refreshInFlight && state.refreshInFlight.abortController) {
+      state.refreshInFlight.abortController.abort();
+    }
+    state.refreshInFlight = null;
+    return state.authEpoch;
+  }
+
+  function clearAuthSession() {
+    invalidateAuthSession();
+    clearAuthJwt();
+  }
+
+  function captureAuthContext() {
+    const profile = getStoredAuthProfile() || {};
+    return Object.freeze({
+      epoch: Number(state.authEpoch || 0),
+      accountId: String(profile.accountId || ''),
+      accessTokenFingerprint: fingerprintSecret(readAuthJwt()),
+      refreshTokenFingerprint: fingerprintSecret(readStoredRefreshToken()),
+    });
+  }
+
+  function isAuthContextCurrent(captured) {
+    if (!captured) return false;
+    const current = captureAuthContext();
+    return current.epoch === captured.epoch
+      && current.accountId === captured.accountId
+      && current.accessTokenFingerprint === captured.accessTokenFingerprint
+      && current.refreshTokenFingerprint === captured.refreshTokenFingerprint;
+  }
   return {
+    captureAuthContext,
+    clearAuthSession,
+    getAuthEpoch: () => state.authEpoch,
+    invalidateAuthSession,
+    isAuthContextCurrent,
     refreshAuthToken: () => refreshAuthToken(context),
     readAuthJwtWithAutoRefresh: () => readAuthJwtWithAutoRefresh({
       readAuthJwt,
       isJwtExpiringSoon,
       refreshAuthToken: () => refreshAuthToken(context),
-      clearAuthJwt,
+      clearAuthJwt: clearAuthSession,
       broadcastAuthState,
       switchToLocalProcessingAfterAuthLoss,
       logger,
+      captureAuthContext,
+      isAuthContextCurrent,
     }),
   };
 }
@@ -416,6 +570,7 @@ function createAuthAndBillingController({
   getStoredAuthProfile,
   writeAuthJwt,
   writeAuthProfile,
+  writeAuthSession,
   broadcastAuthState: broadcastAuthStateOverride,
   readAuthJwt,
   isJwtExpiringSoon,
@@ -482,6 +637,7 @@ function createAuthAndBillingController({
     getStoredAuthProfile,
     writeAuthJwt,
     writeAuthProfile,
+    writeAuthSession,
     broadcastAuthState,
     readAuthJwt,
     isJwtExpiringSoon,
@@ -492,6 +648,14 @@ function createAuthAndBillingController({
 
   function refreshAuthTokenController() {
     return authRefreshController.refreshAuthToken();
+  }
+
+  function clearAuthSessionController() {
+    authRefreshController.clearAuthSession();
+  }
+
+  function invalidateAuthSessionController() {
+    return authRefreshController.invalidateAuthSession();
   }
 
   function readAuthJwtWithAutoRefreshController() {
@@ -523,6 +687,34 @@ function createAuthAndBillingController({
       proRequestWithAutoRefresh: proRequestWithAutoRefreshController,
       requestJson,
     });
+  }
+
+  async function refreshSubscriptionStateController() {
+    const result = await fetchSubscriptionState({
+      backendBaseUrl,
+      proRequestWithAutoRefresh: proRequestWithAutoRefreshController,
+      requestJson,
+    });
+    if (!result || result.error) return result || { error: 'Empty subscription response' };
+
+    const subscription = result.subscription && typeof result.subscription === 'object'
+      ? result.subscription
+      : result;
+    const nextPlan = subscription.plan === 'pro' || subscription.isPro
+      ? 'pro'
+      : subscription.plan === 'standard' || subscription.isStandard
+        ? 'standard'
+        : 'free';
+    const currentProfile = getStoredAuthProfile() || {};
+    writeAuthProfile({
+      ...currentProfile,
+      plan: nextPlan,
+    });
+    broadcastAuthState();
+    return {
+      ...result,
+      subscription,
+    };
   }
 
   function applyCloudProcessingDefaultsForEligibleAccountController(reason = 'auth') {
@@ -557,10 +749,12 @@ function createAuthAndBillingController({
       callFn,
       readAuthJwtWithAutoRefresh: readAuthJwtWithAutoRefreshController,
       refreshAuthToken: refreshAuthTokenController,
-      clearAuthJwt,
+      clearAuthJwt: clearAuthSessionController,
       broadcastAuthState,
       switchToLocalProcessingAfterAuthLoss: switchToLocalProcessingAfterAuthLossController,
       handleCloudTrialExhausted: handleCloudTrialExhaustedController,
+      captureAuthContext: authRefreshController.captureAuthContext,
+      isAuthContextCurrent: authRefreshController.isAuthContextCurrent,
     });
   }
 
@@ -587,9 +781,13 @@ function createAuthAndBillingController({
   return {
     applyCloudProcessingDefaultsForEligibleAccount: applyCloudProcessingDefaultsForEligibleAccountController,
     broadcastAuthState,
+    clearAuthSession: clearAuthSessionController,
     fetchCurrentUsageSummary: fetchCurrentUsageSummaryController,
+    refreshSubscriptionState: refreshSubscriptionStateController,
     handleAuthDeepLink: handleAuthDeepLinkController,
     handleCloudTrialExhausted: handleCloudTrialExhaustedController,
+    invalidateAuthSession: invalidateAuthSessionController,
+    getAuthEpoch: authRefreshController.getAuthEpoch,
     proRequestWithAutoRefresh: proRequestWithAutoRefreshController,
     readAuthJwtWithAutoRefresh: readAuthJwtWithAutoRefreshController,
     refreshAuthToken: refreshAuthTokenController,
@@ -691,7 +889,9 @@ module.exports = {
   createAuthRefreshController,
   createDeviceIdHashResolver,
   fetchCurrentUsageSummary,
+  fetchSubscriptionState,
   getDeviceIdHash,
+  fingerprintSecret,
   handleAuthDeepLink,
   handleCloudTrialExhausted,
   isTrialExhaustedResponseError,
