@@ -22,6 +22,7 @@ function createSettings(processingModes, mode = 'local') {
       apiKeys: {
         openai: { present: false, last4: '' },
         groq: { present: false, last4: '' },
+        xai: { present: false, last4: '' },
         anthropic: { present: false, last4: '' },
         gemini: { present: false, last4: '' },
       },
@@ -81,4 +82,16 @@ test('cloud route uses BYOK when the selected provider has a key', () => {
   assert.equal(chatPlan.route.mode, 'byok');
   assert.equal(summaryPlan.route.provider, 'openai');
   assert.equal(chatPlan.route.provider, 'openai');
+});
+
+test('explicit BYOK mode never falls back to PRO when the selected key is missing', () => {
+  const settings = createSettings({ aiActions: 'cloud', summaries: 'cloud' }, 'byok');
+  settings.aiEngine.llmProvider = 'grok';
+  settings.aiEngine.llmModel = 'my-custom-grok-model';
+  const plan = createRouter(settings).createSessionPlan({ intent: 'global-ask' });
+  assert.equal(plan.route.mode, 'byok');
+  assert.equal(plan.route.provider, 'xai');
+  assert.equal(plan.route.model, 'my-custom-grok-model');
+  assert.equal(plan.route.available, false);
+  assert.match(plan.route.unavailableReason, /xai API key/i);
 });

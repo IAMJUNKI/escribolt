@@ -85,7 +85,7 @@ function usageLabel(usage: UsageSummary | null, quota: 'stt' | 'ai') {
         return `${formatSecondsAsHoursMinutes(remaining)} cloud transcription remaining`;
     }
     const remaining = Math.max(0, Number(usage.aiActions.limit || 0) - Number(usage.aiActions.used || 0));
-    return `${remaining.toLocaleString()} AI actions remaining`;
+    return `${remaining.toLocaleString()} Cloud AI actions remaining`;
 }
 
 function hasByokKey(settings: UiSettings, provider: string): boolean {

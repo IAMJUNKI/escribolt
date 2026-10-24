@@ -1954,6 +1954,12 @@ async def chat_stream_endpoint(req: ChatStreamRequest):
         
     model_provider = req.model.lower().strip()
     max_tokens = req.max_tokens or 2048
+
+    if model_provider in {"openai", "groq", "xai", "grok", "anthropic", "gemini"}:
+        raise HTTPException(
+            status_code=410,
+            detail="BYOK requests are handled by the Electron client. Update Escribolt before retrying.",
+        )
     
     if model_provider == "local":
         begin_model_activity()
@@ -2536,6 +2542,12 @@ async def chat_title_endpoint(req: ChatTitleRequest):
     )
     
     model_provider = req.model.lower().strip()
+
+    if model_provider in {"openai", "groq", "xai", "grok", "anthropic", "gemini"}:
+        raise HTTPException(
+            status_code=410,
+            detail="BYOK requests are handled by the Electron client. Update Escribolt before retrying.",
+        )
     
     if model_provider == "local":
         begin_model_activity()

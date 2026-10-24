@@ -8,6 +8,7 @@ const {
   normalizeByokLlmModel,
   normalizeByokLlmProvider,
   normalizeByokMetaMap,
+  normalizeLlmProviderId,
 } = require('../data/byokStore');
 const {
   buildUiSettingsSnapshot,
@@ -53,10 +54,10 @@ function getByokProviderForProcessingFeature({ feature = '', aiEngine = {} } = {
       : 'deepgram';
   }
   if (feature === 'summaries') {
-    return typeof aiEngine.summaryProvider === 'string' ? aiEngine.summaryProvider : '';
+    return typeof aiEngine.summaryProvider === 'string' ? normalizeLlmProviderId(aiEngine.summaryProvider) : '';
   }
   if (feature === 'aiActions') {
-    return typeof aiEngine.llmProvider === 'string' ? aiEngine.llmProvider : '';
+    return typeof aiEngine.llmProvider === 'string' ? normalizeLlmProviderId(aiEngine.llmProvider) : '';
   }
   return '';
 }
@@ -76,7 +77,7 @@ function getEffectiveProcessingMode({
   const keyMeta = normalizeByokMetaMap(
     aiEngine && aiEngine.apiKeys ? aiEngine.apiKeys : createEmptyByokKeyMeta()
   );
-  return mode === 'byok' && provider && hasByokKeyPresent(keyMeta, provider) ? 'byok' : 'pro';
+  return mode === 'byok' && provider ? 'byok' : 'pro';
 }
 
 function resolveFeatureRoute({
@@ -144,7 +145,7 @@ function resolveFeatureRoute({
   const intent = feature === 'summary' ? 'summary' : 'ask';
   const fallback = resolveByokLlmSelection({ aiEngine: { ...aiEngine, apiKeys: meta }, intent });
   const requestedProvider = explicitSelection && explicitSelection.mode === 'byok'
-    ? String(explicitSelection.provider || '').trim().toLowerCase()
+    ? normalizeLlmProviderId(explicitSelection.provider)
     : fallback.provider;
   const provider = BYOK_LLM_PROVIDERS.includes(requestedProvider) ? requestedProvider : fallback.provider;
   const requestedModel = explicitSelection && explicitSelection.mode === 'byok'
@@ -203,7 +204,7 @@ function resolveGlobalAskRoute({
   let model = defaultByok.model;
   if (modelSelection && modelSelection.mode === 'byok') {
     const requestedProvider = String(modelSelection.provider || '').trim().toLowerCase();
-    if (BYOK_LLM_PROVIDERS.includes(requestedProvider) && hasByokKeyPresent(keyMeta, requestedProvider)) {
+    if (BYOK_LLM_PROVIDERS.includes(requestedProvider)) {
       provider = requestedProvider;
       model = normalizeByokLlmModel(provider, String(modelSelection.model || '').trim());
     }

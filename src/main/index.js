@@ -134,6 +134,9 @@ const {
   createRecordingSummaryController,
 } = require('./ai/recordingSummary');
 const {
+  createByokController,
+} = require('./ai/byokController');
+const {
   runByokAnthropicCompletion,
   runByokGeminiCompletion,
 } = require('./ai/providerCompletions');
@@ -1545,6 +1548,10 @@ const sttRouter = new SttRouter({
 const llmRouter = new LlmRouter({
   getSettings: () => settings,
 });
+const byokController = createByokController({
+  llmRouter,
+  getByokApiKey,
+});
 
 const domainDataController = createDomainDataController({
   readLocalStateValue,
@@ -1775,6 +1782,7 @@ const globalAskController = createGlobalAskController({
   getLlmRoutingPreview,
   runLocalPromptCompletion,
   getByokApiKey,
+  byokController,
   requestJson,
   runByokAnthropicCompletion,
   runByokGeminiCompletion,
@@ -1820,6 +1828,7 @@ const recordingSummaryController = createRecordingSummaryController({
   proSummaryMaxTokens: PRO_SUMMARY_MAX_TOKENS,
   extractApiErrorMessage,
   llmRouter,
+  byokController,
   readAuthJwtWithAutoRefresh,
   backendBaseUrl: BACKEND_BASE_URL,
   getDeviceIdHash,
@@ -2066,6 +2075,7 @@ app.whenReady().then(async () => {
     backendBaseUrl: BACKEND_BASE_URL,
     proLlmProviderId: PRO_LLM_PROVIDER_ID,
     llmRouter,
+    byokController,
     ensureBackendReady,
     getBackendAuthToken: () => backendAuthToken,
     backendHost: BACKEND_HOST,

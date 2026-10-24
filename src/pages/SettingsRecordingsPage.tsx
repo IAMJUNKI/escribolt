@@ -17,6 +17,7 @@ export interface SettingsRecordingsPageProps {
     settings: UiSettings;
     authState: AuthState;
     proModelOptions: Array<{ id: string; label: string; helperText?: string }>;
+    byokProviderCatalog?: Record<string, Array<{ id: string; label?: string }>>;
     updateSettings: (patch: Record<string, any>) => Promise<void>;
 }
 
@@ -24,6 +25,7 @@ export default function SettingsRecordingsPage({
     settings,
     authState,
     proModelOptions,
+    byokProviderCatalog,
     updateSettings,
 }: SettingsRecordingsPageProps) {
     const processing = useProcessingSettings({ settings, authState, updateSettings });
@@ -185,6 +187,7 @@ export default function SettingsRecordingsPage({
                         settings={settings}
                         proModelOptions={proModelOptions}
                         updateSettings={updateSettings}
+                        byokProviderCatalog={byokProviderCatalog}
                     />
                 </SettingsSection>
                 </SettingsPage>

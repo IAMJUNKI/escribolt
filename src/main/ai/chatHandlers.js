@@ -1,5 +1,6 @@
 const http = require('http');
 const { randomUUID } = require('crypto');
+const { createLocalRagTools } = require('./localRagTools');
 
 function compressChatHistory(messages) {
   if (!Array.isArray(messages)) return '';
@@ -144,6 +145,7 @@ async function generateChatTitle({ firstMessage }, {
   getDeviceIdHash,
   proLlmProviderId,
   llmRouter,
+  byokController,
   ensureBackendReady,
   getBackendAuthToken = () => '',
   backendHost,
@@ -166,10 +168,23 @@ async function generateChatTitle({ firstMessage }, {
     if (apiMode === 'byok' || apiMode === 'pro') {
       requestModel = provider;
       requestModelName = modelName;
-      requestApiKey = getByokApiKey(provider);
+      // BYOK titles are handled by the Electron adapter below. The legacy
+      // Python payload is intentionally credential-free.
+      requestApiKey = '';
     }
 
     const promptText = buildChatTitlePrompt(firstMessage);
+
+    if (apiMode === 'byok') {
+      const result = await byokController.complete({
+        provider,
+        model: modelName,
+        messages: [{ role: 'user', content: promptText }],
+        maxTokens: 50,
+      });
+      const cleanTitle = String(result.text || '').trim().replace(/^['"]|['"]$/g, '').replace(/[.!?,:;]+$/g, '').trim();
+      return cleanTitle || getFallbackChatTitle(firstMessage);
+    }
 
     if (apiMode === 'pro') {
       const jwt = await readAuthJwtWithAutoRefresh();
@@ -262,6 +277,7 @@ function registerChatStreamIpc({
   backendBaseUrl,
   proLlmProviderId,
   llmRouter,
+  byokController,
   ensureBackendReady,
   getBackendAuthToken = () => '',
   backendHost,
@@ -361,11 +377,11 @@ function registerChatStreamIpc({
         let requestModel = 'local';
         let requestModelName = '';
         let requestApiKey = '';
+        const isByokRequest = apiMode === 'byok' || !!providerOverride;
 
-        if (apiMode === 'byok' || providerOverride) {
+        if (isByokRequest) {
           requestModel = provider;
           requestModelName = modelName;
-          requestApiKey = getByokApiKey(provider);
         } else if (apiMode === 'pro') {
           requestModel = 'pro';
           requestModelName = modelName;
@@ -539,6 +555,52 @@ function registerChatStreamIpc({
         };
 
         event.sender.send('chat:progress', { step: 'llm', message: resolveChatWorkingMessage(prompt) });
+
+        if (isByokRequest) {
+          if (!byokController || typeof byokController.stream !== 'function') {
+            throw new Error('BYOK chat is unavailable in this Electron session.');
+          }
+          const ragTools = createLocalRagTools({
+            notesData,
+            recordingsData,
+            chatsData,
+            contextSelection: selections,
+          });
+          const contextText = buildFlatChatContextMarkdown({
+            selectedContext: formatSelectedContextForPrompt(enrichedContextSelection),
+            notesMarkdown,
+            transcript,
+            pastChats: selectedPastChats,
+            spaceSearchResults,
+          });
+          const directMessages = [
+            {
+              role: 'system',
+              content: 'You are Escribolt\'s private AI companion. Use only the selected local context. Never claim to have accessed data outside it. If context is insufficient, say so. When using local tools, cite the item title and ID in the answer.',
+            },
+            ...sanitizedHistoryMessages,
+            {
+              role: 'user',
+              content: `${String(prompt || '').trim()}\n\nSelected local context:\n${contextText}`,
+            },
+          ];
+          await byokController.stream({
+            provider,
+            model: modelName,
+            messages: directMessages,
+            tools: ragTools.tools,
+            executeTool: async (toolCall) => {
+              event.sender.send('chat:progress', { step: 'tool', message: `Reading local context with ${toolCall.name}` });
+              return ragTools.executeTool(toolCall);
+            },
+            maxTokens: 2048,
+          }, (streamEvent) => {
+            if (streamEvent.type === 'text_delta' && streamEvent.text) event.sender.send('chat:chunk', streamEvent.text);
+            if (streamEvent.type === 'tool_call' && streamEvent.toolCalls) event.sender.send('chat:progress', { step: 'tool', message: 'Reading selected local context' });
+          });
+          event.sender.send('chat:done');
+          return;
+        }
 
         await ensureBackendReady();
         let doneSent = false;
@@ -725,6 +787,7 @@ function registerChatStreamIpc({
     getDeviceIdHash,
     proLlmProviderId,
     llmRouter,
+    byokController,
     ensureBackendReady,
     getBackendAuthToken,
     backendHost,

@@ -22,6 +22,19 @@ if "pkg_resources" not in sys.modules:
 import webrtcvad
 import collections
 
+
+# Opening a CoreAudio input can fail briefly while macOS is switching the
+# default device or releasing a stream owned by a previous session. These are
+# safe to retry once after cleaning up the old stream handle.
+_TRANSIENT_PORTAUDIO_ERROR_MARKERS = (
+    "PaErrorCode -9986",  # paInternalError
+    "PaErrorCode -9985",  # paDeviceUnavailable
+    "Internal PortAudio error",
+    "Device unavailable",
+)
+_STREAM_RETRY_DELAY_SECONDS = 0.15
+
+
 class AudioRecorder:
     def __init__(
         self,
@@ -89,45 +102,110 @@ class AudioRecorder:
             "message": self.last_error_message or self.last_error_code,
         }
 
+    @staticmethod
+    def _is_transient_portaudio_error(error):
+        message = str(error or "")
+        return any(marker in message for marker in _TRANSIENT_PORTAUDIO_ERROR_MARKERS)
+
+    @staticmethod
+    def _describe_input_device():
+        """Return a compact diagnostic for the current default input device."""
+        try:
+            device = sd.query_devices(kind="input")
+            name = str(device.get("name") or "unknown")
+            host_api = device.get("hostapi")
+            host_api_name = "unknown"
+            if host_api is not None:
+                try:
+                    host_api_name = str(sd.query_hostapis(int(host_api)).get("name") or host_api)
+                except Exception:
+                    host_api_name = str(host_api)
+            channels = device.get("max_input_channels", "unknown")
+            sample_rate = device.get("default_samplerate", "unknown")
+            return (
+                f"input={name!r}, host_api={host_api_name}, "
+                f"max_input_channels={channels}, default_samplerate={sample_rate}"
+            )
+        except Exception as error:
+            return f"input_device_unavailable={type(error).__name__}: {error}"
+
+    @staticmethod
+    def _close_stream_instance(stream, log_prefix=""):
+        """Stop and close one PortAudio stream, even when stopping raises."""
+        if stream is None:
+            return
+
+        try:
+            if getattr(stream, "active", False):
+                stream.stop()
+        except Exception as error:
+            print(f"{log_prefix}Error stopping mic stream: {error}")
+
+        close = getattr(stream, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as error:
+                print(f"{log_prefix}Error closing mic stream: {error}")
+
     def _start_stream(self):
         """Start or resume the microphone stream."""
         with self._stream_lock:
-            if self._stream is not None:
-                try:
-                    if not self._stream.active:
-                        self._stream.start()
-                        print("Microphone stream resumed dynamically.")
-                    return True
-                except Exception as e:
-                    print(f"Failed to resume mic stream: {e}")
-                    self._set_error("mic_resume_failed", f"Failed to resume microphone stream: {e}")
-                    return False
-            try:
-                self._stream = sd.InputStream(
-                    samplerate=self.samplerate,
-                    channels=self.channels,
-                    callback=self._audio_callback,
-                    blocksize=self.chunk_size,
-                    dtype='float32'
-                )
-                self._stream.start()
-                print("Microphone stream initialized and started.")
+            if self._stream is not None and getattr(self._stream, "active", False):
                 return True
-            except Exception as e:
-                print(f"Failed to start mic stream: {e}")
-                self._set_error("mic_start_failed", f"Failed to start microphone stream: {e}")
-                return False
+
+            # A stopped stream still owns its native PortAudio handle. Always
+            # close it before opening a fresh stream so device changes and
+            # failed starts cannot leave a stale handle behind.
+            if self._stream is not None:
+                old_stream = self._stream
+                self._stream = None
+                self._close_stream_instance(old_stream, log_prefix="[mic] ")
+
+            last_error = None
+            for attempt in range(2):
+                stream = None
+                try:
+                    stream = sd.InputStream(
+                        samplerate=self.samplerate,
+                        channels=self.channels,
+                        callback=self._audio_callback,
+                        blocksize=self.chunk_size,
+                        dtype='float32'
+                    )
+                    stream.start()
+                    self._stream = stream
+                    print("Microphone stream initialized and started.")
+                    return True
+                except Exception as error:
+                    last_error = error
+                    # InputStream construction can fail after allocating a
+                    # native handle, and start() can fail after construction.
+                    # Clean up both cases before retrying or reporting.
+                    self._close_stream_instance(stream, log_prefix="[mic] ")
+                    if attempt == 0 and self._is_transient_portaudio_error(error):
+                        print(
+                            "[mic] Transient PortAudio open failure; "
+                            f"retrying in {_STREAM_RETRY_DELAY_SECONDS:.2f}s: {error}"
+                        )
+                        time.sleep(_STREAM_RETRY_DELAY_SECONDS)
+                        continue
+                    break
+
+            diagnostic = self._describe_input_device()
+            message = f"Failed to start microphone stream: {last_error} ({diagnostic})"
+            print(f"[mic] {message}")
+            self._set_error("mic_start_failed", message)
+            return False
 
     def _stop_stream(self):
         """Stop the microphone stream to release hardware device and hide orange dot."""
         with self._stream_lock:
-            if self._stream is not None:
-                try:
-                    if self._stream.active:
-                        self._stream.stop()
-                        print("Microphone stream stopped to release hardware.")
-                except Exception as e:
-                    print(f"Error stopping mic stream: {e}")
+            stream = self._stream
+            self._stream = None
+            if stream is not None:
+                self._close_stream_instance(stream, log_prefix="[mic] ")
+                print("Microphone stream stopped and closed to release hardware.")
         with self._buffer_lock:
             self.ring_buffer.clear()
 

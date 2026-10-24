@@ -3,30 +3,16 @@ const {
   OPENAI_AGENT_MODEL,
   PRO_LLM_PROVIDER_ID,
 } = require('../app/config');
+const {
+  BYOK_LLM_PROVIDERS,
+  DEFAULT_MODEL_CATALOG,
+  getDefaultModelCatalog,
+  normalizeModelId,
+  normalizeProviderId,
+} = require('../../../public/llm/providerRegistry');
 
-const BYOK_PROVIDERS = ['deepgram', 'openai', 'groq', 'anthropic', 'gemini'];
-const BYOK_LLM_PROVIDERS = ['openai', 'groq', 'anthropic', 'gemini'];
-const BYOK_LLM_MODEL_CATALOG = {
-  openai: [
-    { id: 'gpt-5-nano', label: 'GPT-5 Nano' },
-    { id: 'gpt-4.1-mini', label: 'GPT-4.1 Mini' },
-    { id: 'gpt-4o-mini', label: 'GPT-4o Mini' },
-  ],
-  groq: [
-    { id: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B Versatile' },
-    { id: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B Instant' },
-    { id: 'deepseek-r1-distill-llama-70b', label: 'DeepSeek R1 Distill Llama 70B' },
-  ],
-  anthropic: [
-    { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
-    { id: 'claude-3-7-sonnet-latest', label: 'Claude 3.7 Sonnet' },
-    { id: 'claude-3-5-haiku-latest', label: 'Claude 3.5 Haiku' },
-  ],
-  gemini: [
-    { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
-    { id: 'gemini-1.5-pro', label: 'Gemini 1.5 Pro' },
-  ],
-};
+const BYOK_PROVIDERS = ['deepgram', ...BYOK_LLM_PROVIDERS];
+const BYOK_LLM_MODEL_CATALOG = DEFAULT_MODEL_CATALOG;
 const LLM_PROVIDER_ENUM = Array.from(new Set([...BYOK_LLM_PROVIDERS, PRO_LLM_PROVIDER_ID]));
 
 let _safeStorageAvailableCache = null;
@@ -38,23 +24,17 @@ function getKeyLast4(secret = '') {
 }
 
 function createEmptyByokKeyMeta() {
-  return {
-    deepgram: { present: false, last4: '' },
-    openai: { present: false, last4: '' },
-    groq: { present: false, last4: '' },
-    anthropic: { present: false, last4: '' },
-    gemini: { present: false, last4: '' },
-  };
+  return BYOK_PROVIDERS.reduce((result, provider) => {
+    result[provider] = { present: false, last4: '' };
+    return result;
+  }, {});
 }
 
 function createEmptyByokEncryptedKeyMap() {
-  return {
-    deepgram: '',
-    openai: '',
-    groq: '',
-    anthropic: '',
-    gemini: '',
-  };
+  return BYOK_PROVIDERS.reduce((result, provider) => {
+    result[provider] = '';
+    return result;
+  }, {});
 }
 
 function normalizeByokMetaEntry(rawEntry = {}) {
@@ -117,8 +97,9 @@ function hasByokKeyPresent(keyMeta = {}, provider = '') {
 }
 
 function getByokLlmModelOptions(provider = 'openai') {
-  const options = BYOK_LLM_MODEL_CATALOG[provider];
-  return Array.isArray(options) ? options : BYOK_LLM_MODEL_CATALOG.openai;
+  const normalizedProvider = normalizeProviderId(provider);
+  const options = BYOK_LLM_MODEL_CATALOG[normalizedProvider];
+  return Array.isArray(options) ? options : getDefaultModelCatalog('openai');
 }
 
 function getDefaultByokLlmModel(provider = 'openai') {
@@ -127,31 +108,20 @@ function getDefaultByokLlmModel(provider = 'openai') {
 }
 
 function normalizeByokLlmProvider(provider = 'openai', keyMeta = {}) {
-  const preferred = String(provider || '').trim().toLowerCase();
-  const normalizedPreferred = BYOK_LLM_PROVIDERS.includes(preferred) ? preferred : 'openai';
-  if (hasByokKeyPresent(keyMeta, normalizedPreferred)) {
-    return normalizedPreferred;
-  }
-
+  const preferred = normalizeProviderId(provider);
+  if (preferred && BYOK_LLM_PROVIDERS.includes(preferred)) return preferred;
   for (const providerId of BYOK_LLM_PROVIDERS) {
-    if (hasByokKeyPresent(keyMeta, providerId)) {
-      return providerId;
-    }
+    if (hasByokKeyPresent(keyMeta, providerId)) return providerId;
   }
-  return normalizedPreferred;
+  return 'openai';
 }
 
 function normalizeLlmProviderId(provider = '') {
-  return String(provider || '').trim().toLowerCase();
+  return normalizeProviderId(provider) || String(provider || '').trim().toLowerCase();
 }
 
 function normalizeByokLlmModel(provider = 'openai', model = '') {
-  const normalizedModel = String(model || '').trim();
-  const options = getByokLlmModelOptions(provider);
-  if (normalizedModel && options.some((entry) => entry.id === normalizedModel)) {
-    return normalizedModel;
-  }
-  return getDefaultByokLlmModel(provider);
+  return normalizeModelId(provider, model);
 }
 
 function isSafeStorageUsable() {
@@ -263,9 +233,10 @@ function warmByokApiKeyCache(context = {}) {
 }
 
 function getByokApiKey(context = {}, provider) {
-  if (!BYOK_PROVIDERS.includes(provider)) return '';
+  const normalizedProvider = normalizeProviderId(provider) || provider;
+  if (!BYOK_PROVIDERS.includes(normalizedProvider)) return '';
   const cache = warmByokApiKeyCache(context);
-  return typeof cache[provider] === 'string' ? cache[provider] : '';
+  return typeof cache[normalizedProvider] === 'string' ? cache[normalizedProvider] : '';
 }
 
 function listByokKeyStatus(context = {}) {
@@ -274,17 +245,18 @@ function listByokKeyStatus(context = {}) {
 
 function setByokApiKey(context = {}, provider, apiKey) {
   const { encryptSecretForStore: encryptSecret = encryptSecretForStore, cache } = context;
-  if (!BYOK_PROVIDERS.includes(provider)) {
+  const normalizedProvider = normalizeProviderId(provider) || provider;
+  if (!BYOK_PROVIDERS.includes(normalizedProvider)) {
     throw new Error(`Unsupported BYOK provider: ${provider}`);
   }
   const normalized = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (!normalized) {
-    throw new Error(`Missing BYOK API key for ${provider}`);
+    throw new Error(`Missing BYOK API key for ${normalizedProvider}`);
   }
 
   const state = readByokSecretState(context);
-  state.encryptedKeys[provider] = encryptSecret(normalized, `BYOK ${provider} key`);
-  state.keyMeta[provider] = {
+  state.encryptedKeys[normalizedProvider] = encryptSecret(normalized, `BYOK ${normalizedProvider} key`);
+  state.keyMeta[normalizedProvider] = {
     present: true,
     last4: getKeyLast4(normalized),
   };
@@ -294,7 +266,7 @@ function setByokApiKey(context = {}, provider, apiKey) {
   writeByokSecretState(context, state);
 
   const keyCache = warmByokApiKeyCache(context);
-  keyCache[provider] = normalized;
+  keyCache[normalizedProvider] = normalized;
   if (cache) {
     cache.byokApiKeys = keyCache;
   }
@@ -306,19 +278,20 @@ function setByokApiKey(context = {}, provider, apiKey) {
 
 function clearByokApiKey(context = {}, provider) {
   const { cache } = context;
-  if (!BYOK_PROVIDERS.includes(provider)) {
+  const normalizedProvider = normalizeProviderId(provider) || provider;
+  if (!BYOK_PROVIDERS.includes(normalizedProvider)) {
     throw new Error(`Unsupported BYOK provider: ${provider}`);
   }
   const state = readByokSecretState(context);
-  state.encryptedKeys[provider] = '';
-  state.keyMeta[provider] = {
+  state.encryptedKeys[normalizedProvider] = '';
+  state.keyMeta[normalizedProvider] = {
     present: false,
     last4: '',
   };
   state.migrationCompleted = true;
   writeByokSecretState(context, state);
   const keyCache = warmByokApiKeyCache(context);
-  keyCache[provider] = '';
+  keyCache[normalizedProvider] = '';
   if (cache) {
     cache.byokApiKeys = keyCache;
   }

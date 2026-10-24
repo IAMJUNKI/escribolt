@@ -11,6 +11,7 @@ export interface SettingsChatsPageProps {
     settings: UiSettings;
     authState: AuthState;
     proModelOptions: Array<{ id: string; label: string; helperText?: string }>;
+    byokProviderCatalog?: Record<string, Array<{ id: string; label?: string }>>;
     updateSettings: (patch: Record<string, any>) => Promise<void>;
 }
 
@@ -18,6 +19,7 @@ export default function SettingsChatsPage({
     settings,
     authState,
     proModelOptions,
+    byokProviderCatalog,
     updateSettings,
 }: SettingsChatsPageProps) {
     const processing = useProcessingSettings({ settings, authState, updateSettings });
@@ -49,6 +51,7 @@ export default function SettingsChatsPage({
                         settings={settings}
                         proModelOptions={proModelOptions}
                         updateSettings={updateSettings}
+                        byokProviderCatalog={byokProviderCatalog}
                     />
                 </SettingsSection>
             </SettingsPage>

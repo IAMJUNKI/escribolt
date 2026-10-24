@@ -34,7 +34,7 @@ export interface GlobalAskContextOption {
 export type GlobalAskModelSelection =
     | { mode: 'auto' }
     | { mode: 'local' }
-    | { mode: 'byok'; provider: 'openai' | 'groq' | 'anthropic' | 'gemini'; model: string }
+    | { mode: 'byok'; provider: 'openai' | 'groq' | 'xai' | 'anthropic' | 'gemini'; model: string }
     | { mode: 'pro'; modelAlias: string };
 
 export interface GlobalAskModelOption {

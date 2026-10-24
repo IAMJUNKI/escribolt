@@ -646,12 +646,25 @@ async function runByokGlobalAsk({
   groqAgentModel,
   openaiAgentModel,
   extractMessageContent,
+  byokController,
 } = {}) {
   if (!apiKey || typeof apiKey !== 'string') {
     throw new Error(`Missing BYOK API key for ${provider}`);
   }
 
   const messages = buildGlobalAskMessages({ question, selectedText });
+
+  if (byokController && typeof byokController.complete === 'function') {
+    const result = await byokController.complete({
+      provider,
+      apiKey,
+      model,
+      messages,
+      maxTokens: 2048,
+    });
+    if (!result.text) throw new Error(`${provider} global ask response did not include text output`);
+    return result.text;
+  }
 
   if (provider === 'anthropic') {
     return runByokAnthropicCompletion({
@@ -800,6 +813,7 @@ async function executeGlobalAsk({
   runProGlobalAsk: runProAsk,
   runByokGlobalAsk: runByokAsk,
   getByokApiKey,
+  byokController,
 } = {}) {
   const selectedText = buildGlobalAskSelectedText({ contextBundle, history });
   const route = routeOverride || resolveGlobalAskRoute(modelSelection || { mode: 'auto' });
@@ -840,6 +854,7 @@ function createGlobalAskController({
   getLlmRoutingPreview,
   runLocalPromptCompletion,
   getByokApiKey,
+  byokController,
   requestJson,
   runByokAnthropicCompletion,
   runByokGeminiCompletion,
@@ -871,6 +886,7 @@ function createGlobalAskController({
       groqAgentModel,
       openaiAgentModel,
       extractMessageContent,
+      byokController,
     });
   }
 
@@ -918,6 +934,7 @@ function createGlobalAskController({
       runProGlobalAsk: controllerRunProGlobalAsk,
       runByokGlobalAsk: controllerRunByokGlobalAsk,
       getByokApiKey,
+      byokController,
     });
   }
 

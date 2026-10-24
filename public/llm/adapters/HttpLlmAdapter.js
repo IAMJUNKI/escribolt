@@ -1,369 +1,302 @@
 const BaseLlmAdapter = require('./BaseLlmAdapter');
+const {
+  getProviderDefinition,
+  getTokenLimitParam,
+  normalizeProviderError,
+  normalizeProviderId,
+} = require('../providerRegistry');
 
-/**
- * HTTP LLM Adapter — makes direct API calls to OpenAI-compatible providers,
- * Anthropic, or Gemini in BYOK mode.
- * using user-provided API keys (BYOK mode).
- */
+function extractText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter((part) => part && part.type === 'text').map((part) => part.text || '').join('');
+}
+
+function asMessages({ messages, prompt, selectedText } = {}) {
+  if (Array.isArray(messages) && messages.length) return messages;
+  return [{ role: 'user', content: [String(prompt || '').trim(), selectedText ? `\n\nContext:\n${selectedText}` : ''].join('') }];
+}
+
+function parseToolArguments(value) {
+  if (value && typeof value === 'object') return value;
+  try { return JSON.parse(String(value || '{}')); } catch (_error) { return {}; }
+}
+
+function normalizeToolDefinitions(tools) {
+  return (Array.isArray(tools) ? tools : []).map((tool) => {
+    const fn = tool && tool.function ? tool.function : tool;
+    return {
+      type: 'function',
+      function: {
+        name: String(fn && fn.name || '').trim(),
+        description: String(fn && fn.description || '').trim(),
+        parameters: fn && fn.parameters && typeof fn.parameters === 'object'
+          ? fn.parameters
+          : { type: 'object', properties: {} },
+      },
+    };
+  }).filter((tool) => tool.function.name);
+}
+
+function normalizeOpenAiMessages(messages) {
+  return (Array.isArray(messages) ? messages : []).map((message) => {
+    if (message && message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+      return {
+        ...message,
+        tool_calls: message.tool_calls.map((call, index) => ({
+          id: String(call && call.id || `call-${index + 1}`),
+          type: 'function',
+          function: {
+            name: String(call && (call.name || call.function?.name) || '').trim(),
+            arguments: typeof call?.arguments === 'string'
+              ? call.arguments
+              : JSON.stringify(call?.arguments || call?.function?.arguments || {}),
+          },
+        })),
+      };
+    }
+    if (message && message.role === 'tool') {
+      return {
+        ...message,
+        content: typeof message.content === 'string' ? message.content : JSON.stringify(message.content || {}),
+      };
+    }
+    return message;
+  });
+}
+
+function parseSseLines(buffer, onPayload) {
+  const lines = buffer.split(/\r?\n/);
+  const remainder = lines.pop() || '';
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) continue;
+    const payload = trimmed.slice(5).trim();
+    if (payload && payload !== '[DONE]') onPayload(payload);
+  }
+  return remainder;
+}
+
 class HttpLlmAdapter extends BaseLlmAdapter {
   constructor(provider) {
-    super({
-      id: `http-llm-${provider}`,
-      label: `${provider.toUpperCase()} LLM (BYOK)`,
-      transport: 'https',
-    });
-    this.provider = provider;
+    const normalizedProvider = normalizeProviderId(provider);
+    const definition = getProviderDefinition(normalizedProvider);
+    super({ id: `http-llm-${normalizedProvider}`, label: `${definition.label} (BYOK)`, transport: 'https' });
+    this.provider = normalizedProvider;
+    this.definition = definition;
   }
 
-  /**
-   * Build the prompt messages in the format this adapter expects.
-   */
-  _buildPrompt(prompt, selectedText) {
-    const hasSelection = selectedText && selectedText.trim().length > 0;
-
-    if (hasSelection) {
-      return [
-        'You are Escribolt\'s AI companion.',
-        '',
-        `Prompt:\n${prompt}`,
-        '',
-        `Context:\n${selectedText}`,
-        '',
-        'RULES:',
-        '- Use the provided context to answer accurately.',
-        '- Return only the final answer.',
-      ].join('\n');
+  _headers(apiKey) {
+    if (this.definition.protocol === 'anthropic') {
+      return { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' };
     }
-
-    return [
-      'You are Escribolt\'s AI companion.',
-      '',
-      `Prompt:\n${prompt}`,
-      '',
-      'RULES:',
-      '- Produce the best direct response.',
-      '- Return only the final answer.',
-    ].join('\n');
+    if (this.definition.protocol === 'gemini') {
+      return { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey };
+    }
+    return { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` };
   }
 
-  /**
-   * Non-streaming completion.
-   * @param {object} options - { prompt, selectedText, apiKey, model }
-   * @returns {{ text: string, usage: object }}
-   */
-  async execute({ prompt, selectedText, apiKey, model }) {
-    if (!apiKey) {
-      throw new Error(`No API key provided for ${this.provider}`);
-    }
-
-    const userContent = this._buildPrompt(prompt, selectedText);
-
-    if (this.provider === 'gemini') {
-      return this._executeGemini({ userContent, apiKey, model });
-    }
-
-    if (this.provider === 'anthropic') {
-      return this._executeAnthropic({ userContent, apiKey, model });
-    }
-
-    return this._executeOpenAICompatible({ userContent, apiKey, model });
+  _endpoint(model, streaming = false) {
+    if (this.definition.protocol === 'openai-compatible') return `${this.definition.endpoint}/chat/completions`;
+    if (this.definition.protocol === 'anthropic') return this.definition.endpoint;
+    return `${this.definition.endpoint}/models/${encodeURIComponent(model)}:${streaming ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
   }
 
-  /**
-   * Streaming completion.
-   * @param {object} options - { prompt, selectedText, apiKey, model }
-   * @param {function} onChunk - callback(text)
-   * @returns {Promise<{ usage: object }>}
-   */
-  async executeStream({ prompt, selectedText, apiKey, model }, onChunk) {
-    if (!apiKey) {
-      throw new Error(`No API key provided for ${this.provider}`);
+  _buildOpenAiBody({ messages, model, tools, maxTokens, stream }) {
+    const body = { model, messages: normalizeOpenAiMessages(messages), ...getTokenLimitParam(this.provider, model, maxTokens) };
+    if (stream) {
+      body.stream = true;
+      if (this.provider === 'openai' || this.provider === 'xai') body.stream_options = { include_usage: true };
     }
+    if (tools.length) body.tools = tools;
+    return body;
+  }
 
-    const userContent = this._buildPrompt(prompt, selectedText);
-
-    if (this.provider === 'gemini') {
-      const result = await this._executeGemini({ userContent, apiKey, model });
-      if (result.text) {
-        onChunk(result.text);
+  _buildAnthropicBody({ messages, model, tools, maxTokens, stream }) {
+    const system = messages.filter((message) => message.role === 'system').map((message) => extractText(message.content)).join('\n\n');
+    const converted = messages.filter((message) => message.role !== 'system').map((message) => {
+      if (message.role === 'tool') return { role: 'user', content: [{ type: 'tool_result', tool_use_id: message.tool_call_id, content: String(message.content || '') }] };
+      if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+        return { role: 'assistant', content: [
+          ...(extractText(message.content) ? [{ type: 'text', text: extractText(message.content) }] : []),
+          ...message.tool_calls.map((call) => ({ type: 'tool_use', id: call.id, name: call.name || call.function?.name, input: call.arguments || call.function?.arguments || {} })),
+        ] };
       }
-      return { usage: result.usage || {} };
-    }
-
-    if (this.provider === 'anthropic') {
-      return this._streamAnthropic({ userContent, apiKey, model }, onChunk);
-    }
-
-    return this._streamOpenAICompatible({ userContent, apiKey, model }, onChunk);
+      return { role: message.role === 'assistant' ? 'assistant' : 'user', content: extractText(message.content) };
+    });
+    const body = { model, max_tokens: Math.max(1, Math.floor(Number(maxTokens) || 2048)), messages: converted };
+    if (system) body.system = system;
+    if (tools.length) body.tools = tools.map((tool) => ({ name: tool.function.name, description: tool.function.description, input_schema: tool.function.parameters }));
+    if (stream) body.stream = true;
+    return body;
   }
 
-  // ─── OpenAI / Groq (OpenAI-compatible API) ───
-
-  async _executeOpenAICompatible({ userContent, apiKey, model }) {
-    const baseUrl = this._getBaseUrl();
-    const defaultModel = this._getDefaultModel();
-    const selectedModel = model || defaultModel;
-
-    const response = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: selectedModel,
-        messages: [{ role: 'user', content: userContent }],
-        ...this._buildOpenAICompatibleTokenLimitParam(selectedModel, 2048),
-      }),
-    });
-
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => '');
-      throw new Error(`${this.provider} API error ${response.status}: ${errBody}`);
+  _buildGeminiBody({ messages, tools, maxTokens }) {
+    const contents = [];
+    let systemInstruction = '';
+    for (const message of messages) {
+      if (message.role === 'system') { systemInstruction += `${extractText(message.content)}\n`; continue; }
+      if (message.role === 'tool') {
+        contents.push({ role: 'function', parts: [{ functionResponse: { name: message.name || message.tool_call_id, response: { result: String(message.content || '') } } }] });
+        continue;
+      }
+      const role = message.role === 'assistant' ? 'model' : 'user';
+      const parts = [];
+      const text = extractText(message.content);
+      if (text) parts.push({ text });
+      if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+        message.tool_calls.forEach((call) => parts.push({ functionCall: { name: call.name || call.function?.name, args: call.arguments || call.function?.arguments || {} } }));
+      }
+      if (parts.length) contents.push({ role, parts });
     }
-
-    const data = await response.json();
-    const choice = data.choices?.[0];
-
-    return {
-      text: (choice?.message?.content || '').trim(),
-      usage: {
-        promptTokens: data.usage?.prompt_tokens || 0,
-        completionTokens: data.usage?.completion_tokens || 0,
-        totalTokens: data.usage?.total_tokens || 0,
-      },
-    };
+    const body = { contents, generationConfig: { maxOutputTokens: Math.max(1, Math.floor(Number(maxTokens) || 2048)) } };
+    if (systemInstruction.trim()) body.systemInstruction = { parts: [{ text: systemInstruction.trim() }] };
+    if (tools.length) body.tools = [{ functionDeclarations: tools.map((tool) => tool.function) }];
+    return body;
   }
 
-  async _streamOpenAICompatible({ userContent, apiKey, model }, onChunk) {
-    const baseUrl = this._getBaseUrl();
-    const defaultModel = this._getDefaultModel();
-    const selectedModel = model || defaultModel;
-
-    const response = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: selectedModel,
-        messages: [{ role: 'user', content: userContent }],
-        ...this._buildOpenAICompatibleTokenLimitParam(selectedModel, 2048),
-        stream: true,
-      }),
+  async _request({ apiKey, model, messages, tools, maxTokens, stream = false }) {
+    const body = this.definition.protocol === 'openai-compatible'
+      ? this._buildOpenAiBody({ messages, model, tools, maxTokens, stream })
+      : this.definition.protocol === 'anthropic'
+        ? this._buildAnthropicBody({ messages, model, tools, maxTokens, stream })
+        : this._buildGeminiBody({ messages, tools, maxTokens });
+    const response = await fetch(this._endpoint(model, stream), {
+      method: 'POST', headers: this._headers(apiKey), body: JSON.stringify(body),
     });
-
     if (!response.ok) {
-      const errBody = await response.text().catch(() => '');
-      throw new Error(`${this.provider} streaming error ${response.status}: ${errBody}`);
+      await response.text().catch(() => '');
+      throw normalizeProviderError({ provider: this.provider, model, status: response.status, message: response.statusText || 'Provider request failed' });
     }
+    return response;
+  }
 
+  _normalizeCompletion(data, model) {
+    let text = '';
+    let toolCalls = [];
+    let usage = {};
+    if (this.definition.protocol === 'openai-compatible') {
+      const message = data.choices?.[0]?.message || {};
+      text = extractText(message.content);
+      toolCalls = (message.tool_calls || []).map((call, index) => ({ id: call.id || `call-${index + 1}`, name: call.function?.name || call.name, arguments: parseToolArguments(call.function?.arguments || call.arguments) }));
+      usage = { promptTokens: data.usage?.prompt_tokens || 0, completionTokens: data.usage?.completion_tokens || 0, totalTokens: data.usage?.total_tokens || 0 };
+    } else if (this.definition.protocol === 'anthropic') {
+      text = extractText(data.content);
+      toolCalls = (data.content || []).filter((block) => block.type === 'tool_use').map((block) => ({ id: block.id, name: block.name, arguments: block.input || {} }));
+      usage = { promptTokens: data.usage?.input_tokens || 0, completionTokens: data.usage?.output_tokens || 0, totalTokens: (data.usage?.input_tokens || 0) + (data.usage?.output_tokens || 0) };
+    } else {
+      const parts = (data.candidates || []).flatMap((candidate) => candidate?.content?.parts || []);
+      text = parts.filter((part) => typeof part.text === 'string').map((part) => part.text).join('');
+      toolCalls = parts.filter((part) => part.functionCall).map((part, index) => ({ id: `call-${index + 1}`, name: part.functionCall.name, arguments: part.functionCall.args || {} }));
+      usage = { promptTokens: data.usageMetadata?.promptTokenCount || 0, completionTokens: data.usageMetadata?.candidatesTokenCount || 0, totalTokens: data.usageMetadata?.totalTokenCount || 0 };
+    }
+    return { text: text.trim(), toolCalls, usage, provider: this.provider, model };
+  }
+
+  async complete({ prompt, selectedText, messages, apiKey, model, tools = [], maxTokens = 2048 } = {}) {
+    if (!String(apiKey || '').trim()) throw normalizeProviderError({ provider: this.provider, model, message: `Missing API key for ${this.provider}` });
+    const selectedModel = String(model || this.definition.defaultModel).trim();
+    const response = await this._request({ apiKey, model: selectedModel, messages: asMessages({ messages, prompt, selectedText }), tools: normalizeToolDefinitions(tools), maxTokens });
+    return this._normalizeCompletion(await response.json(), selectedModel);
+  }
+
+  async stream({ prompt, selectedText, messages, apiKey, model, tools = [], maxTokens = 2048 } = {}, onEvent = () => {}) {
+    if (!String(apiKey || '').trim()) throw normalizeProviderError({ provider: this.provider, model, message: `Missing API key for ${this.provider}` });
+    const selectedModel = String(model || this.definition.defaultModel).trim();
+    let response;
+    try {
+      response = await this._request({ apiKey, model: selectedModel, messages: asMessages({ messages, prompt, selectedText }), tools: normalizeToolDefinitions(tools), maxTokens, stream: true });
+    } catch (error) {
+      const normalized = error && error.code === 'BYOK_PROVIDER_ERROR'
+        ? error
+        : normalizeProviderError({ provider: this.provider, model: selectedModel, status: error?.status || 0, message: error?.message || 'Provider streaming request failed' });
+      onEvent({ type: 'error', error: {
+        provider: normalized.provider,
+        model: normalized.model,
+        status: normalized.status,
+        retryable: normalized.retryable,
+        message: normalized.userMessage,
+      } });
+      throw normalized;
+    }
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      const result = this._normalizeCompletion(await response.json(), selectedModel);
+      if (result.text) onEvent({ type: 'text_delta', text: result.text });
+      result.toolCalls.forEach((toolCall) => onEvent({ type: 'tool_call', ...toolCall }));
+      onEvent({ type: 'usage', usage: result.usage }); onEvent({ type: 'completed' });
+      return result;
+    }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
-
+    let text = '';
+    let usage = {};
+    const toolState = new Map();
+    const handlePayload = (payload) => {
+      let data;
+      try { data = JSON.parse(payload); } catch (_error) { return; }
+      if (this.definition.protocol === 'openai-compatible') {
+        const delta = data.choices?.[0]?.delta || {};
+        if (delta.content) { text += delta.content; onEvent({ type: 'text_delta', text: delta.content }); }
+        for (const call of delta.tool_calls || []) {
+          const current = toolState.get(call.index) || { id: call.id || `call-${call.index}`, name: '', raw: '' };
+          if (call.id) current.id = call.id;
+          if (call.function?.name) current.name += call.function.name;
+          if (call.function?.arguments) current.raw += call.function.arguments;
+          toolState.set(call.index, current);
+        }
+        if (data.usage) usage = { promptTokens: data.usage.prompt_tokens || 0, completionTokens: data.usage.completion_tokens || 0, totalTokens: data.usage.total_tokens || 0 };
+      } else if (this.definition.protocol === 'anthropic') {
+        if (data.type === 'content_block_start' && data.content_block?.type === 'tool_use') toolState.set(data.index, { id: data.content_block.id, name: data.content_block.name || '', raw: '' });
+        if (data.type === 'content_block_delta' && data.delta?.type === 'text_delta' && data.delta.text) { text += data.delta.text; onEvent({ type: 'text_delta', text: data.delta.text }); }
+        if (data.type === 'content_block_delta' && data.delta?.type === 'input_json_delta') { const current = toolState.get(data.index); if (current) current.raw += data.delta.partial_json || ''; }
+        if (data.type === 'message_delta' && data.usage) usage = { ...usage, completionTokens: data.usage.output_tokens || 0 };
+        if (data.type === 'message_start' && data.message?.usage) usage = { ...usage, promptTokens: data.message.usage.input_tokens || 0 };
+      } else {
+        const parts = (data.candidates || []).flatMap((candidate) => candidate?.content?.parts || []);
+        for (const part of parts) {
+          if (part.text) { text += part.text; onEvent({ type: 'text_delta', text: part.text }); }
+          if (part.functionCall) toolState.set(part.functionCall.name, { id: `call-${part.functionCall.name}`, name: part.functionCall.name, raw: JSON.stringify(part.functionCall.args || {}) });
+        }
+        if (data.usageMetadata) usage = { promptTokens: data.usageMetadata.promptTokenCount || 0, completionTokens: data.usageMetadata.candidatesTokenCount || 0, totalTokens: data.usageMetadata.totalTokenCount || 0 };
+      }
+    };
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-
       buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data: ')) continue;
-        const payload = trimmed.slice(6);
-        if (payload === '[DONE]') continue;
-
-        try {
-          const parsed = JSON.parse(payload);
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (delta) {
-            onChunk(delta);
-          }
-        } catch (_e) {
-          // Skip malformed chunks
-        }
-      }
+      buffer = parseSseLines(buffer, handlePayload);
     }
-
-    return { usage: {} };
+    buffer += decoder.decode();
+    if (buffer.trim()) parseSseLines(`${buffer}\n`, handlePayload);
+    const toolCalls = [...toolState.values()].map((call) => ({ id: call.id, name: call.name, arguments: parseToolArguments(call.raw) }));
+    toolCalls.forEach((toolCall) => onEvent({ type: 'tool_call', ...toolCall }));
+    onEvent({ type: 'usage', usage }); onEvent({ type: 'completed' });
+    return { text: text.trim(), toolCalls, usage, provider: this.provider, model: selectedModel };
   }
 
-  // ─── Anthropic Claude ───
-
-  async _executeGemini({ userContent, apiKey, model }) {
-    const selectedModel = model || 'gemini-2.0-flash';
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(selectedModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        contents: [{
-          role: 'user',
-          parts: [{ text: userContent }],
-        }],
-        generationConfig: {
-          maxOutputTokens: 2048,
-          temperature: 0.2,
-        },
-      }),
-    });
-
+  async listModels({ apiKey } = {}) {
+    if (!String(apiKey || '').trim()) throw normalizeProviderError({ provider: this.provider, message: `Missing API key for ${this.provider}` });
+    const url = this.definition.protocol === 'openai-compatible'
+      ? `${this.definition.endpoint}/models`
+      : this.definition.protocol === 'anthropic'
+        ? 'https://api.anthropic.com/v1/models'
+        : `${this.definition.endpoint}/models`;
+    const response = await fetch(url, { headers: this._headers(apiKey) });
     if (!response.ok) {
-      const errBody = await response.text().catch(() => '');
-      throw new Error(`Gemini API error ${response.status}: ${errBody}`);
+      await response.text().catch(() => '');
+      throw normalizeProviderError({ provider: this.provider, status: response.status, message: response.statusText || 'Model discovery failed' });
     }
-
     const data = await response.json();
-    const text = (data.candidates || [])
-      .flatMap((candidate) => ((candidate && candidate.content && candidate.content.parts) || []))
-      .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
-      .join('')
-      .trim();
-
-    return {
-      text,
-      usage: {
-        promptTokens: data.usageMetadata?.promptTokenCount || 0,
-        completionTokens: data.usageMetadata?.candidatesTokenCount || 0,
-        totalTokens: data.usageMetadata?.totalTokenCount || 0,
-      },
-    };
+    const models = Array.isArray(data.data) ? data.data : (Array.isArray(data.models) ? data.models : []);
+    return models.map((entry) => ({ id: String(entry.id || entry.name || '').replace(/^models\//, ''), label: String(entry.displayName || entry.id || entry.name || '').replace(/^models\//, ''), ...(entry.owned_by ? { ownedBy: String(entry.owned_by) } : {}) })).filter((entry) => entry.id);
   }
 
-  async _executeAnthropic({ userContent, apiKey, model }) {
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: model || 'claude-sonnet-4-20250514',
-        max_tokens: 2048,
-        messages: [{ role: 'user', content: userContent }],
-      }),
-    });
+  async execute(options = {}) { return this.complete(options); }
 
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => '');
-      throw new Error(`Anthropic API error ${response.status}: ${errBody}`);
-    }
-
-    const data = await response.json();
-    const text = (data.content || [])
-      .filter((block) => block.type === 'text')
-      .map((block) => block.text)
-      .join('')
-      .trim();
-
-    return {
-      text,
-      usage: {
-        inputTokens: data.usage?.input_tokens || 0,
-        outputTokens: data.usage?.output_tokens || 0,
-        totalTokens: (data.usage?.input_tokens || 0) + (data.usage?.output_tokens || 0),
-      },
-    };
-  }
-
-  async _streamAnthropic({ userContent, apiKey, model }, onChunk) {
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: model || 'claude-sonnet-4-20250514',
-        max_tokens: 2048,
-        messages: [{ role: 'user', content: userContent }],
-        stream: true,
-      }),
-    });
-
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => '');
-      throw new Error(`Anthropic streaming error ${response.status}: ${errBody}`);
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data: ')) continue;
-        const payload = trimmed.slice(6);
-
-        try {
-          const parsed = JSON.parse(payload);
-          if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
-            onChunk(parsed.delta.text);
-          }
-        } catch (_e) {
-          // Skip malformed chunks
-        }
-      }
-    }
-
-    return { usage: {} };
-  }
-
-  // ─── Helpers ───
-
-  _getBaseUrl() {
-    switch (this.provider) {
-      case 'groq':
-        return 'https://api.groq.com/openai/v1';
-      case 'openai':
-      default:
-        return 'https://api.openai.com/v1';
-    }
-  }
-
-  _getDefaultModel() {
-    switch (this.provider) {
-      case 'groq':
-        return 'llama-3.3-70b-versatile';
-      case 'gemini':
-        return 'gemini-2.0-flash';
-      case 'openai':
-      default:
-        return 'gpt-5-nano';
-    }
-  }
-
-  _buildOpenAICompatibleTokenLimitParam(model, maxTokens) {
-    const safeMaxTokens = Math.max(1, Math.floor(Number(maxTokens) || 2048));
-    if (this.provider === 'openai' && this._usesMaxCompletionTokens(model)) {
-      return { max_completion_tokens: safeMaxTokens };
-    }
-    return { max_tokens: safeMaxTokens };
-  }
-
-  _usesMaxCompletionTokens(model) {
-    const normalizedModel = String(model || '').trim().toLowerCase();
-    return normalizedModel.startsWith('gpt-5')
-      || normalizedModel.startsWith('o1')
-      || normalizedModel.startsWith('o3')
-      || normalizedModel.startsWith('o4');
+  async executeStream(options = {}, onChunk = () => {}) {
+    const result = await this.stream(options, (event) => { if (event.type === 'text_delta') onChunk(event.text); });
+    return { usage: result.usage || {}, text: result.text || '', toolCalls: result.toolCalls || [] };
   }
 }
 

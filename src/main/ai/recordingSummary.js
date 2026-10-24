@@ -156,9 +156,22 @@ async function runByokRecordingSummary({
   groqAgentModel,
   openaiAgentModel,
   extractMessageContent,
+  byokController,
 } = {}) {
   if (!apiKey || typeof apiKey !== 'string') {
     throw new Error(`Missing BYOK API key for ${provider}`);
+  }
+
+  if (byokController && typeof byokController.complete === 'function') {
+    const result = await byokController.complete({
+      provider,
+      apiKey,
+      model,
+      messages: buildRecordingSummaryMessages({ transcript, summaryLanguage }),
+      maxTokens: 2048,
+    });
+    if (!result.text) throw new Error(`${provider} summary response did not include text output`);
+    return result.text;
   }
 
   if (provider === 'anthropic') {
@@ -296,9 +309,28 @@ async function runByokStreamingRecordingSummary({
   route,
   onChunk,
   llmRouter,
+  byokController,
 } = {}) {
   if (!apiKey || typeof apiKey !== 'string') {
     throw new Error(`Missing BYOK API key for ${provider}`);
+  }
+
+  if (byokController && typeof byokController.stream === 'function') {
+    let fullText = '';
+    const result = await byokController.stream({
+      provider,
+      model,
+      messages: buildRecordingSummaryMessages({ transcript, summaryLanguage }),
+      maxTokens: 2048,
+    }, (event) => {
+      if (event.type === 'text_delta' && event.text) {
+        fullText += event.text;
+        if (onChunk) onChunk(event.text);
+      }
+    });
+    const streamedText = (fullText || result.text || '').trim();
+    if (!streamedText) throw new Error(`${provider} summary response did not include text output`);
+    return streamedText;
   }
 
   const adapter = route ? llmRouter.getAdapterForRoute(route) : (llmRouter.byokAdapters && llmRouter.byokAdapters[provider]);
@@ -496,6 +528,7 @@ function createRecordingSummaryController({
   proSummaryMaxTokens,
   extractApiErrorMessage,
   llmRouter,
+  byokController,
   readAuthJwtWithAutoRefresh,
   backendBaseUrl,
   getDeviceIdHash,
@@ -515,6 +548,7 @@ function createRecordingSummaryController({
       groqAgentModel,
       openaiAgentModel,
       extractMessageContent,
+      byokController,
     });
   }
 
@@ -553,6 +587,7 @@ function createRecordingSummaryController({
       route,
       onChunk,
       llmRouter,
+      byokController,
     });
   }
 

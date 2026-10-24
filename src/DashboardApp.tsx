@@ -148,6 +148,7 @@ type ApiKeyDrafts = {
     deepgram: string;
     openai: string;
     groq: string;
+    xai: string;
     anthropic: string;
     gemini: string;
 };
@@ -156,11 +157,12 @@ const EMPTY_API_KEY_DRAFTS: ApiKeyDrafts = {
     deepgram: '',
     openai: '',
     groq: '',
+    xai: '',
     anthropic: '',
     gemini: '',
 };
 
-const BYOK_PROVIDER_IDS: Array<keyof ApiKeyDrafts> = ['deepgram', 'openai', 'groq', 'anthropic', 'gemini'];
+const BYOK_PROVIDER_IDS: Array<keyof ApiKeyDrafts> = ['deepgram', 'openai', 'groq', 'xai', 'anthropic', 'gemini'];
 const NOVA3_MONOLINGUAL_LANGUAGE_CODES = [
     'ar', 'ar-AE', 'ar-SA', 'ar-QA', 'ar-KW', 'ar-SY', 'ar-LB', 'ar-PS', 'ar-JO', 'ar-EG', 'ar-SD', 'ar-TD',
     'ar-MA', 'ar-DZ', 'ar-TN', 'ar-IQ', 'ar-IR', 'be', 'bn', 'bs', 'bg', 'ca', 'zh-HK', 'zh', 'zh-CN',
@@ -178,6 +180,7 @@ const EMPTY_API_KEY_META = {
     deepgram: { present: false, last4: '' },
     openai: { present: false, last4: '' },
     groq: { present: false, last4: '' },
+    xai: { present: false, last4: '' },
     anthropic: { present: false, last4: '' },
     gemini: { present: false, last4: '' },
 };
@@ -359,33 +362,13 @@ const RECORD_WIDGET_IDLE_LEVEL = 0.08;
 const RECORD_WIDGET_IDLE_BARS = Array.from({ length: RECORD_WIDGET_BAR_COUNT }, () => RECORD_WIDGET_IDLE_LEVEL);
 const LIBRARY_TABS_STORAGE_KEY = 'escribolt_library_tabs';
 const GLOBAL_ASK_DEFAULT_MODEL_OPTION_ID = 'model:auto';
-const GLOBAL_ASK_BYOK_PROVIDER_OPTIONS: Array<{ id: 'openai' | 'groq' | 'anthropic' | 'gemini'; label: string }> = [
+const GLOBAL_ASK_BYOK_PROVIDER_OPTIONS: Array<{ id: 'openai' | 'groq' | 'xai' | 'anthropic' | 'gemini'; label: string }> = [
     { id: 'openai', label: 'OpenAI' },
     { id: 'groq', label: 'Groq' },
+    { id: 'xai', label: 'Grok (xAI)' },
     { id: 'anthropic', label: 'Anthropic' },
     { id: 'gemini', label: 'Gemini' },
 ];
-const GLOBAL_ASK_BYOK_MODEL_OPTIONS: Record<string, Array<{ id: string; label: string }>> = {
-    openai: [
-        { id: 'gpt-5-nano', label: 'GPT-5 Nano' },
-        { id: 'gpt-4.1-mini', label: 'GPT-4.1 Mini' },
-        { id: 'gpt-4o-mini', label: 'GPT-4o Mini' },
-    ],
-    groq: [
-        { id: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B' },
-        { id: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B' },
-        { id: 'deepseek-r1-distill-llama-70b', label: 'DeepSeek R1 Distill' },
-    ],
-    anthropic: [
-        { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
-        { id: 'claude-3-7-sonnet-latest', label: 'Claude 3.7 Sonnet' },
-        { id: 'claude-3-5-haiku-latest', label: 'Claude 3.5 Haiku' },
-    ],
-    gemini: [
-        { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
-        { id: 'gemini-1.5-pro', label: 'Gemini 1.5 Pro' },
-    ],
-};
 type ProModelOption = {
     id: string;
     label: string;
@@ -691,6 +674,10 @@ function normalizeSettings(loaded: Partial<UiSettings> = {}): UiSettings {
             present: rawApiKeys.groq?.present === true,
             last4: typeof rawApiKeys.groq?.last4 === 'string' ? rawApiKeys.groq.last4.slice(-4) : '',
         },
+        xai: {
+            present: rawApiKeys.xai?.present === true,
+            last4: typeof rawApiKeys.xai?.last4 === 'string' ? rawApiKeys.xai.last4.slice(-4) : '',
+        },
         anthropic: {
             present: rawApiKeys.anthropic?.present === true,
             last4: typeof rawApiKeys.anthropic?.last4 === 'string' ? rawApiKeys.anthropic.last4.slice(-4) : '',
@@ -772,8 +759,11 @@ function getRecordingPreviewText(entry: RecordingItem, query: string): string {
     return fallback;
 }
 
-function getGlobalAskByokModelOptions(provider: string): Array<{ id: string; label: string }> {
-    return GLOBAL_ASK_BYOK_MODEL_OPTIONS[provider] || GLOBAL_ASK_BYOK_MODEL_OPTIONS.openai;
+function getGlobalAskByokModelOptions(provider: string, catalog: Record<string, Array<{ id: string; label?: string }>> = {}): Array<{ id: string; label: string }> {
+    const discovered = Array.isArray(catalog[provider]) ? catalog[provider] : [];
+    const seen = new Set<string>();
+    return discovered.map((entry) => ({ id: String(entry.id || '').trim(), label: String(entry.label || entry.id || '').trim() }))
+        .filter((entry) => entry.id && !seen.has(entry.id) && (seen.add(entry.id) || true));
 }
 
 function buildGlobalAskContextSelectionFromOptionId(optionId: string): { kind: 'recording' | 'note' | 'folder' | 'chat'; id?: string } | null {
@@ -1540,6 +1530,7 @@ export default function DashboardApp() {
 
 
     const [proModelOptions, setProModelOptions] = useState<ProModelOption[]>([]);
+    const [byokProviderCatalog, setByokProviderCatalog] = useState<Record<string, Array<{ id: string; label?: string }>>>({});
     const [globalAskModelOptionId, setGlobalAskModelOptionId] = useState(GLOBAL_ASK_DEFAULT_MODEL_OPTION_ID);
     const [recordingDeleteTarget, setRecordingDeleteTarget] = useState<{ id: string; title: string } | null>(null);
     const [noteToSyncToCloud, setNoteToSyncToCloud] = useState<Note | null>(null);
@@ -1746,6 +1737,18 @@ export default function DashboardApp() {
     }, []);
 
     useEffect(() => {
+        let active = true;
+        const providers = BYOK_PROVIDER_IDS.filter((entry) => entry !== 'deepgram' && settings.aiEngine.apiKeys[entry]?.present === true);
+        for (const provider of providers) {
+            void ipcRenderer.invoke('byok:discover-models', { provider }).then((result: any) => {
+                if (!active || result?.status !== 'success' || !Array.isArray(result.models)) return;
+                setByokProviderCatalog((previous) => ({ ...previous, [result.provider || provider]: result.models }));
+            }).catch(() => undefined);
+        }
+        return () => { active = false; };
+    }, [settings.aiEngine.apiKeys]);
+
+    useEffect(() => {
         const topBar = topBarRef.current;
         if (!topBar) return;
 
@@ -1915,14 +1918,27 @@ export default function DashboardApp() {
             ipcRenderer.invoke('get-ui-settings'),
             ipcRenderer.invoke('get-auth-state'),
             ipcRenderer.invoke('pro:get-model-options').catch(() => null),
+            ipcRenderer.invoke('byok:get-provider-catalog').catch(() => null),
             ipcRenderer.invoke('shortcuts:get-runtime').catch(() => ({ status: 'error', message: 'Failed to load shortcuts runtime.' })),
             ipcRenderer.invoke('updates:get-state').catch(() => DEFAULT_UPDATE_STATE),
-        ]).then(([loadedSettings, loadedAuth, proModelsResult, shortcutsRuntimeResult, loadedUpdateState]) => {
+        ]).then(([loadedSettings, loadedAuth, proModelsResult, byokCatalogResult, shortcutsRuntimeResult, loadedUpdateState]) => {
             if (!mounted) return;
             const merged = normalizeSettings(loadedSettings as UiSettings);
             setSettings(merged);
             setAuthState({ ...DEFAULT_AUTH_STATE, ...(loadedAuth as Partial<AuthState>) });
             setUpdateState(normalizeUpdateState(loadedUpdateState));
+            const catalogMap: Record<string, Array<{ id: string; label?: string }>> = {};
+            for (const provider of (byokCatalogResult?.providers || [])) {
+                if (provider?.id && Array.isArray(provider.models)) catalogMap[provider.id] = provider.models;
+            }
+            setByokProviderCatalog(catalogMap);
+            for (const provider of BYOK_PROVIDER_IDS.filter((entry) => entry !== 'deepgram')) {
+                if (merged.aiEngine.apiKeys[provider]?.present !== true) continue;
+                void ipcRenderer.invoke('byok:discover-models', { provider }).then((result: any) => {
+                    if (!mounted || result?.status !== 'success' || !Array.isArray(result.models)) return;
+                    setByokProviderCatalog((previous) => ({ ...previous, [result.provider || provider]: result.models }));
+                }).catch(() => undefined);
+            }
             setShortcutsRuntime((shortcutsRuntimeResult && typeof shortcutsRuntimeResult === 'object')
                 ? (shortcutsRuntimeResult as ShortcutsRuntimeStatus)
                 : { status: 'error', message: 'Invalid shortcuts runtime response.' });
@@ -2928,7 +2944,7 @@ export default function DashboardApp() {
         const hasSelectedAskProviderKey = settings.aiEngine.apiKeys[selectedAskProvider]?.present === true;
         const effectiveAskMode = settings.processingModes.aiActions === 'local'
             ? 'local'
-            : (hasSelectedAskProviderKey ? 'byok' : 'pro');
+            : (settings.mode === 'byok' || hasSelectedAskProviderKey ? 'byok' : 'pro');
         if (effectiveAskMode === 'local') {
             return [
                 {
@@ -2964,10 +2980,13 @@ export default function DashboardApp() {
         }
 
         const providersWithKeys = GLOBAL_ASK_BYOK_PROVIDER_OPTIONS
-            .filter((provider) => settings.aiEngine.apiKeys[provider.id]?.present);
+            .filter((provider) => settings.mode === 'byok' || settings.aiEngine.apiKeys[provider.id]?.present);
         const byokOptions: GlobalAskModelOption[] = [];
         providersWithKeys.forEach((provider) => {
-            getGlobalAskByokModelOptions(provider.id).forEach((modelOption) => {
+            const modelOptions = getGlobalAskByokModelOptions(provider.id, byokProviderCatalog);
+            const currentModel = provider.id === selectedAskProvider ? settings.aiEngine.llmModel : '';
+            if (currentModel && !modelOptions.some((entry) => entry.id === currentModel)) modelOptions.push({ id: currentModel, label: `Custom · ${currentModel}` });
+            modelOptions.forEach((modelOption) => {
                 byokOptions.push({
                     id: `model:byok:${provider.id}:${modelOption.id}`,
                     label: `${provider.label} · ${modelOption.label}`,
@@ -2990,7 +3009,7 @@ export default function DashboardApp() {
             },
             ...byokOptions,
         ];
-    }, [settings.model, settings.aiEngine.apiKeys, settings.aiEngine.llmProvider, settings.processingModes.aiActions, effectiveProModelOptions]);
+    }, [settings.mode, settings.model, settings.aiEngine.apiKeys, settings.aiEngine.llmProvider, settings.aiEngine.llmModel, settings.processingModes.aiActions, effectiveProModelOptions, byokProviderCatalog]);
 
     useEffect(() => {
         if (!globalAskModelOptions.some((entry) => entry.id === globalAskModelOptionId)) {
@@ -10593,6 +10612,7 @@ export default function DashboardApp() {
                                             settings={settings}
                                             authState={authState}
                                             proModelOptions={effectiveProModelOptions}
+                                            byokProviderCatalog={byokProviderCatalog}
                                             updateSettings={updateSettings}
                                         />
                                     ) : activeSettingsTab === 'chats' ? (
@@ -10600,6 +10620,7 @@ export default function DashboardApp() {
                                             settings={settings}
                                             authState={authState}
                                             proModelOptions={effectiveProModelOptions}
+                                            byokProviderCatalog={byokProviderCatalog}
                                             updateSettings={updateSettings}
                                         />
                                     ) : activeSettingsTab === 'general' ? (

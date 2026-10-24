@@ -20,7 +20,7 @@ const planComparison = [
         annualPrice: '€12/mo yearly',
         cadence: 'monthly',
         description: 'Managed cloud processing for regular professional use.',
-        features: ['15 hours cloud transcription/month', '3,000 AI actions/month', 'Hercules model and cloud sync'],
+        features: ['15 hours cloud transcription/month', '3,000 cloud AI actions/month', 'Hercules model and cloud sync'],
     },
     {
         id: 'pro',
@@ -29,7 +29,7 @@ const planComparison = [
         annualPrice: '€24/mo yearly',
         cadence: 'monthly',
         description: 'Higher cloud limits and the full reasoning model lineup.',
-        features: ['50 hours cloud transcription/month', 'Unlimited AI actions', 'Hercules, Atlas, and Zeus models'],
+        features: ['50 hours cloud transcription/month', 'Unlimited cloud AI actions', 'Hercules, Atlas, and Zeus models'],
     },
 ] as const;
 
@@ -44,6 +44,46 @@ type SubscriptionState = {
     currentPeriodEnd?: number | null;
     cancelAtPeriodEnd?: boolean;
 };
+
+function formatUsagePeriod(usage: UsageSummary) {
+    const parseDateValue = (value: unknown) => {
+        const numeric = Number(value);
+        if (Number.isFinite(numeric) && numeric > 0) {
+            return new Date(numeric);
+        }
+        if (typeof value === 'string' && value.trim()) {
+            const parsed = new Date(value);
+            return Number.isNaN(parsed.getTime()) ? null : parsed;
+        }
+        return null;
+    };
+
+    let start = parseDateValue(usage.billingPeriodStart);
+    let end = parseDateValue(usage.billingPeriodEnd);
+    if ((!start || !end) && typeof usage.billingMonth === 'string' && usage.billingMonth.includes('__')) {
+        const [rawStart, rawEnd] = usage.billingMonth.split('__');
+        start = start || parseDateValue(rawStart);
+        end = end || parseDateValue(rawEnd);
+    }
+
+    if (start && end) {
+        const formatDate = new Intl.DateTimeFormat(undefined, {
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric',
+        });
+        return `${formatDate.format(start)} – ${formatDate.format(end)}`;
+    }
+
+    if (/^\d{4}-\d{2}$/.test(usage.billingMonth || '')) {
+        const monthDate = new Date(`${usage.billingMonth}-01T00:00:00Z`);
+        if (!Number.isNaN(monthDate.getTime())) {
+            return new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' }).format(monthDate);
+        }
+    }
+
+    return usage.billingMonth || 'Current period';
+}
 
 export interface SettingsAccountPageProps {
     settings: UiSettings;
@@ -371,7 +411,7 @@ export default function SettingsAccountPage({
             </SettingsSection>
 
             {authState.isLoggedIn && usage ? (
-                <SettingsSection title={usage.meterMode === 'trial' ? 'Cloud starter usage' : `Usage for ${usage.billingMonth}`}>
+                <SettingsSection title={usage.meterMode === 'trial' ? 'Cloud starter usage' : `Usage for ${formatUsagePeriod(usage)}`}>
                     <SettingsRow title="Cloud dictation & transcripts" description="Time used for cloud transcription this billing period." align="start">
                         <div className="w-[360px] max-w-full">
                             <div className="mb-1 flex justify-between text-xs es-general-secondary-text">
@@ -386,12 +426,12 @@ export default function SettingsAccountPage({
                             </div>
                         </div>
                     </SettingsRow>
-                    <SettingsRow title="AI intelligence" description="Action usage for generated answers and summaries." align="start">
+                    <SettingsRow title="Cloud AI actions" description="Cloud action usage for generated answers and summaries." align="start">
                         <div className="w-[360px] max-w-full">{renderUsageBar('Actions', usage.aiActions.used, usage.aiActions.limit, usage.aiActions.unit)}</div>
                     </SettingsRow>
                     <SettingsRow
                         title="Usage data"
-                        description={showTrialMeters ? `Starter credits remaining: ${usage.trialRemaining?.aiActions ?? 0} AI actions, ${formatSecondsAsHoursMinutes(usage.trialRemaining?.sttSeconds ?? 0)} cloud transcription. No card is required.` : 'Usage refreshes with Account data.'}
+                        description={showTrialMeters ? `Starter credits remaining: ${usage.trialRemaining?.aiActions ?? 0} Cloud AI actions, ${formatSecondsAsHoursMinutes(usage.trialRemaining?.sttSeconds ?? 0)} cloud transcription. No card is required.` : 'Usage refreshes with Account data.'}
                     />
                     {starterCreditsExhausted ? (
                         <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-3 text-sm es-general-text" role="status">

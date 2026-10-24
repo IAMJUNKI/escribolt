@@ -1,3 +1,5 @@
+const { normalizeProviderId } = require('../../../public/llm/providerRegistry');
+
 function getAuthStoragePrimed(authStore) {
   const encryptedAuthJwt = String(authStore.get('encryptedJwt') || '').trim();
   const encryptedAuthRefreshToken = String(authStore.get('encryptedRefreshToken') || '').trim();
@@ -83,7 +85,8 @@ function setByokKey({
   normalizeAiEngineRoutingSettings,
   persistSettings,
 }) {
-  const provider = typeof payload.provider === 'string' ? payload.provider : '';
+  const requestedProvider = typeof payload.provider === 'string' ? payload.provider : '';
+  const provider = normalizeProviderId(requestedProvider) || requestedProvider;
   const apiKey = typeof payload.apiKey === 'string' ? payload.apiKey : '';
   try {
     const entry = setByokApiKey(provider, apiKey);
@@ -117,7 +120,8 @@ function clearByokKey({
   normalizeAiEngineRoutingSettings,
   persistSettings,
 }) {
-  const provider = typeof payload.provider === 'string' ? payload.provider : '';
+  const requestedProvider = typeof payload.provider === 'string' ? payload.provider : '';
+  const provider = normalizeProviderId(requestedProvider) || requestedProvider;
   try {
     const entry = clearByokApiKey(provider);
     updateByokSettingsRouting({
@@ -141,6 +145,25 @@ function clearByokKey({
   }
 }
 
+async function discoverByokModels({ payload = {}, byokController } = {}) {
+  const provider = typeof payload.provider === 'string' ? payload.provider : '';
+  try {
+    if (!byokController || typeof byokController.discoverModels !== 'function') {
+      throw new Error('BYOK model discovery is unavailable');
+    }
+    return {
+      status: 'success',
+      ...(await byokController.discoverModels(provider)),
+    };
+  } catch (error) {
+    return {
+      status: 'error',
+      provider,
+      message: error && error.userMessage ? error.userMessage : (error && error.message || 'Model discovery failed'),
+    };
+  }
+}
+
 function registerByokIpc({
   ipcMain,
   safeStorage,
@@ -154,6 +177,7 @@ function registerByokIpc({
   listByokKeyStatus,
   setByokApiKey,
   clearByokApiKey,
+  byokController,
   getSettings,
   syncByokKeyMetadataIntoSettings,
   normalizeAiEngineRoutingSettings,
@@ -199,10 +223,23 @@ function registerByokIpc({
     normalizeAiEngineRoutingSettings,
     persistSettings,
   }));
+
+  ipcMain.handle('byok:get-provider-catalog', () => ({
+    status: 'success',
+    providers: byokController && typeof byokController.getProviderCatalog === 'function'
+      ? byokController.getProviderCatalog()
+      : [],
+  }));
+
+  ipcMain.handle('byok:discover-models', (_event, payload = {}) => discoverByokModels({
+    payload,
+    byokController,
+  }));
 }
 
 module.exports = {
   clearByokKey,
+  discoverByokModels,
   getAuthStoragePrimed,
   getByokSecureStorageStatus,
   primeByokSecureStorage,

@@ -6,8 +6,8 @@ export interface SettingsAIEnginePageProps {
     settings: UiSettings;
     authState: AuthState;
     proModelOptions: Array<{ id: string; label: string; helperText?: string }>;
-    keyDrafts: { deepgram: string; openai: string; groq: string; anthropic: string; gemini: string };
-    setKeyDrafts: React.Dispatch<React.SetStateAction<{ deepgram: string; openai: string; groq: string; anthropic: string; gemini: string }>>;
+    keyDrafts: { deepgram: string; openai: string; groq: string; xai: string; anthropic: string; gemini: string };
+    setKeyDrafts: React.Dispatch<React.SetStateAction<{ deepgram: string; openai: string; groq: string; xai: string; anthropic: string; gemini: string }>>;
     isSavingKeys: boolean;
     saveApiKeys: () => void;
     clearSavedApiKeys: () => void;
@@ -156,4 +156,5 @@ const BYOK_PROVIDER_FIELDS: Array<{
     { key: 'anthropic', label: 'Anthropic' },
     { key: 'gemini', label: 'Gemini' },
     { key: 'groq', label: 'Groq' },
+    { key: 'xai', label: 'Grok (xAI)' },
 ];

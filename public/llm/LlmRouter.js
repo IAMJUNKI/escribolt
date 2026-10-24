@@ -1,45 +1,29 @@
 const LocalLlmAdapter = require('./adapters/LocalLlmAdapter');
 const HttpLlmAdapter = require('./adapters/HttpLlmAdapter');
 const BackendProxyLlmAdapter = require('./adapters/BackendProxyLlmAdapter');
+const {
+  BYOK_LLM_PROVIDERS,
+  normalizeModelId,
+  normalizeProviderId,
+} = require('./providerRegistry');
 
 const PRO_LLM_PROVIDER_ID = process.env.ESCRIBOLT_PRO_LLM_PROVIDER_ID || 'escribolt';
-const BYOK_PROVIDERS = ['openai', 'groq', 'anthropic', 'gemini'];
-const BYOK_LLM_MODEL_CATALOG = {
-  openai: ['gpt-5-nano', 'gpt-4.1-mini', 'gpt-4o-mini'],
-  groq: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'deepseek-r1-distill-llama-70b'],
-  anthropic: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
-  gemini: ['gemini-2.0-flash', 'gemini-1.5-pro'],
-};
+const BYOK_PROVIDERS = BYOK_LLM_PROVIDERS;
 
 function hasByokKey(aiEngine = {}, provider = '') {
   const keyMeta = aiEngine.apiKeys && typeof aiEngine.apiKeys === 'object' ? aiEngine.apiKeys : {};
-  const entry = keyMeta && typeof keyMeta[provider] === 'object' ? keyMeta[provider] : null;
+  const normalizedProvider = normalizeProviderId(provider);
+  const entry = keyMeta && typeof keyMeta[normalizedProvider] === 'object' ? keyMeta[normalizedProvider] : null;
   return !!(entry && entry.present === true);
 }
 
-function normalizeByokProvider(aiEngine = {}, provider = '') {
-  const preferred = String(provider || '').trim().toLowerCase();
-  const normalizedPreferred = BYOK_PROVIDERS.includes(preferred) ? preferred : 'openai';
-  if (hasByokKey(aiEngine, normalizedPreferred)) {
-    return normalizedPreferred;
-  }
-  for (const candidate of BYOK_PROVIDERS) {
-    if (hasByokKey(aiEngine, candidate)) {
-      return candidate;
-    }
-  }
-  return normalizedPreferred;
+function normalizeByokProvider(_aiEngine = {}, provider = '') {
+  const normalized = normalizeProviderId(provider);
+  return BYOK_PROVIDERS.includes(normalized) ? normalized : 'openai';
 }
 
 function normalizeByokModel(provider = 'openai', model = '') {
-  const options = Array.isArray(BYOK_LLM_MODEL_CATALOG[provider])
-    ? BYOK_LLM_MODEL_CATALOG[provider]
-    : BYOK_LLM_MODEL_CATALOG.openai;
-  const normalizedModel = String(model || '').trim();
-  if (normalizedModel && options.includes(normalizedModel)) {
-    return normalizedModel;
-  }
-  return options[0];
+  return normalizeModelId(provider, model);
 }
 
 function normalizeProModelAlias(modelAlias = '') {
@@ -77,6 +61,7 @@ class LlmRouter {
     this.byokAdapters = {
       openai: new HttpLlmAdapter('openai'),
       groq: new HttpLlmAdapter('groq'),
+      xai: new HttpLlmAdapter('xai'),
       anthropic: new HttpLlmAdapter('anthropic'),
       gemini: new HttpLlmAdapter('gemini'),
     };
@@ -90,9 +75,14 @@ class LlmRouter {
     const preferredProvider = providerOverride
       || (summaryIntent ? aiEngine.summaryProvider : aiEngine.llmProvider)
       || 'openai';
-    const mode = resolveLlmProcessingLocation(settings, intent) === 'local'
+    const cloudRequested = resolveLlmProcessingLocation(settings, intent) !== 'local';
+    const preferredProviderId = normalizeByokProvider(aiEngine, preferredProvider);
+    const selectedProviderHasKey = hasByokKey(aiEngine, preferredProviderId);
+    const mode = !cloudRequested
       ? 'local'
-      : (hasByokKey(aiEngine, preferredProvider) ? 'byok' : 'pro');
+      : (settings.mode === 'byok'
+        ? 'byok'
+        : (selectedProviderHasKey ? 'byok' : 'pro'));
 
     if (mode === 'local') {
       return {
@@ -123,7 +113,7 @@ class LlmRouter {
       };
     }
 
-    const provider = normalizeByokProvider(aiEngine, preferredProvider);
+    const provider = preferredProviderId;
     const model = normalizeByokModel(
       provider,
       summaryIntent ? aiEngine.summaryModel : aiEngine.llmModel
@@ -141,6 +131,10 @@ class LlmRouter {
         type: 'byok',
         keyField: `aiEngine.apiKeys.${provider}`,
       },
+      available: hasByokKey(aiEngine, provider),
+      ...(hasByokKey(aiEngine, provider)
+        ? {}
+        : { unavailableReason: `Add a ${provider} API key to use BYOK mode.` }),
       reasoning: `BYOK mode sends LLM requests directly to ${provider}.`,
     };
   }
@@ -154,6 +148,9 @@ class LlmRouter {
     }
     if (route.provider === 'groq') {
       return this.byokAdapters.groq;
+    }
+    if (route.provider === 'xai') {
+      return this.byokAdapters.xai;
     }
     if (route.provider === 'anthropic') {
       return this.byokAdapters.anthropic;

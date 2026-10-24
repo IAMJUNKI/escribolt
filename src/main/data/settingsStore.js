@@ -8,6 +8,7 @@ const {
   normalizeByokLlmModel,
   normalizeByokLlmProvider,
   normalizeByokMetaMap,
+  normalizeLlmProviderId,
 } = require('./byokStore');
 const {
   STT_STREAMING_PROFILE_MONOLINGUAL,
@@ -299,6 +300,7 @@ function createUserSettingsSchema({
             deepgram: { type: 'object', default: defaultSettings.aiEngine.apiKeys.deepgram },
             openai: { type: 'object', default: defaultSettings.aiEngine.apiKeys.openai },
             groq: { type: 'object', default: defaultSettings.aiEngine.apiKeys.groq },
+            xai: { type: 'object', default: defaultSettings.aiEngine.apiKeys.xai },
             anthropic: { type: 'object', default: defaultSettings.aiEngine.apiKeys.anthropic },
             gemini: { type: 'object', default: defaultSettings.aiEngine.apiKeys.gemini },
           },
@@ -769,8 +771,8 @@ function mergeSettings(existing, {
   if (!['deepgram', 'openai', 'groq'].includes(merged.aiEngine.sttProvider)) {
     merged.aiEngine.sttProvider = defaultSettings.aiEngine.sttProvider;
   }
-  merged.aiEngine.llmProvider = String(merged.aiEngine.llmProvider || '').trim().toLowerCase();
-  merged.aiEngine.summaryProvider = String(merged.aiEngine.summaryProvider || '').trim().toLowerCase();
+  merged.aiEngine.llmProvider = normalizeLlmProviderId(merged.aiEngine.llmProvider);
+  merged.aiEngine.summaryProvider = normalizeLlmProviderId(merged.aiEngine.summaryProvider);
   if (!llmProviderEnum.includes(merged.aiEngine.llmProvider)) {
     merged.aiEngine.llmProvider = defaultSettings.aiEngine.llmProvider;
   }

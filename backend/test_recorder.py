@@ -11,8 +11,10 @@ from backend.recorder import AudioRecorder
 class FakeInputStream:
     def __init__(self):
         self.active = False
+        self.closed = False
         self.start_calls = 0
         self.stop_calls = 0
+        self.close_calls = 0
 
     def start(self):
         self.active = True
@@ -21,6 +23,11 @@ class FakeInputStream:
     def stop(self):
         self.active = False
         self.stop_calls += 1
+
+    def close(self):
+        self.active = False
+        self.closed = True
+        self.close_calls += 1
 
 
 class AudioRecorderPreTriggerTests(unittest.TestCase):
@@ -116,8 +123,33 @@ class AudioRecorderPreTriggerTests(unittest.TestCase):
         self.assertTrue(self.recorder.disarm())
 
         self.assertFalse(self.stream.active)
+        self.assertTrue(self.stream.closed)
         self.assertEqual(len(self.recorder.ring_buffer), 0)
         self.assertEqual(self.stream.stop_calls, 1)
+        self.assertEqual(self.stream.close_calls, 1)
+
+    def test_transient_portaudio_open_failure_is_retried(self):
+        with patch(
+            "backend.recorder.sd.InputStream",
+            side_effect=[
+                RuntimeError("Error opening InputStream: Internal PortAudio error [PaErrorCode -9986]"),
+                self.stream,
+            ],
+        ) as input_stream:
+            self.assertTrue(self.recorder._start_stream())
+
+        self.assertEqual(input_stream.call_count, 2)
+        self.assertIs(self.recorder._stream, self.stream)
+
+    def test_failed_open_does_not_leave_a_stream_handle(self):
+        with patch(
+            "backend.recorder.sd.InputStream",
+            side_effect=RuntimeError("Error opening InputStream: Invalid device"),
+        ):
+            self.assertFalse(self.recorder._start_stream())
+
+        self.assertIsNone(self.recorder._stream)
+        self.assertEqual(self.recorder.last_error_code, "mic_start_failed")
 
 
 if __name__ == "__main__":

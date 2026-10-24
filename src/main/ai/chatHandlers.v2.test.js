@@ -119,3 +119,50 @@ test('chat v2 cancellation targets only the requested run and is rehydratable un
   assert.deepEqual(ipcMain.handlers.get('chat:v2:active')({ sender }), []);
 });
 
+test('BYOK chat stays in Electron and never opens the Python chat endpoint', async () => {
+  const ipcMain = createIpcMain();
+  const byokCalls = [];
+  registerChatStreamIpc({
+    ipcMain,
+    userSettingsStore: {
+      store: {
+        mode: 'byok',
+        aiEngine: {
+          llmProvider: 'grok',
+          llmModel: 'custom-grok-model',
+          apiKeys: { xai: { present: true } },
+        },
+      },
+    },
+    getNotesData: () => ({ notes: [], folders: [] }),
+    getRecordingsData: () => ({ recordings: [] }),
+    getChatsData: () => ({ chats: [] }),
+    getByokApiKey: () => 'secret',
+    readAuthJwtWithAutoRefresh: async () => '',
+    getDeviceIdHash: () => '',
+    llmRouter: {},
+    byokController: {
+      stream: async (options, onEvent) => {
+        byokCalls.push(options);
+        onEvent({ type: 'text_delta', text: 'private answer' });
+        return { text: 'private answer', usage: {}, toolCalls: [] };
+      },
+    },
+    ensureBackendReady: async () => { throw new Error('Python backend must not be called for BYOK'); },
+    getBackendPort: () => 8000,
+    backendHost: '127.0.0.1',
+    httpModule: { request: () => { throw new Error('Python chat endpoint must not be called'); } },
+  });
+  const events = [];
+  const sender = { send: (_channel, payload) => events.push(payload), isDestroyed: () => false };
+  const result = ipcMain.handlers.get('chat:v2:start')({ sender }, {
+    requestId: 'byok-request', chatId: 'byok-chat', assistantMessageId: 'byok-assistant', prompt: 'Question', clientMessages: [],
+  });
+  assert.equal(result.accepted, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(byokCalls[0].provider, 'grok');
+  assert.equal(byokCalls[0].model, 'custom-grok-model');
+  assert.equal(events.some((event) => event.type === 'delta' && event.text === 'private answer'), true);
+  assert.equal(events.at(-1).type, 'completed');
+});

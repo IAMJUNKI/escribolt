@@ -15,7 +15,7 @@ const dashboardPolicy = {
     'accessibility:get-access-status', 'accessibility:open-settings', 'accessibility:request-access',
     'auth:start-login',
     'billing:get-subscription', 'billing:open-checkout', 'billing:open-portal',
-    'byok:clear-key', 'byok:get-secure-storage-status',
+    'byok:clear-key', 'byok:discover-models', 'byok:get-provider-catalog', 'byok:get-secure-storage-status',
     'byok:prime-secure-storage', 'byok:set-key', 'chat:generate-title',
     'chat:v2:acknowledge', 'chat:v2:active', 'chat:v2:cancel', 'chat:v2:list-runs', 'chat:v2:start',
     'chats:update-metadata',
