@@ -4,6 +4,7 @@ const {
   LLM_PROVIDER_ENUM,
   normalizeLlmProviderId,
 } = require('../data/byokStore');
+const { isCustomProviderId } = require('../../../public/llm/providerRegistry');
 const {
   PROCESSING_MODE_DEFAULTS,
   PROCESSING_MODE_KEYS,
@@ -294,20 +295,31 @@ function updateUiSettings({
         ...listByokKeyStatus(),
       },
     };
+    const configuredCustomProviderIds = new Set(
+      Array.isArray(settings.aiEngine.customProviders)
+        ? settings.aiEngine.customProviders.map((provider) => String(provider && provider.id || '').trim().toLowerCase()).filter(isCustomProviderId)
+        : [],
+    );
+    const isAllowedLlmProvider = (provider) => LLM_PROVIDER_ENUM.includes(provider) || configuredCustomProviderIds.has(provider);
 
     if (Object.prototype.hasOwnProperty.call(patch.aiEngine, 'sttProvider')
       && ['deepgram', 'openai', 'groq'].includes(patch.aiEngine.sttProvider)) {
       nextAiEngine.sttProvider = patch.aiEngine.sttProvider;
     }
+    if (Object.prototype.hasOwnProperty.call(patch.aiEngine, 'sttModel')
+      && typeof patch.aiEngine.sttModel === 'string'
+      && patch.aiEngine.sttModel.trim()) {
+      nextAiEngine.sttModel = patch.aiEngine.sttModel.trim();
+    }
     if (Object.prototype.hasOwnProperty.call(patch.aiEngine, 'llmProvider')) {
       const normalizedProvider = normalizeLlmProviderId(patch.aiEngine.llmProvider);
-      if (LLM_PROVIDER_ENUM.includes(normalizedProvider)) {
+      if (isAllowedLlmProvider(normalizedProvider)) {
         nextAiEngine.llmProvider = normalizedProvider;
       }
     }
     if (Object.prototype.hasOwnProperty.call(patch.aiEngine, 'summaryProvider')) {
       const normalizedProvider = normalizeLlmProviderId(patch.aiEngine.summaryProvider);
-      if (LLM_PROVIDER_ENUM.includes(normalizedProvider)) {
+      if (isAllowedLlmProvider(normalizedProvider)) {
         nextAiEngine.summaryProvider = normalizedProvider;
       }
     }

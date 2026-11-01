@@ -11,6 +11,10 @@ const {
   normalizeLlmProviderId,
 } = require('./byokStore');
 const {
+  isCustomProviderId,
+  normalizeCustomProviderDefinition,
+} = require('../../../public/llm/providerRegistry');
+const {
   STT_STREAMING_PROFILE_MONOLINGUAL,
   STT_STREAMING_PROFILE_MULTILINGUAL,
   normalizeLegacyFluxLanguageHints,
@@ -19,6 +23,7 @@ const {
   normalizeSttKeyterms,
   normalizeSttStreamingProfile,
   resolveDefaultNova3Language,
+  DEEPGRAM_BATCH_MODEL_NOVA3,
 } = require('../voice/sttConfig');
 const { toSlug } = require('../utils/format');
 
@@ -138,6 +143,7 @@ function createDefaultSettings({
     stickyNoteDefaultColorId: 'yellow',
     aiEngine: {
       sttProvider: 'deepgram',
+      sttModel: DEEPGRAM_BATCH_MODEL_NOVA3,
       llmProvider: 'openai',
       summaryProvider: 'openai',
       llmModel: openAiAgentModel,
@@ -150,6 +156,7 @@ function createDefaultSettings({
       sttKeyterms: [],
       sttFluxKeyterms: [],
       sttFluxLanguageHints: [],
+      customProviders: [],
       apiKeys: createEmptyByokKeyMeta(),
     },
     recordingCaptureMode: 'system-only',
@@ -240,14 +247,16 @@ function createUserSettingsSchema({
           enum: ['deepgram', 'openai', 'groq'],
           default: defaultSettings.aiEngine.sttProvider,
         },
+        sttModel: {
+          type: 'string',
+          default: defaultSettings.aiEngine.sttModel,
+        },
         llmProvider: {
           type: 'string',
-          enum: llmProviderEnum,
           default: defaultSettings.aiEngine.llmProvider,
         },
         summaryProvider: {
           type: 'string',
-          enum: llmProviderEnum,
           default: defaultSettings.aiEngine.summaryProvider,
         },
         llmModel: {
@@ -293,6 +302,10 @@ function createUserSettingsSchema({
           type: 'array',
           default: defaultSettings.aiEngine.sttFluxLanguageHints,
         },
+        customProviders: {
+          type: 'array',
+          default: defaultSettings.aiEngine.customProviders,
+        },
         apiKeys: {
           type: 'object',
           default: defaultSettings.aiEngine.apiKeys,
@@ -303,6 +316,7 @@ function createUserSettingsSchema({
             xai: { type: 'object', default: defaultSettings.aiEngine.apiKeys.xai },
             anthropic: { type: 'object', default: defaultSettings.aiEngine.apiKeys.anthropic },
             gemini: { type: 'object', default: defaultSettings.aiEngine.apiKeys.gemini },
+            custom: { type: 'object', default: defaultSettings.aiEngine.apiKeys.custom },
           },
         },
       },
@@ -505,6 +519,7 @@ function buildProcessingModePatch(rawModes = {}, previousModes = PROCESSING_MODE
 }
 
 function normalizeAiEngineRoutingSettings(aiEngine = {}, mode = 'local', keyMeta = {}, defaultNova3Language = 'en') {
+  const customProviders = normalizeCustomProviders(aiEngine.customProviders);
   const normalizedKeyMeta = normalizeByokMetaMap(keyMeta);
   const normalizedMode = mode === 'pro' ? 'pro' : mode === 'byok' ? 'byok' : 'local';
   const sttKeyterms = normalizeSttKeyterms(aiEngine.sttKeyterms, aiEngine.sttFluxKeyterms);
@@ -515,6 +530,9 @@ function normalizeAiEngineRoutingSettings(aiEngine = {}, mode = 'local', keyMeta
   const sttNova3Language = normalizeNova3LanguageCode(aiEngine.sttNova3Language) || fallbackNova3Language;
   const localSttLanguageMode = normalizeLocalSttLanguageMode(aiEngine.localSttLanguageMode);
   const localSttLanguage = normalizeNova3LanguageCode(aiEngine.localSttLanguage) || sttNova3Language;
+  const sttModel = typeof aiEngine.sttModel === 'string' && aiEngine.sttModel.trim()
+    ? aiEngine.sttModel.trim()
+    : DEEPGRAM_BATCH_MODEL_NOVA3;
 
   if (normalizedMode === 'pro') {
     return {
@@ -524,6 +542,9 @@ function normalizeAiEngineRoutingSettings(aiEngine = {}, mode = 'local', keyMeta
       sttFluxLanguageHints,
       sttStreamingProfile,
       sttNova3Language,
+      sttModel,
+      customProviders,
+      apiKeys: normalizedKeyMeta,
       localSttLanguageMode,
       localSttLanguage,
       llmProvider: PRO_LLM_PROVIDER_ID,
@@ -543,6 +564,9 @@ function normalizeAiEngineRoutingSettings(aiEngine = {}, mode = 'local', keyMeta
     sttFluxLanguageHints,
     sttStreamingProfile,
     sttNova3Language,
+    sttModel,
+    customProviders,
+    apiKeys: normalizedKeyMeta,
     localSttLanguageMode,
     localSttLanguage,
     llmProvider,
@@ -550,6 +574,20 @@ function normalizeAiEngineRoutingSettings(aiEngine = {}, mode = 'local', keyMeta
     llmModel: normalizeByokLlmModel(llmProvider, aiEngine.llmModel),
     summaryModel: normalizeByokLlmModel(summaryProvider, aiEngine.summaryModel),
   };
+}
+
+function normalizeCustomProviders(rawProviders = []) {
+  const seen = new Set();
+  return (Array.isArray(rawProviders) ? rawProviders : []).map((entry) => {
+    try {
+      const normalized = normalizeCustomProviderDefinition(entry || {});
+      if (seen.has(normalized.id)) return null;
+      seen.add(normalized.id);
+      return normalized;
+    } catch (_error) {
+      return null;
+    }
+  }).filter(Boolean).slice(0, 50);
 }
 
 function normalizeShortcutSettings(rawShortcuts = {}) {
@@ -705,6 +743,8 @@ function mergeSettings(existing, {
     shortcuts: normalizeShortcutSettings((existing || {}).shortcuts || {}),
   };
 
+  merged.aiEngine.customProviders = normalizeCustomProviders(merged.aiEngine.customProviders);
+
   if (!['system-only', 'all-audio'].includes(merged.recordingCaptureMode)) {
     merged.recordingCaptureMode = defaultSettings.recordingCaptureMode;
   }
@@ -771,12 +811,19 @@ function mergeSettings(existing, {
   if (!['deepgram', 'openai', 'groq'].includes(merged.aiEngine.sttProvider)) {
     merged.aiEngine.sttProvider = defaultSettings.aiEngine.sttProvider;
   }
+  merged.aiEngine.sttModel = typeof merged.aiEngine.sttModel === 'string' && merged.aiEngine.sttModel.trim()
+    ? merged.aiEngine.sttModel.trim()
+    : defaultSettings.aiEngine.sttModel;
   merged.aiEngine.llmProvider = normalizeLlmProviderId(merged.aiEngine.llmProvider);
   merged.aiEngine.summaryProvider = normalizeLlmProviderId(merged.aiEngine.summaryProvider);
-  if (!llmProviderEnum.includes(merged.aiEngine.llmProvider)) {
+  const configuredProviderIds = new Set([
+    ...llmProviderEnum,
+    ...merged.aiEngine.customProviders.map((provider) => provider.id),
+  ]);
+  if (!configuredProviderIds.has(merged.aiEngine.llmProvider)) {
     merged.aiEngine.llmProvider = defaultSettings.aiEngine.llmProvider;
   }
-  if (!llmProviderEnum.includes(merged.aiEngine.summaryProvider)) {
+  if (!configuredProviderIds.has(merged.aiEngine.summaryProvider)) {
     merged.aiEngine.summaryProvider = defaultSettings.aiEngine.summaryProvider;
   }
   if (!['streaming', 'prerecorded'].includes(merged.aiEngine.sttTranscriptionMode)) {

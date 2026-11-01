@@ -1551,6 +1551,7 @@ const llmRouter = new LlmRouter({
 const byokController = createByokController({
   llmRouter,
   getByokApiKey,
+  getSettings: () => settings,
 });
 
 const domainDataController = createDomainDataController({

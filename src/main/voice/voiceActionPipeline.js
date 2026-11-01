@@ -187,9 +187,11 @@ async function transcribeAudioPathWithRouting(audioPath, {
     intent,
     preferBatch: true,
   });
-  const resolvedProLanguage = resolveDeepgramBatchLanguage(proModel, proLanguage);
-  const resolvedByokDeepgramLanguage = resolveDeepgramBatchLanguage(byokDeepgramModel, byokDeepgramLanguage);
   const settings = getSettings() || {};
+  const configuredByokSttModel = String(settings?.aiEngine?.sttModel || '').trim();
+  const selectedByokSttModel = configuredByokSttModel || byokDeepgramModel;
+  const resolvedProLanguage = resolveDeepgramBatchLanguage(proModel, proLanguage);
+  const resolvedByokDeepgramLanguage = resolveDeepgramBatchLanguage(selectedByokSttModel, byokDeepgramLanguage);
   const localWhisperLanguage = resolveLocalWhisperLanguageForSettings(settings.aiEngine || {}, resolveDefaultNova3Language());
   const buildLocalTranscribePayload = () => ({
     audio_path: audioPath,
@@ -310,16 +312,16 @@ async function transcribeAudioPathWithRouting(audioPath, {
   const result = provider === 'deepgram'
     ? await adapter.transcribeBatch(audioPath, {
       apiKey,
-      model: byokDeepgramModel,
+      model: selectedByokSttModel,
       language: resolvedByokDeepgramLanguage,
     })
-    : await adapter.transcribeBatch(audioPath, { apiKey });
+    : await adapter.transcribeBatch(audioPath, { apiKey, model: selectedByokSttModel });
 
   return returnTranscript(result && result.text, {
     provider,
     mode: 'byok',
     transport: provider === 'deepgram' ? 'https-pre-recorded' : batchPlan.route.transport,
-    model: provider === 'deepgram' ? ((result && result.model) || byokDeepgramModel) : undefined,
+    model: (result && result.model) || selectedByokSttModel,
     language: provider === 'deepgram' ? ((result && result.language) || resolvedByokDeepgramLanguage) : undefined,
   });
 }

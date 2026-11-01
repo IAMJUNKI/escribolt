@@ -4,6 +4,8 @@ const {
   getTokenLimitParam,
   normalizeProviderError,
   normalizeProviderId,
+  normalizeCustomProviderDefinition,
+  isCustomProviderId,
 } = require('../providerRegistry');
 
 function extractText(content) {
@@ -78,9 +80,11 @@ function parseSseLines(buffer, onPayload) {
 }
 
 class HttpLlmAdapter extends BaseLlmAdapter {
-  constructor(provider) {
+  constructor(provider, customDefinition = null) {
     const normalizedProvider = normalizeProviderId(provider);
-    const definition = getProviderDefinition(normalizedProvider);
+    const definition = isCustomProviderId(normalizedProvider)
+      ? normalizeCustomProviderDefinition({ ...customDefinition, id: normalizedProvider })
+      : getProviderDefinition(normalizedProvider);
     super({ id: `http-llm-${normalizedProvider}`, label: `${definition.label} (BYOK)`, transport: 'https' });
     this.provider = normalizedProvider;
     this.definition = definition;

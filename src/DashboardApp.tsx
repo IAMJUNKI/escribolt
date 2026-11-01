@@ -46,7 +46,7 @@ import type {
     RecordModeStatus, RecordModeCaptureEngine,
     RecordingNoticeLevel, UiSettings, AuthState,
     RecordingItem, RecordingNotice, SyncConflict, Note, NotesData, Folder, SidebarPinnedItem, ShortcutSettings, ChatSession,
-    StickyNoteDefaultPlacement, StickyNoteColorId, ThemeId,
+    StickyNoteDefaultPlacement, StickyNoteColorId, ThemeId, CustomByokProvider,
 } from './types';
 import { ipcRenderer, openExternal, platform } from './electronBridge';
 import { classifyMarkdownUrl, markdownUrlTransform } from './security/urlPolicy';
@@ -163,6 +163,14 @@ const EMPTY_API_KEY_DRAFTS: ApiKeyDrafts = {
 };
 
 const BYOK_PROVIDER_IDS: Array<keyof ApiKeyDrafts> = ['deepgram', 'openai', 'groq', 'xai', 'anthropic', 'gemini'];
+const BYOK_PROVIDER_LABELS: Record<keyof ApiKeyDrafts, string> = {
+    deepgram: 'Deepgram',
+    openai: 'OpenAI',
+    groq: 'Groq',
+    xai: 'Grok (xAI)',
+    anthropic: 'Anthropic',
+    gemini: 'Gemini',
+};
 const NOVA3_MONOLINGUAL_LANGUAGE_CODES = [
     'ar', 'ar-AE', 'ar-SA', 'ar-QA', 'ar-KW', 'ar-SY', 'ar-LB', 'ar-PS', 'ar-JO', 'ar-EG', 'ar-SD', 'ar-TD',
     'ar-MA', 'ar-DZ', 'ar-TN', 'ar-IQ', 'ar-IR', 'be', 'bn', 'bs', 'bg', 'ca', 'zh-HK', 'zh', 'zh-CN',
@@ -183,6 +191,7 @@ const EMPTY_API_KEY_META = {
     xai: { present: false, last4: '' },
     anthropic: { present: false, last4: '' },
     gemini: { present: false, last4: '' },
+    custom: {},
 };
 
 const DEFAULT_SHORTCUTS: ShortcutSettings = {
@@ -251,6 +260,7 @@ const DEFAULT_SETTINGS: UiSettings = {
     model: 'qwen',
     aiEngine: {
         sttProvider: 'deepgram',
+        sttModel: 'nova-3',
         llmProvider: 'openai',
         summaryProvider: 'openai',
         llmModel: 'gpt-5-nano',
@@ -263,6 +273,7 @@ const DEFAULT_SETTINGS: UiSettings = {
         sttKeyterms: [],
         sttFluxKeyterms: [],
         sttFluxLanguageHints: [],
+        customProviders: [],
         apiKeys: { ...EMPTY_API_KEY_META },
     },
     recordingCaptureMode: 'system-only',
@@ -362,7 +373,7 @@ const RECORD_WIDGET_IDLE_LEVEL = 0.08;
 const RECORD_WIDGET_IDLE_BARS = Array.from({ length: RECORD_WIDGET_BAR_COUNT }, () => RECORD_WIDGET_IDLE_LEVEL);
 const LIBRARY_TABS_STORAGE_KEY = 'escribolt_library_tabs';
 const GLOBAL_ASK_DEFAULT_MODEL_OPTION_ID = 'model:auto';
-const GLOBAL_ASK_BYOK_PROVIDER_OPTIONS: Array<{ id: 'openai' | 'groq' | 'xai' | 'anthropic' | 'gemini'; label: string }> = [
+const GLOBAL_ASK_BYOK_PROVIDER_OPTIONS: Array<{ id: string; label: string }> = [
     { id: 'openai', label: 'OpenAI' },
     { id: 'groq', label: 'Groq' },
     { id: 'xai', label: 'Grok (xAI)' },
@@ -705,6 +716,8 @@ function normalizeSettings(loaded: Partial<UiSettings> = {}): UiSettings {
         aiEngine: {
             ...DEFAULT_SETTINGS.aiEngine,
             ...(loaded.aiEngine || {}),
+            sttModel: String((loaded.aiEngine as any)?.sttModel || DEFAULT_SETTINGS.aiEngine.sttModel).trim()
+                || DEFAULT_SETTINGS.aiEngine.sttModel,
             sttStreamingProfile: normalizeSttStreamingProfile((loaded.aiEngine as any)?.sttStreamingProfile),
             sttNova3Language: normalizeNova3LanguageCode((loaded.aiEngine as any)?.sttNova3Language) || resolveDefaultNova3Language(),
             localSttLanguageMode: normalizeLocalSttLanguageMode((loaded.aiEngine as any)?.localSttLanguageMode),
@@ -717,7 +730,26 @@ function normalizeSettings(loaded: Partial<UiSettings> = {}): UiSettings {
             ),
             sttFluxKeyterms: normalizeLegacyFluxKeyterms((loaded.aiEngine as any)?.sttFluxKeyterms),
             sttFluxLanguageHints: normalizeFluxLanguageHints((loaded.aiEngine as any)?.sttFluxLanguageHints),
-            apiKeys: normalizedApiKeys,
+            customProviders: (Array.isArray((loaded.aiEngine as any)?.customProviders)
+                ? (loaded.aiEngine as any).customProviders
+                    .map((provider: any): CustomByokProvider | null => {
+                        const id = String(provider?.id || '').trim().toLowerCase();
+                        const label = String(provider?.label || provider?.name || '').trim();
+                        const endpoint = String(provider?.endpoint || provider?.baseUrl || '').trim().replace(/\/+$/, '');
+                        const models = Array.isArray(provider?.models)
+                            ? provider.models.map((model: any) => ({ id: String(model?.id || model || '').trim(), label: String(model?.label || model?.id || model || '').trim() })).filter((model: any) => model.id)
+                            : [];
+                        return id.startsWith('custom:') && label && endpoint ? { id, label, endpoint, models, custom: true } : null;
+                    })
+                    .filter(Boolean)
+                : []) as CustomByokProvider[],
+            apiKeys: {
+                ...normalizedApiKeys,
+                custom: Object.fromEntries(Object.entries(rawApiKeys.custom || {}).map(([id, entry]: [string, any]) => [id, {
+                    present: entry?.present === true,
+                    last4: typeof entry?.last4 === 'string' ? entry.last4.slice(-4) : '',
+                }])),
+            },
         },
         recordingCaptureMode: loaded.recordingCaptureMode || DEFAULT_SETTINGS.recordingCaptureMode,
         recordingSummaryLanguage: normalizeRecordingSummaryLanguageCode((loaded as any).recordingSummaryLanguage),
@@ -1738,7 +1770,9 @@ export default function DashboardApp() {
 
     useEffect(() => {
         let active = true;
-        const providers = BYOK_PROVIDER_IDS.filter((entry) => entry !== 'deepgram' && settings.aiEngine.apiKeys[entry]?.present === true);
+        const customProviders = (settings.aiEngine.customProviders || []).map((provider) => provider.id);
+        const providers = [...BYOK_PROVIDER_IDS.filter((entry) => entry !== 'deepgram' && settings.aiEngine.apiKeys[entry]?.present === true),
+            ...customProviders.filter((entry) => settings.aiEngine.apiKeys.custom?.[entry]?.present === true)];
         for (const provider of providers) {
             void ipcRenderer.invoke('byok:discover-models', { provider }).then((result: any) => {
                 if (!active || result?.status !== 'success' || !Array.isArray(result.models)) return;
@@ -1746,7 +1780,7 @@ export default function DashboardApp() {
             }).catch(() => undefined);
         }
         return () => { active = false; };
-    }, [settings.aiEngine.apiKeys]);
+    }, [settings.aiEngine.apiKeys, settings.aiEngine.customProviders]);
 
     useEffect(() => {
         const topBar = topBarRef.current;
@@ -1932,8 +1966,15 @@ export default function DashboardApp() {
                 if (provider?.id && Array.isArray(provider.models)) catalogMap[provider.id] = provider.models;
             }
             setByokProviderCatalog(catalogMap);
-            for (const provider of BYOK_PROVIDER_IDS.filter((entry) => entry !== 'deepgram')) {
-                if (merged.aiEngine.apiKeys[provider]?.present !== true) continue;
+            const discoverableProviders = [
+                ...BYOK_PROVIDER_IDS.filter((entry) => entry !== 'deepgram'),
+                ...(merged.aiEngine.customProviders || []).map((provider) => provider.id),
+            ];
+            for (const provider of discoverableProviders) {
+                const hasKey = provider.startsWith('custom:')
+                    ? merged.aiEngine.apiKeys.custom?.[provider]?.present === true
+                    : merged.aiEngine.apiKeys[provider as keyof Omit<UiSettings['aiEngine']['apiKeys'], 'custom'>]?.present === true;
+                if (!hasKey) continue;
                 void ipcRenderer.invoke('byok:discover-models', { provider }).then((result: any) => {
                     if (!mounted || result?.status !== 'success' || !Array.isArray(result.models)) return;
                     setByokProviderCatalog((previous) => ({ ...previous, [result.provider || provider]: result.models }));
@@ -2940,8 +2981,10 @@ export default function DashboardApp() {
 
     const globalAskModelOptions = useMemo<GlobalAskModelOption[]>(() => {
         const localModelLabel = settings.model === 'gemma' ? 'Gemma' : 'Qwen';
-        const selectedAskProvider = settings.aiEngine.llmProvider as keyof UiSettings['aiEngine']['apiKeys'];
-        const hasSelectedAskProviderKey = settings.aiEngine.apiKeys[selectedAskProvider]?.present === true;
+        const selectedAskProvider = settings.aiEngine.llmProvider;
+        const hasSelectedAskProviderKey = selectedAskProvider.startsWith('custom:')
+            ? settings.aiEngine.apiKeys.custom?.[selectedAskProvider]?.present === true
+            : settings.aiEngine.apiKeys[selectedAskProvider as keyof Omit<UiSettings['aiEngine']['apiKeys'], 'custom'>]?.present === true;
         const effectiveAskMode = settings.processingModes.aiActions === 'local'
             ? 'local'
             : (settings.mode === 'byok' || hasSelectedAskProviderKey ? 'byok' : 'pro');
@@ -2979,8 +3022,15 @@ export default function DashboardApp() {
             ];
         }
 
-        const providersWithKeys = GLOBAL_ASK_BYOK_PROVIDER_OPTIONS
-            .filter((provider) => settings.mode === 'byok' || settings.aiEngine.apiKeys[provider.id]?.present);
+        const globalAskProviderOptions = [
+            ...GLOBAL_ASK_BYOK_PROVIDER_OPTIONS,
+            ...(settings.aiEngine.customProviders || []).map((provider) => ({ id: provider.id, label: provider.label })),
+        ];
+        const providersWithKeys = globalAskProviderOptions
+            .filter((provider) => settings.mode === 'byok'
+                || (provider.id.startsWith('custom:')
+                    ? settings.aiEngine.apiKeys.custom?.[provider.id]?.present
+                    : settings.aiEngine.apiKeys[provider.id as keyof Omit<UiSettings['aiEngine']['apiKeys'], 'custom'>]?.present));
         const byokOptions: GlobalAskModelOption[] = [];
         providersWithKeys.forEach((provider) => {
             const modelOptions = getGlobalAskByokModelOptions(provider.id, byokProviderCatalog);
@@ -3009,7 +3059,7 @@ export default function DashboardApp() {
             },
             ...byokOptions,
         ];
-    }, [settings.mode, settings.model, settings.aiEngine.apiKeys, settings.aiEngine.llmProvider, settings.aiEngine.llmModel, settings.processingModes.aiActions, effectiveProModelOptions, byokProviderCatalog]);
+    }, [settings.mode, settings.model, settings.aiEngine.apiKeys, settings.aiEngine.customProviders, settings.aiEngine.llmProvider, settings.aiEngine.llmModel, settings.processingModes.aiActions, effectiveProModelOptions, byokProviderCatalog]);
 
     useEffect(() => {
         if (!globalAskModelOptions.some((entry) => entry.id === globalAskModelOptionId)) {
@@ -5853,11 +5903,12 @@ export default function DashboardApp() {
         }
     }, [cancelRecordingRename, recordingRenameDraft, recordings, refreshRecordings, selectedRecordingId]);
 
-    const saveApiKeys = async () => {
+    const saveApiKeys = async (provider?: keyof ApiKeyDrafts): Promise<boolean> => {
         setIsSavingKeys(true);
         setApiKeySaveMessage('');
         try {
-            const payloads = BYOK_PROVIDER_IDS
+            const providersToSave = provider ? [provider] : BYOK_PROVIDER_IDS;
+            const payloads = providersToSave
                 .map((provider) => ({
                     provider,
                     apiKey: String(keyDrafts[provider] || '').trim(),
@@ -5865,8 +5916,10 @@ export default function DashboardApp() {
                 .filter((entry) => entry.apiKey.length > 0);
 
             if (!payloads.length) {
-                setApiKeySaveMessage('Enter at least one API key to save.');
-                return;
+                setApiKeySaveMessage(provider
+                    ? `Enter a ${BYOK_PROVIDER_LABELS[provider]} API key first.`
+                    : 'Enter at least one API key to save.');
+                return false;
             }
 
             const failures: string[] = [];
@@ -5880,27 +5933,43 @@ export default function DashboardApp() {
             if (failures.length) {
                 setApiKeySaveMessage(`Failed to save some keys: ${failures.join(' | ')}`);
             } else {
-                setApiKeySaveMessage(`Saved ${payloads.length} API key${payloads.length === 1 ? '' : 's'}.`);
-                setKeyDrafts(EMPTY_API_KEY_DRAFTS);
+                setApiKeySaveMessage(provider
+                    ? `Saved ${BYOK_PROVIDER_LABELS[provider]} API key.`
+                    : `Saved ${payloads.length} API key${payloads.length === 1 ? '' : 's'}.`);
+                setKeyDrafts((previous) => {
+                    if (!provider) return EMPTY_API_KEY_DRAFTS;
+                    return { ...previous, [provider]: '' };
+                });
             }
 
             const latest = await ipcRenderer.invoke('get-ui-settings');
             setSettings(normalizeSettings(latest as UiSettings));
+            return failures.length === 0;
         } catch (error: any) {
             setApiKeySaveMessage(error?.message || 'Failed to save API keys.');
+            return false;
         } finally {
             setIsSavingKeys(false);
         }
     };
 
-    const clearSavedApiKeys = async () => {
+    const clearSavedApiKeys = async (provider?: keyof ApiKeyDrafts): Promise<boolean> => {
         setIsSavingKeys(true);
         setApiKeySaveMessage('');
         try {
-            const providersToClear = BYOK_PROVIDER_IDS.filter((provider) => settings.aiEngine.apiKeys[provider]?.present === true);
+            const providersToClear = provider
+                ? [provider]
+                : [
+                    ...BYOK_PROVIDER_IDS.filter((entry) => settings.aiEngine.apiKeys[entry]?.present === true),
+                    ...Object.entries(settings.aiEngine.apiKeys.custom || {})
+                        .filter(([, entry]) => entry?.present === true)
+                        .map(([providerId]) => providerId),
+                ];
             if (!providersToClear.length) {
-                setApiKeySaveMessage('No saved API keys to clear.');
-                return;
+                setApiKeySaveMessage(provider
+                    ? `No saved ${BYOK_PROVIDER_LABELS[provider]} API key to remove.`
+                    : 'No saved API keys to clear.');
+                return false;
             }
 
             const failures: string[] = [];
@@ -5914,14 +5983,81 @@ export default function DashboardApp() {
             if (failures.length) {
                 setApiKeySaveMessage(`Failed to clear some keys: ${failures.join(' | ')}`);
             } else {
-                setApiKeySaveMessage('Cleared all saved API keys.');
-                setKeyDrafts(EMPTY_API_KEY_DRAFTS);
+                setApiKeySaveMessage(provider
+                    ? `Removed ${BYOK_PROVIDER_LABELS[provider]} API key.`
+                    : 'Cleared all saved API keys.');
+                setKeyDrafts((previous) => {
+                    if (!provider) return EMPTY_API_KEY_DRAFTS;
+                    return { ...previous, [provider]: '' };
+                });
             }
 
             const latest = await ipcRenderer.invoke('get-ui-settings');
             setSettings(normalizeSettings(latest as UiSettings));
+            return failures.length === 0;
         } catch (error: any) {
             setApiKeySaveMessage(error?.message || 'Failed to clear API keys.');
+            return false;
+        } finally {
+            setIsSavingKeys(false);
+        }
+    };
+
+    const saveCustomProvider = async (payload: { providerId?: string; label: string; endpoint: string; apiKey: string; models: string[] }): Promise<boolean> => {
+        setIsSavingKeys(true);
+        setApiKeySaveMessage('');
+        try {
+            const result = await ipcRenderer.invoke('byok:set-custom-provider', payload);
+            if (result?.status !== 'success') {
+                setApiKeySaveMessage(result?.message || 'Failed to save custom provider.');
+                return false;
+            }
+            const latest = await ipcRenderer.invoke('get-ui-settings');
+            setSettings(normalizeSettings(latest as UiSettings));
+            return true;
+        } catch (error: any) {
+            setApiKeySaveMessage(error?.message || 'Failed to save custom provider.');
+            return false;
+        } finally {
+            setIsSavingKeys(false);
+        }
+    };
+
+    const removeCustomProvider = async (providerId: string): Promise<boolean> => {
+        setIsSavingKeys(true);
+        setApiKeySaveMessage('');
+        try {
+            const result = await ipcRenderer.invoke('byok:remove-custom-provider', { providerId });
+            if (result?.status !== 'success') {
+                setApiKeySaveMessage(result?.message || 'Failed to remove custom provider.');
+                return false;
+            }
+            const latest = await ipcRenderer.invoke('get-ui-settings');
+            setSettings(normalizeSettings(latest as UiSettings));
+            return true;
+        } catch (error: any) {
+            setApiKeySaveMessage(error?.message || 'Failed to remove custom provider.');
+            return false;
+        } finally {
+            setIsSavingKeys(false);
+        }
+    };
+
+    const addCustomProviderModel = async (providerId: string, modelId: string): Promise<boolean> => {
+        setIsSavingKeys(true);
+        setApiKeySaveMessage('');
+        try {
+            const result = await ipcRenderer.invoke('byok:add-custom-model', { providerId, modelId });
+            if (result?.status !== 'success') {
+                setApiKeySaveMessage(result?.message || 'Failed to add model ID.');
+                return false;
+            }
+            const latest = await ipcRenderer.invoke('get-ui-settings');
+            setSettings(normalizeSettings(latest as UiSettings));
+            return true;
+        } catch (error: any) {
+            setApiKeySaveMessage(error?.message || 'Failed to add model ID.');
+            return false;
         } finally {
             setIsSavingKeys(false);
         }
@@ -10656,11 +10792,15 @@ export default function DashboardApp() {
                                             settings={settings}
                                             authState={authState}
                                             proModelOptions={effectiveProModelOptions}
+                                            byokProviderCatalog={byokProviderCatalog}
                                             keyDrafts={keyDrafts}
                                             setKeyDrafts={setKeyDrafts}
                                             isSavingKeys={isSavingKeys}
                                             saveApiKeys={saveApiKeys}
                                             clearSavedApiKeys={clearSavedApiKeys}
+                                            saveCustomProvider={saveCustomProvider}
+                                            removeCustomProvider={removeCustomProvider}
+                                            addCustomProviderModel={addCustomProviderModel}
                                             apiKeySaveMessage={apiKeySaveMessage}
                                             updateSettings={updateSettings}
                                             sttPlan={sttPlan}

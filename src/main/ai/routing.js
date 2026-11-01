@@ -17,9 +17,19 @@ const {
   normalizeProcessingModes,
   PROCESSING_MODE_DEFAULTS,
 } = require('../data/settingsStore');
+const { isCustomProviderId } = require('../../../public/llm/providerRegistry');
 
 function isSummaryIntent(intent = 'ask') {
   return intent === 'summary' || intent === 'memory_summary';
+}
+
+function getConfiguredByokProviderIds(aiEngine = {}) {
+  const customIds = Array.isArray(aiEngine.customProviders)
+    ? aiEngine.customProviders
+      .map((provider) => String(provider && provider.id || '').trim().toLowerCase())
+      .filter(isCustomProviderId)
+    : [];
+  return new Set([...BYOK_LLM_PROVIDERS, ...customIds]);
 }
 
 function resolveByokLlmSelection({ aiEngine = {}, intent = 'ask' } = {}) {
@@ -147,7 +157,7 @@ function resolveFeatureRoute({
   const requestedProvider = explicitSelection && explicitSelection.mode === 'byok'
     ? normalizeLlmProviderId(explicitSelection.provider)
     : fallback.provider;
-  const provider = BYOK_LLM_PROVIDERS.includes(requestedProvider) ? requestedProvider : fallback.provider;
+  const provider = getConfiguredByokProviderIds(aiEngine).has(requestedProvider) ? requestedProvider : fallback.provider;
   const requestedModel = explicitSelection && explicitSelection.mode === 'byok'
     ? explicitSelection.model
     : fallback.model;
@@ -204,7 +214,7 @@ function resolveGlobalAskRoute({
   let model = defaultByok.model;
   if (modelSelection && modelSelection.mode === 'byok') {
     const requestedProvider = String(modelSelection.provider || '').trim().toLowerCase();
-    if (BYOK_LLM_PROVIDERS.includes(requestedProvider)) {
+    if (getConfiguredByokProviderIds(aiEngine).has(requestedProvider)) {
       provider = requestedProvider;
       model = normalizeByokLlmModel(provider, String(modelSelection.model || '').trim());
     }
@@ -419,4 +429,5 @@ module.exports = {
   resolveGlobalAskRoute,
   resolveFeatureRoute,
   resolveProLlmModelAlias,
+  getConfiguredByokProviderIds,
 };

@@ -51,6 +51,11 @@ function resolveEffectiveSttMode(settings = {}, intent = 'transcription') {
   if (location === 'local') {
     return 'local';
   }
+  // BYOK is explicit: a missing selected-provider key must fail at the BYOK
+  // adapter boundary instead of silently routing the request through PRO.
+  if (settings.mode === 'byok') {
+    return 'byok';
+  }
   return shouldUseByokStt(settings) ? 'byok' : 'pro';
 }
 
@@ -70,6 +75,7 @@ class SttRouter {
     const settings = this.getSettings ? this.getSettings() : {};
     const mode = resolveEffectiveSttMode(settings, intent);
     const sttProvider = (settings.aiEngine && settings.aiEngine.sttProvider) || 'deepgram';
+    const sttModel = String(settings.aiEngine && settings.aiEngine.sttModel || '').trim();
     const sttStreamingProfile = normalizeStreamingProfile(settings.aiEngine && settings.aiEngine.sttStreamingProfile);
     const sttStreamingLanguage = normalizeStreamingLanguage(
       sttStreamingProfile,
@@ -132,7 +138,7 @@ class SttRouter {
         },
         detectLanguage: true,
         prefersBatch,
-        model: 'nova-3',
+        model: sttModel || 'nova-3',
         endpoint: prefersBatch ? null : 'wss://api.deepgram.com/v1/listen',
         streamingProfile: sttStreamingProfile,
         language: prefersBatch ? 'multi' : sttStreamingLanguage,
@@ -153,6 +159,7 @@ class SttRouter {
       },
       detectLanguage: true,
       prefersBatch: true,
+      model: sttModel || (provider === 'groq' ? 'whisper-large-v3-turbo' : 'whisper-1'),
       reasoning: 'BYOK + OpenAI/Groq uses HTTP multipart upload (batch transcription).',
     };
   }

@@ -1,6 +1,7 @@
 const {
   assertProvider,
   getProviderCatalog,
+  normalizeCustomProviderDefinition,
   normalizeProviderError,
   normalizeProviderId,
 } = require('../../../public/llm/providerRegistry');
@@ -29,7 +30,7 @@ function appendToolFallbackContext(messages, tools) {
   ];
 }
 
-function createByokController({ llmRouter, getByokApiKey, logger = console } = {}) {
+function createByokController({ llmRouter, getByokApiKey, getSettings = () => ({}), logger = console } = {}) {
   const discoveryCache = new Map();
 
   function getAdapter(provider) {
@@ -158,7 +159,24 @@ function createByokController({ llmRouter, getByokApiKey, logger = console } = {
     for (const [provider, entry] of discoveryCache.entries()) {
       if (entry.expiresAt > Date.now()) discovered[provider] = entry.models;
     }
-    return getProviderCatalog(discovered);
+    const catalog = getProviderCatalog(discovered);
+    const settings = getSettings() || {};
+    const customProviders = Array.isArray(settings.aiEngine?.customProviders)
+      ? settings.aiEngine.customProviders.map((provider) => {
+        try {
+          const normalized = normalizeCustomProviderDefinition(provider);
+          const discoveredModels = discovered[normalized.id] || [];
+          return {
+            ...normalized,
+            models: [...normalized.models, ...discoveredModels]
+              .filter((entry, index, all) => all.findIndex((candidate) => candidate.id === entry.id) === index),
+          };
+        } catch (_error) {
+          return null;
+        }
+      }).filter(Boolean)
+      : [];
+    return [...catalog, ...customProviders];
   }
 
   return {

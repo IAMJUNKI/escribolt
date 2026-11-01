@@ -95,3 +95,22 @@ test('explicit BYOK mode never falls back to PRO when the selected key is missin
   assert.equal(plan.route.available, false);
   assert.match(plan.route.unavailableReason, /xai API key/i);
 });
+
+test('configured custom provider routes to its local OpenAI-compatible adapter', () => {
+  const settings = createSettings({ aiActions: 'cloud', summaries: 'cloud' }, 'byok');
+  settings.aiEngine.llmProvider = 'custom:my-gateway';
+  settings.aiEngine.llmModel = 'vendor/private-model';
+  settings.aiEngine.customProviders = [{
+    id: 'custom:my-gateway',
+    label: 'My Gateway',
+    endpoint: 'https://gateway.example.com/v1',
+    models: [{ id: 'vendor/private-model', label: 'Private model' }],
+  }];
+  settings.aiEngine.apiKeys.custom = { 'custom:my-gateway': { present: true, last4: '7890' } };
+  const plan = createRouter(settings).createSessionPlan({ intent: 'global-ask' });
+  assert.equal(plan.route.mode, 'byok');
+  assert.equal(plan.route.provider, 'custom:my-gateway');
+  assert.equal(plan.route.model, 'vendor/private-model');
+  assert.equal(plan.route.adapterId, 'http-llm-custom:my-gateway');
+  assert.equal(plan.adapter.label, 'My Gateway (BYOK)');
+});

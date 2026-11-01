@@ -5,6 +5,8 @@ const {
   BYOK_LLM_PROVIDERS,
   getProviderCatalog,
   getTokenLimitParam,
+  isCustomProviderId,
+  normalizeCustomProviderDefinition,
   normalizeModelId,
   normalizeProviderId,
 } = require('./providerRegistry');
@@ -33,4 +35,23 @@ test('catalog exposes capability metadata without secrets', () => {
   assert.equal(xai.label, 'Grok (xAI)');
   assert.equal(xai.capabilities.tools, true);
   assert.equal(Object.prototype.hasOwnProperty.call(xai, 'apiKey'), false);
+});
+
+test('custom providers use stable IDs, preserve arbitrary models, and reject unsafe endpoints', () => {
+  assert.equal(isCustomProviderId('custom:my-gateway'), true);
+  assert.equal(normalizeProviderId('custom:my-gateway'), 'custom:my-gateway');
+  const provider = normalizeCustomProviderDefinition({
+    id: 'custom:my-gateway',
+    label: 'My Gateway',
+    endpoint: 'https://gateway.example.com/v1/',
+    models: ['vendor/model-a', { id: 'vendor/model-b', label: 'Model B' }],
+  });
+  assert.equal(provider.endpoint, 'https://gateway.example.com/v1');
+  assert.deepEqual(provider.models.map((model) => model.id), ['vendor/model-a', 'vendor/model-b']);
+  assert.throws(() => normalizeCustomProviderDefinition({
+    id: 'custom:unsafe', label: 'Unsafe', endpoint: 'https://gateway.example.com/v1?key=secret', models: ['m'],
+  }), /query parameters/i);
+  assert.throws(() => normalizeCustomProviderDefinition({
+    id: 'custom:unsafe', label: 'Unsafe', endpoint: 'http://gateway.example.com/v1', models: ['m'],
+  }), /HTTPS/i);
 });

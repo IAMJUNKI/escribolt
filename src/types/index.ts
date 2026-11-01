@@ -6,7 +6,7 @@ export type AppMode = 'local' | 'byok' | 'pro';
 export type ThemeId = 'black' | 'white';
 export type ThemePreference = ThemeId | 'system';
 export type SttProvider = 'deepgram' | 'openai' | 'groq';
-export type LlmProvider = 'openai' | 'groq' | 'xai' | 'anthropic' | 'gemini' | 'escribolt';
+export type LlmProvider = string;
 export type LlmSummaryProvider = LlmProvider;
 export type SttTranscriptionMode = 'streaming' | 'prerecorded';
 export type SttStreamingProfile = 'nova3-multilingual' | 'nova3-monolingual';
@@ -42,6 +42,15 @@ export interface ApiKeyMetadata {
     last4: string;
 }
 
+export interface CustomByokProvider {
+    id: string;
+    label: string;
+    endpoint: string;
+    protocol?: 'openai-compatible';
+    models: Array<{ id: string; label?: string }>;
+    custom?: true;
+}
+
 export interface UiSettings {
     mode: AppMode;
     theme: ThemePreference;
@@ -56,6 +65,7 @@ export interface UiSettings {
     model: 'qwen' | 'gemma';
     aiEngine: {
         sttProvider: SttProvider;
+        sttModel: string;
         llmProvider: LlmProvider;
         summaryProvider: LlmSummaryProvider;
         llmModel: string;
@@ -68,6 +78,7 @@ export interface UiSettings {
         sttKeyterms: string[];
         sttFluxKeyterms?: string[];
         sttFluxLanguageHints?: FluxLanguageHint[];
+        customProviders: CustomByokProvider[];
         apiKeys: {
             deepgram: ApiKeyMetadata;
             openai: ApiKeyMetadata;
@@ -75,6 +86,7 @@ export interface UiSettings {
             xai: ApiKeyMetadata;
             anthropic: ApiKeyMetadata;
             gemini: ApiKeyMetadata;
+            custom: Record<string, ApiKeyMetadata>;
         };
     };
     recordingCaptureMode?: RecordingCaptureMode;

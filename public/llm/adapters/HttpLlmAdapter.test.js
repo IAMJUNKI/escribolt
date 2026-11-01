@@ -100,6 +100,29 @@ test('OpenAI-compatible continuation converts normalized tool calls to provider 
   }
 });
 
+test('custom OpenAI-compatible providers use the configured API root and fixed Bearer auth', async () => {
+  const originalFetch = global.fetch;
+  let call;
+  global.fetch = async (url, options) => {
+    call = { url, options };
+    return responseJson({ choices: [{ message: { content: 'custom response' } }] });
+  };
+  try {
+    const adapter = new HttpLlmAdapter('custom:team-gateway', {
+      id: 'custom:team-gateway',
+      label: 'Team Gateway',
+      endpoint: 'https://gateway.example.com/v1/',
+      models: [{ id: 'team-model' }],
+    });
+    const result = await adapter.complete({ apiKey: 'custom-secret', model: 'team-model', messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(call.url, 'https://gateway.example.com/v1/chat/completions');
+    assert.equal(call.options.headers.Authorization, 'Bearer custom-secret');
+    assert.equal(result.text, 'custom response');
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
 test('Gemini streaming uses the real SSE endpoint and native API-key header', async () => {
   const originalFetch = global.fetch;
   let call;

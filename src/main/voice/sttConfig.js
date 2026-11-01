@@ -124,7 +124,9 @@ function resolveNova3StreamingConfigForSettings(aiEngineSettings = {}, defaultNo
 
   return {
     streamingProfile,
-    model: DEEPGRAM_NOVA3_STREAMING_MODEL,
+    model: typeof aiEngineSettings.sttModel === 'string' && aiEngineSettings.sttModel.trim()
+      ? aiEngineSettings.sttModel.trim()
+      : DEEPGRAM_NOVA3_STREAMING_MODEL,
     language,
     endpoint: DEEPGRAM_NOVA3_STREAMING_ENDPOINT,
   };

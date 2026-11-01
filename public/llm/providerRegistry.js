@@ -88,10 +88,58 @@ const PROVIDER_ALIASES = Object.freeze(Object.keys(PROVIDER_DEFINITIONS).reduce(
 }, {}));
 
 const BYOK_LLM_PROVIDERS = Object.freeze(Object.keys(PROVIDER_DEFINITIONS));
+const CUSTOM_PROVIDER_ID_PATTERN = /^custom:[a-z0-9][a-z0-9-]{1,63}$/;
+
+function isCustomProviderId(provider = '') {
+  return CUSTOM_PROVIDER_ID_PATTERN.test(String(provider || '').trim().toLowerCase());
+}
+
+function normalizeCustomProviderModels(models = []) {
+  const seen = new Set();
+  return (Array.isArray(models) ? models : []).map((entry) => {
+    const id = typeof entry === 'string' ? entry.trim() : String(entry && entry.id || '').trim();
+    if (!id || seen.has(id)) return null;
+    seen.add(id);
+    return {
+      id,
+      label: typeof entry === 'string' ? id : String(entry.label || id),
+    };
+  }).filter(Boolean).slice(0, 100);
+}
+
+function normalizeCustomProviderDefinition(provider = {}) {
+  const id = String(provider.id || '').trim().toLowerCase();
+  const label = String(provider.label || provider.name || '').trim();
+  const endpoint = String(provider.endpoint || provider.baseUrl || '').trim().replace(/\/+$/, '');
+  if (!isCustomProviderId(id)) throw new Error('Custom provider ID is invalid');
+  if (!label || label.length > 80) throw new Error('Custom provider name must be between 1 and 80 characters');
+  let parsed;
+  try {
+    parsed = new URL(endpoint);
+  } catch (_error) {
+    throw new Error('Custom provider endpoint must be a valid URL');
+  }
+  const isLocalHttp = parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+  if (parsed.protocol !== 'https:' && !isLocalHttp) {
+    throw new Error('Custom provider endpoint must use HTTPS (or HTTP for localhost)');
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Custom provider endpoint cannot include credentials, query parameters, or fragments');
+  }
+  return {
+    id,
+    label,
+    endpoint,
+    protocol: 'openai-compatible',
+    capabilities: { streaming: true, tools: true },
+    models: normalizeCustomProviderModels(provider.models),
+    custom: true,
+  };
+}
 
 function normalizeProviderId(provider = '') {
   const normalized = String(provider || '').trim().toLowerCase();
-  return PROVIDER_ALIASES[normalized] || '';
+  return PROVIDER_ALIASES[normalized] || (isCustomProviderId(normalized) ? normalized : '');
 }
 
 function assertProvider(provider = '') {
@@ -108,8 +156,9 @@ function getProviderDefinition(provider = '') {
 }
 
 function normalizeModelId(provider = 'openai', model = '') {
-  const definition = getProviderDefinition(provider);
   const normalized = String(model || '').trim();
+  if (isCustomProviderId(provider)) return normalized;
+  const definition = getProviderDefinition(provider);
   return normalized || definition.defaultModel;
 }
 
@@ -182,6 +231,7 @@ function normalizeProviderError({ provider, model, status = 0, retryable = false
 
 module.exports = {
   BYOK_LLM_PROVIDERS,
+  CUSTOM_PROVIDER_ID_PATTERN,
   DEFAULT_MODEL_CATALOG,
   PROVIDER_DEFINITIONS,
   PROVIDER_ALIASES,
@@ -191,6 +241,9 @@ module.exports = {
   getProviderDefinition,
   getTokenLimitParam,
   mergeModelCatalog,
+  isCustomProviderId,
+  normalizeCustomProviderDefinition,
+  normalizeCustomProviderModels,
   normalizeModelId,
   normalizeProviderError,
   normalizeProviderId,

@@ -84,6 +84,8 @@ class HttpRestSttAdapter extends BaseSttAdapter {
 
     return {
       text: (data.text || '').trim(),
+      provider: this.provider,
+      model: model || defaultModel,
     };
   }
 
@@ -131,6 +133,8 @@ class HttpRestSttAdapter extends BaseSttAdapter {
     const data = await response.json();
     return {
       text: (data.text || '').trim(),
+      provider: this.provider,
+      model: model || defaultModel,
     };
   }
 

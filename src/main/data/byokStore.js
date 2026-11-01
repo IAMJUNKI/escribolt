@@ -7,6 +7,7 @@ const {
   BYOK_LLM_PROVIDERS,
   DEFAULT_MODEL_CATALOG,
   getDefaultModelCatalog,
+  isCustomProviderId,
   normalizeModelId,
   normalizeProviderId,
 } = require('../../../public/llm/providerRegistry');
@@ -24,17 +25,21 @@ function getKeyLast4(secret = '') {
 }
 
 function createEmptyByokKeyMeta() {
-  return BYOK_PROVIDERS.reduce((result, provider) => {
+  const known = BYOK_PROVIDERS.reduce((result, provider) => {
     result[provider] = { present: false, last4: '' };
     return result;
   }, {});
+  known.custom = {};
+  return known;
 }
 
 function createEmptyByokEncryptedKeyMap() {
-  return BYOK_PROVIDERS.reduce((result, provider) => {
+  const known = BYOK_PROVIDERS.reduce((result, provider) => {
     result[provider] = '';
     return result;
   }, {});
+  known.custom = {};
+  return known;
 }
 
 function normalizeByokMetaEntry(rawEntry = {}) {
@@ -62,6 +67,12 @@ function normalizeByokMetaMap(rawMap = {}) {
   BYOK_PROVIDERS.forEach((provider) => {
     base[provider] = normalizeByokMetaEntry(rawMap && rawMap[provider]);
   });
+  if (rawMap && rawMap.custom && typeof rawMap.custom === 'object') {
+    Object.entries(rawMap.custom).forEach(([provider, entry]) => {
+      const normalizedProvider = normalizeProviderId(provider);
+      if (isCustomProviderId(normalizedProvider)) base.custom[normalizedProvider] = normalizeByokMetaEntry(entry);
+    });
+  }
   return base;
 }
 
@@ -72,27 +83,40 @@ function normalizeByokEncryptedKeyMap(rawMap = {}) {
       ? rawMap[provider]
       : '';
   });
+  if (rawMap && rawMap.custom && typeof rawMap.custom === 'object') {
+    Object.entries(rawMap.custom).forEach(([provider, encrypted]) => {
+      const normalizedProvider = normalizeProviderId(provider);
+      if (isCustomProviderId(normalizedProvider) && typeof encrypted === 'string') base.custom[normalizedProvider] = encrypted;
+    });
+  }
   return base;
 }
 
 function hasAnyByokEncryptedSecret(encryptedKeys = {}) {
-  return BYOK_PROVIDERS.some((provider) => {
+  const known = BYOK_PROVIDERS.some((provider) => {
     const value = encryptedKeys && typeof encryptedKeys[provider] === 'string'
       ? encryptedKeys[provider].trim()
       : '';
     return !!value;
   });
+  if (known) return true;
+  return Object.values(encryptedKeys && encryptedKeys.custom || {}).some((value) => typeof value === 'string' && !!value.trim());
 }
 
 function hasAnyByokKeyMetaPresent(keyMeta = {}) {
-  return BYOK_PROVIDERS.some((provider) => {
+  const known = BYOK_PROVIDERS.some((provider) => {
     const entry = keyMeta && typeof keyMeta[provider] === 'object' ? keyMeta[provider] : null;
     return !!(entry && entry.present === true);
   });
+  if (known) return true;
+  return Object.values(keyMeta && keyMeta.custom || {}).some((entry) => entry && entry.present === true);
 }
 
 function hasByokKeyPresent(keyMeta = {}, provider = '') {
-  const entry = keyMeta && typeof keyMeta[provider] === 'object' ? keyMeta[provider] : null;
+  const normalizedProvider = normalizeProviderId(provider) || provider;
+  const entry = isCustomProviderId(normalizedProvider)
+    ? keyMeta && keyMeta.custom && typeof keyMeta.custom[normalizedProvider] === 'object' ? keyMeta.custom[normalizedProvider] : null
+    : keyMeta && typeof keyMeta[normalizedProvider] === 'object' ? keyMeta[normalizedProvider] : null;
   return !!(entry && entry.present === true);
 }
 
@@ -109,7 +133,7 @@ function getDefaultByokLlmModel(provider = 'openai') {
 
 function normalizeByokLlmProvider(provider = 'openai', keyMeta = {}) {
   const preferred = normalizeProviderId(provider);
-  if (preferred && BYOK_LLM_PROVIDERS.includes(preferred)) return preferred;
+  if (preferred && (BYOK_LLM_PROVIDERS.includes(preferred) || isCustomProviderId(preferred))) return preferred;
   for (const providerId of BYOK_LLM_PROVIDERS) {
     if (hasByokKeyPresent(keyMeta, providerId)) return providerId;
   }
@@ -184,6 +208,15 @@ function readByokSecretState({ store } = {}) {
       };
     }
   });
+  Object.entries(encryptedKeys.custom || {}).forEach(([provider, encryptedValue]) => {
+    if (!encryptedValue) {
+      keyMeta.custom[provider] = { present: false, last4: '' };
+      return;
+    }
+    if (!keyMeta.custom[provider]?.present) {
+      keyMeta.custom[provider] = { present: true, last4: keyMeta.custom[provider]?.last4 || '' };
+    }
+  });
   return {
     encryptedKeys,
     keyMeta,
@@ -226,6 +259,18 @@ function warmByokApiKeyCache(context = {}) {
       nextCache[provider] = '';
     }
   });
+  Object.entries(state.encryptedKeys.custom || {}).forEach(([provider, encryptedValue]) => {
+    if (!encryptedValue) {
+      nextCache[provider] = '';
+      return;
+    }
+    try {
+      nextCache[provider] = decryptSecret(encryptedValue, `BYOK ${provider} key`);
+    } catch (error) {
+      console.error(`[byok] Failed to decrypt key for ${provider}:`, error.message);
+      nextCache[provider] = '';
+    }
+  });
   if (cache) {
     cache.byokApiKeys = nextCache;
   }
@@ -234,7 +279,7 @@ function warmByokApiKeyCache(context = {}) {
 
 function getByokApiKey(context = {}, provider) {
   const normalizedProvider = normalizeProviderId(provider) || provider;
-  if (!BYOK_PROVIDERS.includes(normalizedProvider)) return '';
+  if (!BYOK_PROVIDERS.includes(normalizedProvider) && !isCustomProviderId(normalizedProvider)) return '';
   const cache = warmByokApiKeyCache(context);
   return typeof cache[normalizedProvider] === 'string' ? cache[normalizedProvider] : '';
 }
@@ -246,7 +291,7 @@ function listByokKeyStatus(context = {}) {
 function setByokApiKey(context = {}, provider, apiKey) {
   const { encryptSecretForStore: encryptSecret = encryptSecretForStore, cache } = context;
   const normalizedProvider = normalizeProviderId(provider) || provider;
-  if (!BYOK_PROVIDERS.includes(normalizedProvider)) {
+  if (!BYOK_PROVIDERS.includes(normalizedProvider) && !isCustomProviderId(normalizedProvider)) {
     throw new Error(`Unsupported BYOK provider: ${provider}`);
   }
   const normalized = typeof apiKey === 'string' ? apiKey.trim() : '';
@@ -255,8 +300,10 @@ function setByokApiKey(context = {}, provider, apiKey) {
   }
 
   const state = readByokSecretState(context);
-  state.encryptedKeys[normalizedProvider] = encryptSecret(normalized, `BYOK ${normalizedProvider} key`);
-  state.keyMeta[normalizedProvider] = {
+  const keyMap = isCustomProviderId(normalizedProvider) ? state.encryptedKeys.custom : state.encryptedKeys;
+  const metaMap = isCustomProviderId(normalizedProvider) ? state.keyMeta.custom : state.keyMeta;
+  keyMap[normalizedProvider] = encryptSecret(normalized, `BYOK ${normalizedProvider} key`);
+  metaMap[normalizedProvider] = {
     present: true,
     last4: getKeyLast4(normalized),
   };
@@ -279,12 +326,14 @@ function setByokApiKey(context = {}, provider, apiKey) {
 function clearByokApiKey(context = {}, provider) {
   const { cache } = context;
   const normalizedProvider = normalizeProviderId(provider) || provider;
-  if (!BYOK_PROVIDERS.includes(normalizedProvider)) {
+  if (!BYOK_PROVIDERS.includes(normalizedProvider) && !isCustomProviderId(normalizedProvider)) {
     throw new Error(`Unsupported BYOK provider: ${provider}`);
   }
   const state = readByokSecretState(context);
-  state.encryptedKeys[normalizedProvider] = '';
-  state.keyMeta[normalizedProvider] = {
+  const keyMap = isCustomProviderId(normalizedProvider) ? state.encryptedKeys.custom : state.encryptedKeys;
+  const metaMap = isCustomProviderId(normalizedProvider) ? state.keyMeta.custom : state.keyMeta;
+  keyMap[normalizedProvider] = '';
+  metaMap[normalizedProvider] = {
     present: false,
     last4: '',
   };

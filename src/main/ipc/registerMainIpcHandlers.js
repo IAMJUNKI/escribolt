@@ -445,6 +445,7 @@ function registerMainIpcHandlers({
     ensureSafeStorageAvailable,
     isSafeStorageUsable,
     listByokKeyStatus,
+    getByokApiKey,
     setByokApiKey,
     clearByokApiKey,
     byokController,

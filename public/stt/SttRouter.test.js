@@ -15,6 +15,7 @@ function createSettings(processingModes, mode = 'pro') {
     processingModes,
     aiEngine: {
       sttProvider: 'deepgram',
+      sttModel: 'nova-3',
       sttStreamingProfile: 'nova3-multilingual',
       sttNova3Language: 'en',
       apiKeys: {
@@ -75,6 +76,42 @@ test('record transcription cloud setting uses BYOK when the selected STT provide
 
   assert.equal(plan.route.mode, 'byok');
   assert.equal(plan.route.provider, 'deepgram');
+});
+
+test('BYOK transcription does not silently fall back to PRO when its key is missing', () => {
+  const settings = createSettings({
+    dictation: 'cloud',
+    meetingTranscription: 'cloud',
+    aiActions: 'local',
+  }, 'byok');
+
+  const router = createRouter(settings);
+  const plan = router.createSessionPlan({
+    intent: 'record',
+    preferBatch: true,
+  });
+
+  assert.equal(plan.route.mode, 'byok');
+  assert.equal(plan.route.provider, 'deepgram');
+  assert.equal(plan.route.model, 'nova-3');
+});
+
+test('BYOK transcription preserves a custom model ID for OpenAI and Groq', () => {
+  const settings = createSettings({
+    dictation: 'cloud',
+    meetingTranscription: 'cloud',
+    aiActions: 'local',
+  }, 'byok');
+  settings.aiEngine.sttProvider = 'openai';
+  settings.aiEngine.sttModel = 'custom-whisper-model';
+  settings.aiEngine.apiKeys.openai.present = true;
+
+  const router = createRouter(settings);
+  const plan = router.createSessionPlan({ intent: 'record', preferBatch: true });
+
+  assert.equal(plan.route.mode, 'byok');
+  assert.equal(plan.route.provider, 'openai');
+  assert.equal(plan.route.model, 'custom-whisper-model');
 });
 
 test('record transcription honors cloud setting without a global cloud mode', () => {

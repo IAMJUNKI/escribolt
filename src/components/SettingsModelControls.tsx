@@ -2,7 +2,7 @@ import React from 'react';
 import type { UiSettings } from '../types';
 import { SettingsRow } from './SettingsLayout';
 
-type ByokLlmProvider = 'openai' | 'groq' | 'xai' | 'anthropic' | 'gemini';
+type ByokLlmProvider = string;
 
 const BYOK_PROVIDER_OPTIONS: Array<{ id: ByokLlmProvider; label: string }> = [
     { id: 'openai', label: 'OpenAI' },
@@ -67,53 +67,38 @@ function getEffectiveProModelOptions(settings: UiSettings, proModelOptions: Arra
 }
 
 function resolveByokSelectableProviders(settings: UiSettings) {
-    const enabledProviderOptions = BYOK_PROVIDER_OPTIONS.filter((entry) => settings.aiEngine.apiKeys[entry.id]?.present);
-    return enabledProviderOptions.length ? enabledProviderOptions : BYOK_PROVIDER_OPTIONS;
+    const customProviderOptions = (settings.aiEngine.customProviders || []).map((provider) => ({
+        id: provider.id,
+        label: provider.label,
+    }));
+    const allProviderOptions = [...BYOK_PROVIDER_OPTIONS, ...customProviderOptions];
+    const enabledProviderOptions = allProviderOptions.filter((entry) => hasProviderKey(settings, entry.id));
+    return enabledProviderOptions.length ? enabledProviderOptions : allProviderOptions;
 }
 
-function resolveByokProvider(currentProvider: string, selectableProviders: Array<{ id: ByokLlmProvider; label: string }>): ByokLlmProvider {
+function resolveByokProvider(currentProvider: string, selectableProviders: Array<{ id: string; label: string }>): string {
     return selectableProviders.some((entry) => entry.id === currentProvider)
-        ? currentProvider as ByokLlmProvider
+        ? currentProvider
         : selectableProviders[0].id;
 }
 
 function hasProviderKey(settings: UiSettings, provider: string): boolean {
-    return settings.aiEngine.apiKeys[provider as ByokLlmProvider]?.present === true;
+    return provider.startsWith('custom:')
+        ? settings.aiEngine.apiKeys.custom?.[provider]?.present === true
+        : settings.aiEngine.apiKeys[provider as keyof Omit<UiSettings['aiEngine']['apiKeys'], 'custom'>]?.present === true;
 }
 
 function resolveCloudModelMode(settings: UiSettings, provider: string): 'byok' | 'pro' {
     return settings.mode === 'byok' || hasProviderKey(settings, provider) ? 'byok' : 'pro';
 }
 
-function getByokModelChoiceValue(provider: string, model: string): string {
-    return `${provider}:${model}`;
-}
-
-function getByokModelChoices(settings: UiSettings, providerCatalog: Record<string, Array<{ id: string; label?: string }>> = {}, selectedProvider = settings.aiEngine.llmProvider, selectedModel = settings.aiEngine.llmModel) {
-    const providers = resolveByokSelectableProviders(settings);
-    return providers.flatMap((provider) => {
-        const hasKey = settings.aiEngine.apiKeys[provider.id]?.present;
-        const options = getByokModelOptions(provider.id, providerCatalog);
-        const selected = provider.id === selectedProvider ? selectedModel : '';
-        if (selected && !options.some((entry) => entry.id === selected)) options.push({ id: selected, label: `Custom · ${selected}` });
-        return options.map((model) => ({
-            id: getByokModelChoiceValue(provider.id, model.id),
-            provider: provider.id,
-            model: model.id,
-            label: `${provider.label} · ${model.label}${hasKey ? '' : ' (No key yet)'}`,
-        }));
-    });
-}
-
-function parseByokModelChoice(value: string, fallbackProvider: ByokLlmProvider, fallbackModel: string) {
-    const [provider, ...modelParts] = String(value || '').split(':');
-    const model = modelParts.join(':');
-    return {
-        provider: BYOK_PROVIDER_OPTIONS.some((entry) => entry.id === provider)
-            ? provider as ByokLlmProvider
-            : fallbackProvider,
-        model: model || fallbackModel,
-    };
+function getByokModelOptionsWithSelected(provider: string, selectedModel: string, providerCatalog: Record<string, Array<{ id: string; label?: string }>> = {}) {
+    const options = getByokModelOptions(provider, providerCatalog);
+    const normalizedSelected = String(selectedModel || '').trim();
+    if (normalizedSelected && !options.some((entry) => entry.id === normalizedSelected)) {
+        options.push({ id: normalizedSelected, label: `Custom · ${normalizedSelected}` });
+    }
+    return options;
 }
 
 export interface SettingsModelRowsProps {
@@ -126,7 +111,11 @@ export interface SettingsModelRowsProps {
 export function AgentModelSettingsRows({ settings, proModelOptions, updateSettings, byokProviderCatalog = {} }: SettingsModelRowsProps) {
     const byokSelectableProviders = resolveByokSelectableProviders(settings);
     const selectedLlmProvider = resolveByokProvider(settings.aiEngine.llmProvider, byokSelectableProviders);
-    const effectiveMode = settings.processingModes?.aiActions === 'local'
+    const isWorkflowLocal = settings.processingModes?.aiActions === 'local';
+    const isByokMode = settings.mode === 'byok';
+    const effectiveMode = isByokMode
+        ? 'byok'
+        : isWorkflowLocal
         ? 'local'
         : resolveCloudModelMode(settings, selectedLlmProvider);
     const isProMode = effectiveMode === 'pro';
@@ -134,19 +123,20 @@ export function AgentModelSettingsRows({ settings, proModelOptions, updateSettin
     const localModelLabel = settings.model === 'gemma' ? 'Gemma' : 'Qwen';
     const selectClass = 'h-9 min-w-[260px] rounded-md border es-global-outline bg-transparent px-3 text-sm es-general-text disabled:opacity-60';
     const selectedLlmModel = normalizeByokModel(selectedLlmProvider, settings.aiEngine.llmModel, byokProviderCatalog);
-    const byokLlmModelChoices = getByokModelChoices(settings, byokProviderCatalog, selectedLlmProvider, selectedLlmModel);
-    const selectedByokLlmChoice = getByokModelChoiceValue(selectedLlmProvider, selectedLlmModel);
+    const byokLlmModelOptions = getByokModelOptionsWithSelected(selectedLlmProvider, selectedLlmModel, byokProviderCatalog);
     const effectiveProModelOptions = getEffectiveProModelOptions(settings, proModelOptions);
     const selectedProLlmModel = normalizeProModel(settings.aiEngine.llmModel, effectiveProModelOptions);
 
     return (
         <>
-            <SettingsRow
-                title="Agent model"
-                description={isLocalMode && settings.model !== 'gemma'
-                    ? 'Qwen runs on this Mac. First use downloads about 4 GB and can take several minutes.'
-                    : 'Choose the model used for chat and assistant responses.'}
-            >
+                <SettingsRow
+                    title="Agent model"
+                    description={isByokMode && isWorkflowLocal
+                        ? 'Choose the BYOK model for chat responses, assistant actions, and automatic chat titles. Chat is currently set to Local; switch it to Cloud models to use this provider.'
+                        : isLocalMode && settings.model !== 'gemma'
+                        ? 'Qwen runs on this Mac. First use downloads about 4 GB and can take several minutes.'
+                        : 'Choose the model used for chat responses, assistant actions, and automatic chat titles.'}
+                >
                 {isLocalMode ? (
                     <select
                         className={selectClass}
@@ -171,16 +161,39 @@ export function AgentModelSettingsRows({ settings, proModelOptions, updateSettin
                     <div className="flex flex-col items-end gap-2">
                         <select
                             className={selectClass}
-                            value={selectedByokLlmChoice}
+                            aria-label="Agent BYOK provider"
+                            value={selectedLlmProvider}
                             onChange={(event) => {
-                                const choice = parseByokModelChoice(event.target.value, selectedLlmProvider, selectedLlmModel);
-                                return updateSettings({ aiEngine: { llmProvider: choice.provider, llmModel: choice.model } });
+                                const provider = event.target.value as ByokLlmProvider;
+                                const model = getDefaultByokModel(provider, byokProviderCatalog) || selectedLlmModel;
+                                return updateSettings({ aiEngine: { llmProvider: provider, llmModel: model } });
                             }}
                         >
-                            {byokLlmModelChoices.map((option) => <option key={`byok-llm-model-${option.id}`} value={getByokModelChoiceValue(selectedLlmProvider, option.id)}>{option.label}</option>)}
+                            {byokSelectableProviders.map((provider) => (
+                                <option key={`byok-llm-provider-${provider.id}`} value={provider.id}>
+                                    {provider.label}{hasProviderKey(settings, provider.id) ? '' : ' (No key yet)'}
+                                </option>
+                            ))}
                         </select>
-                        <input className={selectClass} value={settings.aiEngine.llmModel || ''} placeholder="Custom model ID" aria-label="Custom agent model ID" onChange={(event) => updateSettings({ aiEngine: { llmModel: event.target.value } })} />
-                        <span className="max-w-[260px] text-right text-xs es-general-secondary-text">BYOK uses provider-native tools and streaming when supported. Custom IDs are sent only to the selected fixed provider endpoint.</span>
+                        <select
+                            className={selectClass}
+                            aria-label="Agent BYOK model"
+                            value={selectedLlmModel}
+                            onChange={(event) => updateSettings({ aiEngine: { llmModel: event.target.value } })}
+                        >
+                            {byokLlmModelOptions.map((option) => <option key={`byok-llm-model-${option.id}`} value={option.id}>{option.label}</option>)}
+                        </select>
+                        <input className={selectClass} value={settings.aiEngine.llmModel || ''} placeholder={`Any ${selectedLlmProvider} model ID`} aria-label="Custom agent model ID" onChange={(event) => updateSettings({ aiEngine: { llmModel: event.target.value } })} />
+                        <span className="max-w-[260px] text-right text-xs es-general-secondary-text">Choose a listed model or enter any model ID supported by {selectedLlmProvider}. The provider endpoint and authentication remain fixed.</span>
+                        {isByokMode && isWorkflowLocal ? (
+                            <button
+                                type="button"
+                                className="h-8 rounded-md border border-amber-500/40 px-2.5 text-xs font-medium text-amber-500 hover:bg-amber-500/10"
+                                onClick={() => void updateSettings({ processingModes: { aiActions: 'cloud' } })}
+                            >
+                                Use BYOK for chat
+                            </button>
+                        ) : null}
                     </div>
                 )}
             </SettingsRow>
@@ -191,7 +204,11 @@ export function AgentModelSettingsRows({ settings, proModelOptions, updateSettin
 export function SummaryModelSettingsRows({ settings, proModelOptions, updateSettings, byokProviderCatalog = {} }: SettingsModelRowsProps) {
     const byokSelectableProviders = resolveByokSelectableProviders(settings);
     const selectedSummaryProvider = resolveByokProvider(settings.aiEngine.summaryProvider, byokSelectableProviders);
-    const effectiveMode = settings.processingModes?.summaries === 'local'
+    const isWorkflowLocal = settings.processingModes?.summaries === 'local';
+    const isByokMode = settings.mode === 'byok';
+    const effectiveMode = isByokMode
+        ? 'byok'
+        : isWorkflowLocal
         ? 'local'
         : resolveCloudModelMode(settings, selectedSummaryProvider);
     const isProMode = effectiveMode === 'pro';
@@ -199,8 +216,7 @@ export function SummaryModelSettingsRows({ settings, proModelOptions, updateSett
     const localModelLabel = settings.model === 'gemma' ? 'Gemma' : 'Qwen';
     const selectClass = 'h-9 min-w-[260px] rounded-md border es-global-outline bg-transparent px-3 text-sm es-general-text disabled:opacity-60';
     const selectedSummaryModel = normalizeByokModel(selectedSummaryProvider, settings.aiEngine.summaryModel, byokProviderCatalog);
-    const byokSummaryModelChoices = getByokModelChoices(settings, byokProviderCatalog, selectedSummaryProvider, selectedSummaryModel);
-    const selectedByokSummaryChoice = getByokModelChoiceValue(selectedSummaryProvider, selectedSummaryModel);
+    const byokSummaryModelOptions = getByokModelOptionsWithSelected(selectedSummaryProvider, selectedSummaryModel, byokProviderCatalog);
     const effectiveProModelOptions = getEffectiveProModelOptions(settings, proModelOptions);
     const selectedProSummaryModel = normalizeProModel(settings.aiEngine.summaryModel, effectiveProModelOptions);
 
@@ -208,7 +224,9 @@ export function SummaryModelSettingsRows({ settings, proModelOptions, updateSett
         <>
             <SettingsRow
                 title="Summary model"
-                description={isLocalMode && settings.model !== 'gemma'
+                description={isByokMode && isWorkflowLocal
+                    ? 'Choose the BYOK model for recording summaries. Summaries are currently set to Local; switch them to Cloud to use this provider.'
+                    : isLocalMode && settings.model !== 'gemma'
                     ? 'Qwen runs on this Mac. First use downloads about 4 GB and can take several minutes.'
                     : 'Choose the model used to summarize recordings and long ask threads.'}
             >
@@ -236,16 +254,39 @@ export function SummaryModelSettingsRows({ settings, proModelOptions, updateSett
                     <div className="flex flex-col items-end gap-2">
                         <select
                             className={selectClass}
-                            value={selectedByokSummaryChoice}
+                            aria-label="Summary BYOK provider"
+                            value={selectedSummaryProvider}
                             onChange={(event) => {
-                                const choice = parseByokModelChoice(event.target.value, selectedSummaryProvider, selectedSummaryModel);
-                                return updateSettings({ aiEngine: { summaryProvider: choice.provider, summaryModel: choice.model } });
+                                const provider = event.target.value as ByokLlmProvider;
+                                const model = getDefaultByokModel(provider, byokProviderCatalog) || selectedSummaryModel;
+                                return updateSettings({ aiEngine: { summaryProvider: provider, summaryModel: model } });
                             }}
                         >
-                            {byokSummaryModelChoices.map((option) => <option key={`byok-summary-model-${option.id}`} value={getByokModelChoiceValue(selectedSummaryProvider, option.id)}>{option.label}</option>)}
+                            {byokSelectableProviders.map((provider) => (
+                                <option key={`byok-summary-provider-${provider.id}`} value={provider.id}>
+                                    {provider.label}{hasProviderKey(settings, provider.id) ? '' : ' (No key yet)'}
+                                </option>
+                            ))}
                         </select>
-                        <input className={selectClass} value={settings.aiEngine.summaryModel || ''} placeholder="Custom model ID" aria-label="Custom summary model ID" onChange={(event) => updateSettings({ aiEngine: { summaryModel: event.target.value } })} />
-                        <span className="max-w-[260px] text-right text-xs es-general-secondary-text">Agent and summary model selections are independent.</span>
+                        <select
+                            className={selectClass}
+                            aria-label="Summary BYOK model"
+                            value={selectedSummaryModel}
+                            onChange={(event) => updateSettings({ aiEngine: { summaryModel: event.target.value } })}
+                        >
+                            {byokSummaryModelOptions.map((option) => <option key={`byok-summary-model-${option.id}`} value={option.id}>{option.label}</option>)}
+                        </select>
+                        <input className={selectClass} value={settings.aiEngine.summaryModel || ''} placeholder={`Any ${selectedSummaryProvider} model ID`} aria-label="Custom summary model ID" onChange={(event) => updateSettings({ aiEngine: { summaryModel: event.target.value } })} />
+                        <span className="max-w-[260px] text-right text-xs es-general-secondary-text">Choose a listed model or enter any model ID supported by {selectedSummaryProvider}. Agent and summary model selections are independent.</span>
+                        {isByokMode && isWorkflowLocal ? (
+                            <button
+                                type="button"
+                                className="h-8 rounded-md border border-amber-500/40 px-2.5 text-xs font-medium text-amber-500 hover:bg-amber-500/10"
+                                onClick={() => void updateSettings({ processingModes: { summaries: 'cloud' } })}
+                            >
+                                Use BYOK for summaries
+                            </button>
+                        ) : null}
                     </div>
                 )}
             </SettingsRow>

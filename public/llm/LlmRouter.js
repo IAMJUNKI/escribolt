@@ -3,7 +3,9 @@ const HttpLlmAdapter = require('./adapters/HttpLlmAdapter');
 const BackendProxyLlmAdapter = require('./adapters/BackendProxyLlmAdapter');
 const {
   BYOK_LLM_PROVIDERS,
+  isCustomProviderId,
   normalizeModelId,
+  normalizeCustomProviderDefinition,
   normalizeProviderId,
 } = require('./providerRegistry');
 
@@ -13,13 +15,23 @@ const BYOK_PROVIDERS = BYOK_LLM_PROVIDERS;
 function hasByokKey(aiEngine = {}, provider = '') {
   const keyMeta = aiEngine.apiKeys && typeof aiEngine.apiKeys === 'object' ? aiEngine.apiKeys : {};
   const normalizedProvider = normalizeProviderId(provider);
-  const entry = keyMeta && typeof keyMeta[normalizedProvider] === 'object' ? keyMeta[normalizedProvider] : null;
+  const entry = isCustomProviderId(normalizedProvider)
+    ? keyMeta.custom && typeof keyMeta.custom[normalizedProvider] === 'object' ? keyMeta.custom[normalizedProvider] : null
+    : keyMeta && typeof keyMeta[normalizedProvider] === 'object' ? keyMeta[normalizedProvider] : null;
   return !!(entry && entry.present === true);
 }
 
-function normalizeByokProvider(_aiEngine = {}, provider = '') {
+function getCustomProvider(aiEngine = {}, provider = '') {
   const normalized = normalizeProviderId(provider);
-  return BYOK_PROVIDERS.includes(normalized) ? normalized : 'openai';
+  const entry = Array.isArray(aiEngine.customProviders)
+    ? aiEngine.customProviders.find((candidate) => String(candidate && candidate.id || '').trim().toLowerCase() === normalized)
+    : null;
+  return entry ? normalizeCustomProviderDefinition(entry) : null;
+}
+
+function normalizeByokProvider(aiEngine = {}, provider = '') {
+  const normalized = normalizeProviderId(provider);
+  return BYOK_PROVIDERS.includes(normalized) || getCustomProvider(aiEngine, normalized) ? normalized : 'openai';
 }
 
 function normalizeByokModel(provider = 'openai', model = '') {
@@ -119,14 +131,15 @@ class LlmRouter {
       summaryIntent ? aiEngine.summaryModel : aiEngine.llmModel
     );
     const adapter = this.byokAdapters[provider];
+    const resolvedAdapter = adapter || this.getAdapterForRoute({ provider, adapterId: `http-llm-${provider}` });
 
     return {
       intent,
       mode: 'byok',
       provider,
       model,
-      adapterId: adapter.id,
-      transport: adapter.transport,
+      adapterId: resolvedAdapter.id,
+      transport: resolvedAdapter.transport,
       auth: {
         type: 'byok',
         keyField: `aiEngine.apiKeys.${provider}`,
@@ -157,6 +170,11 @@ class LlmRouter {
     }
     if (route.provider === 'gemini') {
       return this.byokAdapters.gemini;
+    }
+    if (isCustomProviderId(route.provider)) {
+      const customProvider = getCustomProvider(this.getSettings ? (this.getSettings().aiEngine || {}) : {}, route.provider);
+      if (!customProvider) throw new Error(`Unknown custom BYOK provider: ${route.provider}`);
+      return new HttpLlmAdapter(route.provider, customProvider);
     }
     return this.byokAdapters.openai;
   }
