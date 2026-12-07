@@ -48,7 +48,7 @@ class BackendProxyLlmAdapter extends BaseLlmAdapter {
     return token;
   }
 
-  _buildStructuredBody({ prompt, selectedText, transcript, question, selectedContext, notes, recordings, pastChats, spaceSearchResults, chatHistory, provider, model, modelAlias, actionType, maxTokens, summaryLanguage }) {
+  _buildStructuredBody({ prompt, selectedText, transcript, question, selectedContext, notes, recordings, pastChats, spaceSearchResults, chatHistory, provider, model, modelAlias, actionType, maxTokens, summaryLanguage, summaryStyle, summaryInstructions }) {
     const body = {
       actionType,
       provider,
@@ -72,6 +72,12 @@ class BackendProxyLlmAdapter extends BaseLlmAdapter {
     }
     if (typeof summaryLanguage === 'string') {
       body.summaryLanguage = summaryLanguage;
+    }
+    if (typeof summaryStyle === 'string') {
+      body.summaryStyle = summaryStyle;
+    }
+    if (typeof summaryInstructions === 'string' && summaryInstructions) {
+      body.summaryInstructions = summaryInstructions;
     }
     if (Array.isArray(notes)) {
       body.notes = notes;
@@ -99,7 +105,7 @@ class BackendProxyLlmAdapter extends BaseLlmAdapter {
    * @param {object} options - { prompt, selectedText, jwt, provider, model, serverUrl }
    * @returns {{ text: string, usage: object }}
    */
-  async execute({ prompt, selectedText, transcript, question, selectedContext, notes, recordings, pastChats, spaceSearchResults, chatHistory, jwt, provider = null, model, modelAlias = null, serverUrl, aiActionType = 'unknown', actionType = null, maxTokens, deviceIdHash, summaryLanguage }) {
+  async execute({ prompt, selectedText, transcript, question, selectedContext, notes, recordings, pastChats, spaceSearchResults, chatHistory, jwt, provider = null, model, modelAlias = null, serverUrl, aiActionType = 'unknown', actionType = null, maxTokens, deviceIdHash, summaryLanguage, summaryStyle, summaryInstructions }) {
     const baseUrl = serverUrl || this.serverUrl;
     const resolvedProvider = provider || this.proProviderId;
     const resolvedModelAlias = modelAlias || model || null;
@@ -151,6 +157,8 @@ class BackendProxyLlmAdapter extends BaseLlmAdapter {
         actionType: resolvedActionType,
         maxTokens,
         summaryLanguage,
+        summaryStyle,
+        summaryInstructions,
       })),
     });
 
@@ -173,7 +181,7 @@ class BackendProxyLlmAdapter extends BaseLlmAdapter {
    * @param {function} onChunk - callback(text)
    * @returns {Promise<{ usage: object }>}
    */
-  async executeStream({ prompt, selectedText, transcript, question, selectedContext, notes, recordings, pastChats, spaceSearchResults, chatHistory, jwt, provider = null, model, modelAlias = null, serverUrl, aiActionType = 'unknown', actionType = null, maxTokens, deviceIdHash, summaryLanguage }, onChunk) {
+  async executeStream({ prompt, selectedText, transcript, question, selectedContext, notes, recordings, pastChats, spaceSearchResults, chatHistory, jwt, provider = null, model, modelAlias = null, serverUrl, aiActionType = 'unknown', actionType = null, maxTokens, deviceIdHash, summaryLanguage, summaryStyle, summaryInstructions }, onChunk) {
     const baseUrl = serverUrl || this.serverUrl;
     const resolvedProvider = provider || this.proProviderId;
     const resolvedModelAlias = modelAlias || model || null;
@@ -225,6 +233,8 @@ class BackendProxyLlmAdapter extends BaseLlmAdapter {
         actionType: resolvedActionType,
         maxTokens,
         summaryLanguage,
+        summaryStyle,
+        summaryInstructions,
       })),
     });
 

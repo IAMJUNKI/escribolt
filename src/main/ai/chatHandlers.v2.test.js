@@ -16,7 +16,7 @@ function createIpcMain() {
   };
 }
 
-function createStreamingHttp(lines, { waitForDestroy = false } = {}) {
+function createStreamingHttp(lines, { waitForDestroy = false, statusCode = 200, body = null } = {}) {
   const requests = [];
   return {
     requests,
@@ -27,9 +27,10 @@ function createStreamingHttp(lines, { waitForDestroy = false } = {}) {
         if (waitForDestroy) return;
         setImmediate(() => {
           const response = new EventEmitter();
+          response.statusCode = statusCode;
           response.setEncoding = () => {};
           onResponse(response);
-          response.emit('data', `${lines.join('\n')}\n`);
+          response.emit('data', body !== null ? body : `${lines.join('\n')}\n`);
           response.emit('end');
         });
       };
@@ -43,7 +44,7 @@ function createStreamingHttp(lines, { waitForDestroy = false } = {}) {
   };
 }
 
-function registerWithHttp(httpModule) {
+function registerWithHttp(httpModule, extra = {}) {
   const ipcMain = createIpcMain();
   registerChatStreamIpc({
     ipcMain,
@@ -59,6 +60,7 @@ function registerWithHttp(httpModule) {
     getBackendPort: () => 8000,
     backendHost: '127.0.0.1',
     httpModule,
+    ...extra,
   });
   return ipcMain;
 }
@@ -165,4 +167,91 @@ test('BYOK chat stays in Electron and never opens the Python chat endpoint', asy
   assert.equal(byokCalls[0].model, 'custom-grok-model');
   assert.equal(events.some((event) => event.type === 'delta' && event.text === 'private answer'), true);
   assert.equal(events.at(-1).type, 'completed');
+});
+
+async function runChat(ipcMain, requestId = 'r') {
+  const events = [];
+  const sender = { send: (_channel, payload) => events.push(payload), isDestroyed: () => false };
+  ipcMain.handlers.get('chat:v2:start')({ sender }, {
+    requestId, chatId: 'c', assistantMessageId: 'a', prompt: 'Question', clientMessages: [],
+  });
+  for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  return events;
+}
+
+test('an HTTP error from the backend fails the chat instead of saving an empty answer', async () => {
+  const ipcMain = registerWithHttp(createStreamingHttp([], { statusCode: 500, body: '{"detail":"model crashed"}' }));
+  const events = await runChat(ipcMain);
+  assert.equal(events.at(-1).type, 'failed');
+  assert.match(events.at(-1).message, /model crashed/);
+});
+
+test('a backend that rejects the app token asks for a restart', async () => {
+  const ipcMain = registerWithHttp(createStreamingHttp([], { statusCode: 401, body: '{"detail":"bad token"}' }));
+  const events = await runChat(ipcMain);
+  assert.equal(events.at(-1).type, 'failed');
+  assert.match(events.at(-1).message, /Restart Escribolt/);
+});
+
+test('a stream that ends with no text and no done event is a failure', async () => {
+  const ipcMain = registerWithHttp(createStreamingHttp(['data: {"event":"progress","step":"llm","message":"Thinking"}']));
+  const events = await runChat(ipcMain);
+  assert.equal(events.at(-1).type, 'failed');
+  assert.match(events.at(-1).message, /without an answer/);
+});
+
+test('a backend that stops responding times out', async () => {
+  const httpModule = createStreamingHttp([], { waitForDestroy: true });
+  const original = httpModule.request.bind(httpModule);
+  httpModule.request = (options, onResponse) => {
+    const request = original(options, onResponse);
+    request.setTimeout = (ms, onTimeout) => { request.timeoutMs = ms; setImmediate(onTimeout); };
+    request.destroy = (error) => { request.emit('error', error || new Error('destroyed')); };
+    return request;
+  };
+  const ipcMain = registerWithHttp(httpModule, { chatStreamIdleTimeoutMs: 5 });
+  const events = await runChat(ipcMain);
+  assert.equal(httpModule.requests[0].timeoutMs, 5);
+  assert.equal(events.at(-1).type, 'failed');
+  assert.match(events.at(-1).message, /stopped responding/);
+});
+
+test('stopping a BYOK chat aborts the provider request', async () => {
+  const ipcMain = createIpcMain();
+  let receivedSignal = null;
+  registerChatStreamIpc({
+    ipcMain,
+    userSettingsStore: { store: { mode: 'byok', aiEngine: { llmProvider: 'openai', llmModel: 'gpt-4o-mini' } } },
+    getNotesData: () => ({ notes: [], folders: [] }),
+    getRecordingsData: () => ({ recordings: [] }),
+    getChatsData: () => ({ chats: [] }),
+    getByokApiKey: () => 'secret',
+    readAuthJwtWithAutoRefresh: async () => '',
+    getDeviceIdHash: () => '',
+    llmRouter: {},
+    byokController: {
+      stream: (options) => new Promise((_resolve, reject) => {
+        receivedSignal = options.signal;
+        options.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        });
+      }),
+    },
+    ensureBackendReady: async () => {},
+    getBackendPort: () => 8000,
+    backendHost: '127.0.0.1',
+  });
+  const events = [];
+  const sender = { send: (_channel, payload) => events.push(payload), isDestroyed: () => false };
+  ipcMain.handlers.get('chat:v2:start')({ sender }, {
+    requestId: 'byok-stop', chatId: 'c', assistantMessageId: 'a', prompt: 'Question', clientMessages: [],
+  });
+  for (let i = 0; i < 3; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(receivedSignal, 'the provider call got an abort signal');
+  ipcMain.handlers.get('chat:v2:cancel')({}, { requestId: 'byok-stop' });
+  assert.equal(receivedSignal.aborted, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(events.at(-1).type, 'cancelled');
 });

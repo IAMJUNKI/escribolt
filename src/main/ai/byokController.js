@@ -95,7 +95,15 @@ function createByokController({ llmRouter, getByokApiKey, getSettings = () => ({
   }
 
   async function stream(options = {}, onEvent = () => {}) {
-    const { provider, model, messages, prompt, selectedText, tools = [], maxTokens = 2048, executeTool } = options;
+    const { provider, model, messages, prompt, selectedText, tools = [], maxTokens = 2048, executeTool, signal } = options;
+    // Stop means stop: no further provider calls or tool rounds on the user's key.
+    const throwIfAborted = () => {
+      if (signal && signal.aborted) {
+        const abortError = new Error('The chat was stopped.');
+        abortError.name = 'AbortError';
+        throw abortError;
+      }
+    };
     const { provider: normalizedProvider, apiKey } = requireApiKey(provider);
     const { adapter } = getAdapter(normalizedProvider);
     const normalizedTools = Array.isArray(tools) ? tools : [];
@@ -104,14 +112,16 @@ function createByokController({ llmRouter, getByokApiKey, getSettings = () => ({
     let toolCallsUsed = 0;
     let lastResult = { text: '', usage: {}, toolCalls: [] };
     for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration += 1) {
+      throwIfAborted();
       const events = [];
       let result;
       try {
-        result = await adapter.stream({ provider: normalizedProvider, model, messages: currentMessages, prompt, selectedText, apiKey, tools: toolsEnabled ? normalizedTools : [], maxTokens }, (event) => {
+        result = await adapter.stream({ provider: normalizedProvider, model, messages: currentMessages, prompt, selectedText, apiKey, tools: toolsEnabled ? normalizedTools : [], maxTokens, signal }, (event) => {
           events.push(event);
           if (event.type !== 'tool_call') onEvent(event);
         });
       } catch (error) {
+        throwIfAborted();
         if (toolsEnabled && isToolRejection(error)) {
           toolsEnabled = false;
           currentMessages = appendToolFallbackContext(currentMessages, normalizedTools);
@@ -131,6 +141,7 @@ function createByokController({ llmRouter, getByokApiKey, getSettings = () => ({
         { role: 'assistant', content: result.text || '', tool_calls: result.toolCalls },
       ];
       for (const toolCall of result.toolCalls) {
+        throwIfAborted();
         const output = await executeTool(toolCall);
         currentMessages.push({ role: 'tool', tool_call_id: toolCall.id, name: toolCall.name, content: JSON.stringify(output) });
       }
@@ -138,10 +149,11 @@ function createByokController({ llmRouter, getByokApiKey, getSettings = () => ({
     return lastResult;
   }
 
-  async function discoverModels(provider) {
+  async function discoverModels(provider, { refresh = false } = {}) {
     const normalizedProvider = assertProvider(provider);
     const cached = discoveryCache.get(normalizedProvider);
-    if (cached && cached.expiresAt > Date.now()) return { provider: normalizedProvider, models: cached.models, cached: true };
+    // refresh skips the cache so a just-saved key is actually checked against the provider.
+    if (!refresh && cached && cached.expiresAt > Date.now()) return { provider: normalizedProvider, models: cached.models, cached: true };
     const { apiKey } = requireApiKey(normalizedProvider);
     const { adapter } = getAdapter(normalizedProvider);
     try {

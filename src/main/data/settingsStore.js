@@ -20,14 +20,33 @@ const {
   normalizeLegacyFluxLanguageHints,
   normalizeLocalSttLanguageMode,
   normalizeNova3LanguageCode,
+  migrateSharedSpeechLanguage,
+  normalizeMeetingLanguageMode,
   normalizeSttKeyterms,
+  normalizeSttLanguageHints,
   normalizeSttStreamingProfile,
   resolveDefaultNova3Language,
   DEEPGRAM_BATCH_MODEL_NOVA3,
 } = require('../voice/sttConfig');
 const { toSlug } = require('../utils/format');
+const {
+  deriveDictionaryVocabulary,
+  normalizeSpeechDictionary,
+} = require('../voice/speechDictionary');
+
+// Meetings are always labelled; an old "off" choice becomes the default.
+const MEETING_SPEAKER_LABEL_MODES = ['me-them', 'speakers'];
+
+/** off: plain text · me-them: "You"/"Them" from the mic channel · speakers: You + Speaker 1, 2, 3 */
+function normalizeMeetingSpeakerLabels(value) {
+  return MEETING_SPEAKER_LABEL_MODES.includes(value) ? value : 'speakers';
+}
 
 const DEFAULT_RECORDING_SUMMARY_LANGUAGE = 'en';
+const RECORDING_SUMMARY_STYLES = ['concise', 'standard', 'detailed'];
+const DEFAULT_RECORDING_SUMMARY_STYLE = 'standard';
+const RECORDING_SUMMARY_INSTRUCTIONS_MAX_CHARS = 500;
+const SPEECH_SETTINGS_VERSION = 2;
 const SHORTCUT_DEFAULTS = {
   dictationHoldPreset: 'fn_hold',
   dictationHandsFreePreset: 'fn_space_toggle',
@@ -63,11 +82,11 @@ const QUICK_NOTE_SHORTCUT_PRESETS = [
 ];
 
 const RECORD_MODE_SHORTCUT_PRESETS = [
-  { id: 'ctrl_r', label: 'Control+R', description: 'Toggle record mode capture.' },
+  { id: 'ctrl_r', label: 'Control+R', description: 'Start or stop a meeting recording.' },
   { id: 'fn_r_toggle', label: 'Fn/Globe + R', description: 'Press Fn/Globe + R to start record mode, and press Fn to stop.' },
-  { id: 'cmd_ctrl_r', label: 'Command+Control+R', description: 'Toggle record mode capture.' },
-  { id: 'cmd_shift_r', label: 'Command+Shift+R', description: 'Toggle record mode capture.' },
-  { id: 'opt_cmd_r', label: 'Option+Command+R', description: 'Toggle record mode capture.' },
+  { id: 'cmd_ctrl_r', label: 'Command+Control+R', description: 'Start or stop a meeting recording.' },
+  { id: 'cmd_shift_r', label: 'Command+Shift+R', description: 'Start or stop a meeting recording.' },
+  { id: 'opt_cmd_r', label: 'Option+Command+R', description: 'Start or stop a meeting recording.' },
 ];
 
 const DICTATION_HANDS_FREE_PRESET_TO_ACCELERATOR = {
@@ -139,6 +158,7 @@ function createDefaultSettings({
     quickNotePopupEnabled: true,
     meetingPromptEnabled: false,
     meetingPromptConsentGranted: false,
+    recordingConsentGranted: false,
     stickyNoteDefaultPlacement: 'top-right',
     stickyNoteDefaultColorId: 'yellow',
     aiEngine: {
@@ -156,11 +176,19 @@ function createDefaultSettings({
       sttKeyterms: [],
       sttFluxKeyterms: [],
       sttFluxLanguageHints: [],
+      sttLanguageHints: [],
+      meetingLanguageMode: 'shared',
+      sttDictionary: [],
       customProviders: [],
       apiKeys: createEmptyByokKeyMeta(),
     },
     recordingCaptureMode: 'system-only',
+    // Live meeting transcripts stream to the cloud and count meeting hours twice.
+    meetingLiveTranscript: false,
+    meetingSpeakerLabels: 'speakers',
     recordingSummaryLanguage: DEFAULT_RECORDING_SUMMARY_LANGUAGE,
+    recordingSummaryStyle: DEFAULT_RECORDING_SUMMARY_STYLE,
+    recordingSummaryInstructions: '',
     processingModes: { ...PROCESSING_MODE_DEFAULTS },
     layout: {
       sidebarCollapsed: false,
@@ -176,7 +204,7 @@ function createDefaultSettings({
     syncSettings: {
       autoSyncEnabled: true,
       intervalMs: defaultSyncIntervalMs,
-      strictPrivacyMode: false,
+      strictPrivacyMode: true,
     },
     shortcuts: { ...SHORTCUT_DEFAULTS },
   };
@@ -227,6 +255,10 @@ function createUserSettingsSchema({
     meetingPromptConsentGranted: {
       type: 'boolean',
       default: defaultSettings.meetingPromptConsentGranted,
+    },
+    recordingConsentGranted: {
+      type: 'boolean',
+      default: defaultSettings.recordingConsentGranted,
     },
     stickyNoteDefaultPlacement: {
       type: 'string',
@@ -302,6 +334,21 @@ function createUserSettingsSchema({
           type: 'array',
           default: defaultSettings.aiEngine.sttFluxLanguageHints,
         },
+        sttLanguageHints: {
+          type: 'array',
+          default: defaultSettings.aiEngine.sttLanguageHints,
+        },
+        meetingLanguageMode: {
+          type: 'string',
+          default: defaultSettings.aiEngine.meetingLanguageMode,
+        },
+        sttDictionary: {
+          type: 'array',
+          default: defaultSettings.aiEngine.sttDictionary,
+        },
+        sttSpeechSettingsVersion: {
+          type: 'number',
+        },
         customProviders: {
           type: 'array',
           default: defaultSettings.aiEngine.customProviders,
@@ -326,10 +373,28 @@ function createUserSettingsSchema({
       enum: ['system-only', 'all-audio'],
       default: defaultSettings.recordingCaptureMode,
     },
+    meetingLiveTranscript: {
+      type: 'boolean',
+      default: defaultSettings.meetingLiveTranscript,
+    },
+    meetingSpeakerLabels: {
+      type: 'string',
+      enum: MEETING_SPEAKER_LABEL_MODES,
+      default: defaultSettings.meetingSpeakerLabels,
+    },
     recordingSummaryLanguage: {
       type: 'string',
       enum: RECORDING_SUMMARY_LANGUAGE_OPTIONS.map((entry) => entry.code),
       default: defaultSettings.recordingSummaryLanguage,
+    },
+    recordingSummaryStyle: {
+      type: 'string',
+      enum: RECORDING_SUMMARY_STYLES,
+      default: defaultSettings.recordingSummaryStyle,
+    },
+    recordingSummaryInstructions: {
+      type: 'string',
+      default: defaultSettings.recordingSummaryInstructions,
     },
     processingModes: {
       type: 'object',
@@ -461,6 +526,18 @@ function normalizeRecordingSummaryLanguageCode(rawCode) {
     : DEFAULT_RECORDING_SUMMARY_LANGUAGE;
 }
 
+function normalizeRecordingSummaryStyle(rawStyle) {
+  const normalized = String(rawStyle || '').trim().toLowerCase();
+  return RECORDING_SUMMARY_STYLES.includes(normalized) ? normalized : DEFAULT_RECORDING_SUMMARY_STYLE;
+}
+
+function normalizeRecordingSummaryInstructions(rawInstructions) {
+  return String(rawInstructions || '')
+    .replace(/\r\n?/g, '\n')
+    .trim()
+    .slice(0, RECORDING_SUMMARY_INSTRUCTIONS_MAX_CHARS);
+}
+
 function resolveRecordingSummaryLanguage(rawCode) {
   const code = normalizeRecordingSummaryLanguageCode(rawCode);
   const entry = RECORDING_SUMMARY_LANGUAGE_BY_CODE.get(code);
@@ -518,13 +595,98 @@ function buildProcessingModePatch(rawModes = {}, previousModes = PROCESSING_MODE
   return next;
 }
 
-function normalizeAiEngineRoutingSettings(aiEngine = {}, mode = 'local', keyMeta = {}, defaultNova3Language = 'en') {
+/**
+ * Nova-3 multilingual language hints. Older builds stored Flux-era hints in
+ * `sttFluxLanguageHints`; carry them over until the user picks new ones.
+ */
+function resolveSttLanguageHintsSetting(aiEngine = {}) {
+  if (Array.isArray(aiEngine.sttLanguageHints)) {
+    return normalizeSttLanguageHints(aiEngine.sttLanguageHints);
+  }
+  return normalizeSttLanguageHints(aiEngine.sttFluxLanguageHints);
+}
+
+// PRO and "your own keys" share llmProvider/llmModel/summaryProvider/summaryModel (and sttProvider).
+// Entering PRO overwrites them, so the own-key choices are kept in `byokSelection` and the PRO
+// models in `proSelection`, and swapped back whenever the mode crosses between PRO and the others.
+const BYOK_SELECTION_FIELDS = ['llmProvider', 'llmModel', 'summaryProvider', 'summaryModel', 'sttProvider', 'sttModel', 'sttTranscriptionMode'];
+
+function pickStringFields(source, fields) {
+  const picked = {};
+  if (!source || typeof source !== 'object') return picked;
+  for (const field of fields) {
+    if (typeof source[field] === 'string' && source[field]) picked[field] = source[field];
+  }
+  return picked;
+}
+
+function applyAiEngineModeSelection(aiEngine = {}, mode = 'local') {
+  const engine = { ...(aiEngine || {}) };
+  const isProEngine = engine.llmProvider === PRO_LLM_PROVIDER_ID;
+  if (mode === 'pro') {
+    if (!isProEngine) {
+      engine.byokSelection = pickStringFields(engine, BYOK_SELECTION_FIELDS);
+      const proSelection = engine.proSelection || {};
+      engine.llmModel = proSelection.llmModel || '';
+      engine.summaryModel = proSelection.summaryModel || '';
+    }
+    engine.sttProvider = 'deepgram';
+    engine.llmProvider = PRO_LLM_PROVIDER_ID;
+    engine.summaryProvider = PRO_LLM_PROVIDER_ID;
+    engine.llmModel = normalizeProLlmModelAlias(engine.llmModel);
+    engine.summaryModel = normalizeProLlmModelAlias(engine.summaryModel);
+    return engine;
+  }
+  if (isProEngine) {
+    engine.proSelection = pickStringFields(engine, ['llmModel', 'summaryModel']);
+    const restored = pickStringFields(engine.byokSelection, BYOK_SELECTION_FIELDS);
+    // Without a remembered choice, drop the PRO aliases so each provider falls back to its default model.
+    if (!restored.llmModel) engine.llmModel = '';
+    if (!restored.summaryModel) engine.summaryModel = '';
+    Object.assign(engine, restored);
+  }
+  return engine;
+}
+
+/**
+ * Older builds offered "Local" as a mode next to PRO and BYOK, and a workflow set to Cloud in that
+ * mode still used Escribolt PRO (or a saved speech key). 'local' now means "no cloud provider", so
+ * keep what those workflows actually did: signed in -> PRO, own keys saved -> BYOK, otherwise
+ * move them to On this Mac. Returns true when settings changed.
+ */
+function migrateLocalModeCloudWorkflows(settings, { isSignedIn = false } = {}) {
+  if (!settings || settings.mode !== 'local') return false;
+  const modes = normalizeProcessingModes(settings.processingModes, 'local');
+  const cloudFeatures = PROCESSING_MODE_KEYS.filter((key) => modes[key] === 'cloud');
+  if (!cloudFeatures.length) return false;
+  const keyMeta = normalizeByokMetaMap(settings.aiEngine && settings.aiEngine.apiKeys);
+  const hasOwnKey = Object.entries(keyMeta).some(([provider, meta]) => (
+    provider === 'custom'
+      ? Object.values(meta || {}).some((entry) => entry && entry.present === true)
+      : meta && meta.present === true
+  ));
+  if (isSignedIn) {
+    settings.mode = 'pro';
+  } else if (hasOwnKey) {
+    settings.mode = 'byok';
+  } else {
+    settings.processingModes = { ...modes };
+    cloudFeatures.forEach((key) => { settings.processingModes[key] = 'local'; });
+    return true;
+  }
+  settings.aiEngine = applyAiEngineModeSelection(settings.aiEngine, settings.mode);
+  return true;
+}
+
+function normalizeAiEngineRoutingSettings(rawAiEngine = {}, mode = 'local', keyMeta = {}, defaultNova3Language = 'en') {
+  const aiEngine = applyAiEngineModeSelection(rawAiEngine, mode === 'pro' ? 'pro' : mode);
   const customProviders = normalizeCustomProviders(aiEngine.customProviders);
   const normalizedKeyMeta = normalizeByokMetaMap(keyMeta);
   const normalizedMode = mode === 'pro' ? 'pro' : mode === 'byok' ? 'byok' : 'local';
   const sttKeyterms = normalizeSttKeyterms(aiEngine.sttKeyterms, aiEngine.sttFluxKeyterms);
   const sttFluxKeyterms = normalizeSttKeyterms(aiEngine.sttFluxKeyterms);
   const sttFluxLanguageHints = normalizeLegacyFluxLanguageHints(aiEngine.sttFluxLanguageHints);
+  const sttLanguageHints = resolveSttLanguageHintsSetting(aiEngine);
   const sttStreamingProfile = normalizeSttStreamingProfile(aiEngine.sttStreamingProfile);
   const fallbackNova3Language = resolveDefaultNova3Language(defaultNova3Language);
   const sttNova3Language = normalizeNova3LanguageCode(aiEngine.sttNova3Language) || fallbackNova3Language;
@@ -540,6 +702,7 @@ function normalizeAiEngineRoutingSettings(aiEngine = {}, mode = 'local', keyMeta
       sttKeyterms,
       sttFluxKeyterms,
       sttFluxLanguageHints,
+      sttLanguageHints,
       sttStreamingProfile,
       sttNova3Language,
       sttModel,
@@ -562,6 +725,7 @@ function normalizeAiEngineRoutingSettings(aiEngine = {}, mode = 'local', keyMeta
     sttKeyterms,
     sttFluxKeyterms,
     sttFluxLanguageHints,
+    sttLanguageHints,
     sttStreamingProfile,
     sttNova3Language,
     sttModel,
@@ -682,6 +846,8 @@ function buildUiSettingsSnapshot({
     launchAtLogin: settings.launchAtLogin,
     quickNotePopupEnabled: settings.quickNotePopupEnabled !== false,
     meetingPromptEnabled: settings.meetingPromptEnabled === true && settings.meetingPromptConsentGranted === true,
+    meetingPromptConsentGranted: settings.meetingPromptConsentGranted === true,
+    recordingConsentGranted: settings.recordingConsentGranted === true,
     stickyNoteDefaultPlacement: stickyPlacementSet.has(settings.stickyNoteDefaultPlacement)
       ? settings.stickyNoteDefaultPlacement
       : defaultSettings.stickyNoteDefaultPlacement,
@@ -694,7 +860,11 @@ function buildUiSettingsSnapshot({
       apiKeys: byokMeta,
     },
     recordingCaptureMode: settings.recordingCaptureMode,
+    meetingLiveTranscript: settings.meetingLiveTranscript === true,
+    meetingSpeakerLabels: normalizeMeetingSpeakerLabels(settings.meetingSpeakerLabels),
     recordingSummaryLanguage: normalizeRecordingSummaryLanguageCode(settings.recordingSummaryLanguage),
+    recordingSummaryStyle: normalizeRecordingSummaryStyle(settings.recordingSummaryStyle),
+    recordingSummaryInstructions: normalizeRecordingSummaryInstructions(settings.recordingSummaryInstructions),
     processingModes: normalizeProcessingModes(settings.processingModes, 'local'),
     layout: settings.layout || defaultSettings.layout,
     syncSettings: settings.syncSettings,
@@ -748,7 +918,11 @@ function mergeSettings(existing, {
   if (!['system-only', 'all-audio'].includes(merged.recordingCaptureMode)) {
     merged.recordingCaptureMode = defaultSettings.recordingCaptureMode;
   }
+  merged.meetingLiveTranscript = merged.meetingLiveTranscript === true;
+  merged.meetingSpeakerLabels = normalizeMeetingSpeakerLabels(merged.meetingSpeakerLabels);
   merged.recordingSummaryLanguage = normalizeRecordingSummaryLanguageCode(merged.recordingSummaryLanguage);
+  merged.recordingSummaryStyle = normalizeRecordingSummaryStyle(merged.recordingSummaryStyle);
+  merged.recordingSummaryInstructions = normalizeRecordingSummaryInstructions(merged.recordingSummaryInstructions);
   if (!['local', 'byok', 'pro'].includes(merged.mode)) {
     merged.mode = 'local';
   }
@@ -777,6 +951,9 @@ function mergeSettings(existing, {
   }
   if (typeof merged.meetingPromptConsentGranted !== 'boolean') {
     merged.meetingPromptConsentGranted = defaultSettings.meetingPromptConsentGranted;
+  }
+  if (typeof merged.recordingConsentGranted !== 'boolean') {
+    merged.recordingConsentGranted = defaultSettings.recordingConsentGranted;
   }
   if (!stickyNoteDefaultPlacementSet.has(merged.stickyNoteDefaultPlacement)) {
     merged.stickyNoteDefaultPlacement = defaultSettings.stickyNoteDefaultPlacement;
@@ -829,6 +1006,14 @@ function mergeSettings(existing, {
   if (!['streaming', 'prerecorded'].includes(merged.aiEngine.sttTranscriptionMode)) {
     merged.aiEngine.sttTranscriptionMode = defaultSettings.aiEngine.sttTranscriptionMode;
   }
+  // One shared language setting now drives cloud and on-device speech. Older
+  // builds had a separate on-device language; carry it over once.
+  const existingAiEngine = (existing || {}).aiEngine || {};
+  if (Number(existingAiEngine.sttSpeechSettingsVersion) !== SPEECH_SETTINGS_VERSION) {
+    merged.aiEngine = migrateSharedSpeechLanguage(merged.aiEngine);
+  }
+  merged.aiEngine.sttSpeechSettingsVersion = SPEECH_SETTINGS_VERSION;
+  merged.aiEngine.meetingLanguageMode = normalizeMeetingLanguageMode(merged.aiEngine.meetingLanguageMode);
   merged.aiEngine.sttStreamingProfile = normalizeSttStreamingProfile(merged.aiEngine.sttStreamingProfile);
   merged.aiEngine.sttNova3Language = normalizeNova3LanguageCode(merged.aiEngine.sttNova3Language) || resolveDefaultNova3Language();
   merged.aiEngine.localSttLanguageMode = normalizeLocalSttLanguageMode(merged.aiEngine.localSttLanguageMode);
@@ -836,6 +1021,15 @@ function mergeSettings(existing, {
   merged.aiEngine.sttKeyterms = normalizeSttKeyterms(merged.aiEngine.sttKeyterms, merged.aiEngine.sttFluxKeyterms);
   merged.aiEngine.sttFluxKeyterms = normalizeSttKeyterms(merged.aiEngine.sttFluxKeyterms);
   merged.aiEngine.sttFluxLanguageHints = normalizeLegacyFluxLanguageHints(merged.aiEngine.sttFluxLanguageHints);
+  merged.aiEngine.sttLanguageHints = resolveSttLanguageHintsSetting(merged.aiEngine);
+  // The dictionary is the source of truth for vocabulary. Older builds only
+  // had a plain key-term list (plus a Flux-era list); migrate both once.
+  merged.aiEngine.sttDictionary = normalizeSpeechDictionary(
+    existingAiEngine.sttDictionary,
+    merged.aiEngine.sttKeyterms
+  );
+  merged.aiEngine.sttKeyterms = deriveDictionaryVocabulary(merged.aiEngine.sttDictionary);
+  merged.aiEngine.sttFluxKeyterms = [];
 
   merged.aiEngine.apiKeys = normalizeByokMetaMap(merged.aiEngine.apiKeys);
   merged.aiEngine = normalizeAiEngineRoutingSettings(
@@ -861,6 +1055,20 @@ function mergeSettings(existing, {
   if (typeof merged.syncSettings.strictPrivacyMode !== 'boolean') {
     merged.syncSettings.strictPrivacyMode = defaultSettings.syncSettings.strictPrivacyMode;
   }
+  // Device-only storage (strictPrivacyMode) used to also keep a workflow set to Cloud on this Mac
+  // unless it had a per-workflow opt-in. Storage and processing are now independent, so once, keep
+  // what actually ran: such a workflow becomes On this Mac. Then the opt-ins are dropped for good.
+  const legacyOptIns = merged.syncSettings.cloudProcessingOptIns;
+  if (legacyOptIns && typeof legacyOptIns === 'object') {
+    if (merged.syncSettings.strictPrivacyMode === true) {
+      for (const feature of PROCESSING_MODE_KEYS) {
+        if (merged.processingModes[feature] === 'cloud' && legacyOptIns[feature] !== true) {
+          merged.processingModes[feature] = 'local';
+        }
+      }
+    }
+  }
+  delete merged.syncSettings.cloudProcessingOptIns;
   merged.shortcuts = normalizeShortcutSettings(merged.shortcuts);
   return merged;
 }
@@ -1035,6 +1243,8 @@ function isStrictPrivacyModeEnabled(settings = {}) {
 }
 
 module.exports = {
+  MEETING_SPEAKER_LABEL_MODES,
+  normalizeMeetingSpeakerLabels,
   DICTATION_HANDS_FREE_PRESET_TO_ACCELERATOR,
   DICTATION_HANDS_FREE_SHORTCUT_PRESETS,
   DICTATION_HOLD_SHORTCUT_PRESETS,
@@ -1058,11 +1268,17 @@ module.exports = {
   isStrictPrivacyModeEnabled,
   loadUserSettings,
   mergeSettings,
+  applyAiEngineModeSelection,
+  migrateLocalModeCloudWorkflows,
   normalizeAiEngineRoutingSettings,
   normalizePinnedSidebarItems,
   normalizeProcessingModes,
   normalizeProLlmModelAlias,
   normalizeRecordingSummaryLanguageCode,
+  normalizeRecordingSummaryInstructions,
+  normalizeRecordingSummaryStyle,
+  RECORDING_SUMMARY_INSTRUCTIONS_MAX_CHARS,
+  RECORDING_SUMMARY_STYLES,
   normalizeShortcutSettings,
   normalizeThemePreference,
   resolveEffectiveTheme,

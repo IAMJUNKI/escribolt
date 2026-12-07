@@ -122,6 +122,59 @@ function parseHelperJsonLine(text = '') {
   return null;
 }
 
+function extractHelperErrorMessage(stderrText = '') {
+  const lines = String(stderrText || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    try {
+      const payload = JSON.parse(line);
+      if (payload && payload.status === 'error' && typeof payload.message === 'string' && payload.message.trim()) {
+        return payload.message.trim();
+      }
+    } catch (_error) {
+      // Not a JSON status line.
+    }
+  }
+  return '';
+}
+
+const SCREEN_CAPTURE_PERMISSION_PATTERN = /declined TCC|not authorized|TCC|permission/i;
+
+const SYSTEM_AUDIO_PERMISSION_DENIED = 'SYSTEM_AUDIO_PERMISSION_DENIED';
+
+// Exit codes come from native/macos-loopback-helper/Sources/main.swift:
+// 1 = macOS older than 13, 2 = ScreenCaptureKit failed to start, 64 = bad arguments.
+// Returns { message, code }; `code` lets the renderer attach an "Open Settings" action.
+function describeNativeHelperStartFailure({ code, signal, stderrText = '' } = {}) {
+  const helperMessage = extractHelperErrorMessage(stderrText);
+  const exitSuffix = `(code=${code}, signal=${signal || 'none'})`;
+
+  if (code === 2 && SCREEN_CAPTURE_PERMISSION_PATTERN.test(helperMessage)) {
+    return {
+      code: SYSTEM_AUDIO_PERMISSION_DENIED,
+      message: 'Escribolt needs permission to capture system audio.',
+    };
+  }
+  if (code === 1) {
+    return { code: '', message: helperMessage || 'System audio capture requires macOS 13 or newer.' };
+  }
+  if (helperMessage) {
+    return { code: '', message: `System audio capture failed to start: ${helperMessage} ${exitSuffix}` };
+  }
+  return { code: '', message: `Native helper exited before capture started ${exitSuffix}` };
+}
+
+function createNativeHelperStartError(details) {
+  const { code, message } = describeNativeHelperStartFailure(details);
+  const error = new Error(message);
+  if (code) {
+    error.code = code;
+  }
+  return error;
+}
+
 async function runNativeMacSystemAudioPermissionPreflight({
   timeoutMs = 5000,
   platform = process.platform,
@@ -348,6 +401,8 @@ async function createNativeRecordModeSession(options = {}, {
   deleteFileIfExists,
   resolveHelperPath = resolveNativeMacLoopbackHelperPath,
   logger = console,
+  startupGraceMs = 700,
+  permissionPromptTimeoutMs = 125000,
 } = {}) {
   if (platform !== 'darwin') {
     throw new Error('Native ScreenCaptureKit helper is only supported on macOS.');
@@ -362,6 +417,7 @@ async function createNativeRecordModeSession(options = {}, {
   const captureMic = options && Object.prototype.hasOwnProperty.call(options, 'captureMic')
     ? !!options.captureMic
     : true;
+  const recordingConsentAt = Number(options && options.recordingConsentAt || 0) || null;
   const rawSystemInputPath = path.join(tempDir, `escribolt-record-${sessionId}-native-system.m4a`);
   const rawMicInputPath = captureMic ? path.join(tempDir, `escribolt-record-${sessionId}-native-mic.m4a`) : '';
   const processedSystemWavPath = path.join(tempDir, `escribolt-record-${sessionId}-system-processed.wav`);
@@ -380,9 +436,14 @@ async function createNativeRecordModeSession(options = {}, {
   if (captureMic && rawMicInputPath) {
     helperArguments.push('--output-mic', rawMicInputPath);
   }
+  // Live transcripts: the helper also streams 16 kHz PCM of each source on fd 3.
+  const livePcm = !!(options && options.livePcm);
+  if (livePcm) {
+    helperArguments.push('--live-pcm');
+  }
 
   const helperProcess = spawn(helperPath, helperArguments, {
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: livePcm ? ['ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
   });
 
   const session = {
@@ -395,6 +456,8 @@ async function createNativeRecordModeSession(options = {}, {
     processedSystemWavPath,
     processedMicWavPath,
     captureMicRequested: captureMic,
+    livePcmStream: livePcm && helperProcess.stdio ? (helperProcess.stdio[3] || null) : null,
+    recordingConsentAt,
     startedAt: Date.now(),
     chunkCount: 0,
     totalBytes: 0,
@@ -405,6 +468,7 @@ async function createNativeRecordModeSession(options = {}, {
     helperExitCode: null,
     helperExitSignal: null,
     helperStdoutBuffer: '',
+    helperStderrText: '',
     nativeStartup: null,
   };
 
@@ -426,7 +490,11 @@ async function createNativeRecordModeSession(options = {}, {
   });
 
   helperProcess.stderr.on('data', (chunk) => {
-    const line = String(chunk || '').trim();
+    const chunkText = String(chunk || '');
+    if (session.helperStderrText.length < 8192) {
+      session.helperStderrText += chunkText;
+    }
+    const line = chunkText.trim();
     if (line) {
       logger.error(`[record-mode][native-helper][stderr] ${line}`);
     }
@@ -454,13 +522,44 @@ async function createNativeRecordModeSession(options = {}, {
         }
       };
 
-      const startupTimer = setTimeout(() => {
+      const onStartupTimeout = () => {
         if (session.helperExited) {
-          finishReject(new Error(`Native helper exited early (code=${session.helperExitCode}, signal=${session.helperExitSignal || 'none'})`));
+          finishReject(createNativeHelperStartError({
+            code: session.helperExitCode,
+            signal: session.helperExitSignal,
+            stderrText: session.helperStderrText,
+          }));
           return;
         }
         finishResolve();
-      }, 700);
+      };
+      let startupTimer = setTimeout(onStartupTimeout, startupGraceMs);
+
+      // The helper prints "awaiting-permission" while the macOS "System Audio Recording Only"
+      // prompt is on screen, and "started" once capture is running. Wait for the user's answer
+      // instead of assuming the capture started after the short grace period.
+      let startupStdout = '';
+      const onStartupStdout = (chunk) => {
+        if (settled) {
+          helperProcess.stdout.off('data', onStartupStdout);
+          return;
+        }
+        startupStdout += String(chunk || '');
+        if (/"status"\s*:\s*"started"/.test(startupStdout)) {
+          clearTimeout(startupTimer);
+          helperProcess.stdout.off('data', onStartupStdout);
+          finishResolve();
+          return;
+        }
+        if (/"status"\s*:\s*"awaiting-permission"/.test(startupStdout)) {
+          clearTimeout(startupTimer);
+          startupTimer = setTimeout(() => {
+            finishReject(new Error('Timed out waiting for system audio permission.'));
+          }, permissionPromptTimeoutMs);
+          startupStdout = '';
+        }
+      };
+      helperProcess.stdout.on('data', onStartupStdout);
 
       helperProcess.once('error', (error) => {
         clearTimeout(startupTimer);
@@ -469,7 +568,17 @@ async function createNativeRecordModeSession(options = {}, {
 
       helperProcess.once('exit', () => {
         clearTimeout(startupTimer);
-        finishReject(new Error(`Native helper exited before capture started (code=${session.helperExitCode}, signal=${session.helperExitSignal || 'none'})`));
+        // stderr can still be draining when 'exit' fires; 'close' guarantees it is flushed.
+        const rejectWithHelperMessage = () => finishReject(createNativeHelperStartError({
+          code: session.helperExitCode,
+          signal: session.helperExitSignal,
+          stderrText: session.helperStderrText,
+        }));
+        const closeFallback = setTimeout(rejectWithHelperMessage, 250);
+        helperProcess.once('close', () => {
+          clearTimeout(closeFallback);
+          rejectWithHelperMessage();
+        });
       });
     });
   } catch (error) {
@@ -620,6 +729,8 @@ module.exports = {
   buildRecordModeRuntimeDiagnostics,
   createNativeMacAudioController,
   createNativeRecordModeSession,
+  describeNativeHelperStartFailure,
+  SYSTEM_AUDIO_PERMISSION_DENIED,
   getNativeMacSystemAudioPermissionStatus,
   getScreenCapturePermissionStatus,
   initializeDisplayMediaLoopbackHandler,

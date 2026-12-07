@@ -107,3 +107,70 @@ export function formatNova3LanguageBadgeCode(code: string): string {
     const baseCode = cleanCode.split('-')[0] || 'en';
     return baseCode.slice(0, 3).toUpperCase();
 }
+
+// Nova-3 `language=multi` coverage (55 languages). Used as optional
+// `language_hint` values to bias multilingual recognition.
+export const NOVA3_MULTILINGUAL_LANGUAGE_OPTIONS: Nova3LanguageOption[] = [
+    { code: 'af', label: 'Afrikaans' },
+    { code: 'ar', label: 'Arabic' },
+    { code: 'be', label: 'Belarusian' },
+    { code: 'bn', label: 'Bengali' },
+    { code: 'bs', label: 'Bosnian' },
+    { code: 'bg', label: 'Bulgarian' },
+    { code: 'ca', label: 'Catalan' },
+    { code: 'zh-HK', label: 'Chinese (Cantonese)' },
+    { code: 'zh', label: 'Chinese (Mandarin)' },
+    { code: 'hr', label: 'Croatian' },
+    { code: 'cs', label: 'Czech' },
+    { code: 'da', label: 'Danish' },
+    { code: 'nl', label: 'Dutch' },
+    { code: 'nl-BE', label: 'Flemish' },
+    { code: 'en', label: 'English' },
+    { code: 'et', label: 'Estonian' },
+    { code: 'fi', label: 'Finnish' },
+    { code: 'fr', label: 'French' },
+    { code: 'gl', label: 'Galician' },
+    { code: 'de', label: 'German' },
+    { code: 'el', label: 'Greek' },
+    { code: 'gu', label: 'Gujarati' },
+    { code: 'he', label: 'Hebrew' },
+    { code: 'hi', label: 'Hindi' },
+    { code: 'hu', label: 'Hungarian' },
+    { code: 'id', label: 'Indonesian' },
+    { code: 'it', label: 'Italian' },
+    { code: 'ja', label: 'Japanese' },
+    { code: 'kn', label: 'Kannada' },
+    { code: 'ko', label: 'Korean' },
+    { code: 'lv', label: 'Latvian' },
+    { code: 'lt', label: 'Lithuanian' },
+    { code: 'mk', label: 'Macedonian' },
+    { code: 'ms', label: 'Malay' },
+    { code: 'mr', label: 'Marathi' },
+    { code: 'no', label: 'Norwegian' },
+    { code: 'fa', label: 'Persian' },
+    { code: 'pl', label: 'Polish' },
+    { code: 'pt', label: 'Portuguese' },
+    { code: 'ro', label: 'Romanian' },
+    { code: 'ru', label: 'Russian' },
+    { code: 'sr', label: 'Serbian' },
+    { code: 'sk', label: 'Slovak' },
+    { code: 'sl', label: 'Slovenian' },
+    { code: 'es', label: 'Spanish' },
+    { code: 'sv', label: 'Swedish' },
+    { code: 'tl', label: 'Tagalog' },
+    { code: 'ta', label: 'Tamil' },
+    { code: 'te', label: 'Telugu' },
+    { code: 'th', label: 'Thai' },
+    { code: 'tr', label: 'Turkish' },
+    { code: 'uk', label: 'Ukrainian' },
+    { code: 'vi', label: 'Vietnamese' },
+    { code: 'xh', label: 'Xhosa' },
+    { code: 'zu', label: 'Zulu' },
+];
+
+export const MAX_STT_LANGUAGE_HINTS = 5;
+
+export function findNova3MultilingualLanguageLabel(code: string): string {
+    const match = NOVA3_MULTILINGUAL_LANGUAGE_OPTIONS.find((entry) => entry.code === code);
+    return match ? match.label : code;
+}

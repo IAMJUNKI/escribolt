@@ -476,6 +476,20 @@ function normalizeLinkHrefForOpen(href: string): string {
     return getSafeExternalUrl(href, { allowBareHostname: true });
 }
 
+/*
+ * TipTap's BubbleMenu sends the editor an "updateOptions" transaction whenever its
+ * `options` or `shouldShow` prop changes identity. This component re-renders on every
+ * transaction (onTransaction → setEditorVersion), so these props must stay the same
+ * object between renders, or the two feed each other in an endless loop.
+ */
+const BUBBLE_MENU_OPTIONS = { placement: 'top' as const };
+
+function isMathSelectionActive(editor: { isActive: (name: string) => boolean }): boolean {
+    return editor.isActive('mathInline') || editor.isActive('mathBlock');
+}
+
+const shouldShowMathBubbleMenu = ({ editor }: { editor: any }) => isMathSelectionActive(editor);
+
 /* ────────────────────────────────────────────────
  *  Component
  * ──────────────────────────────────────────────── */
@@ -511,6 +525,11 @@ export default function MarkdownEditor({
     const [selectionCommandOpen, setSelectionCommandOpen] = useState(false);
     const [selectionCommandPosition, setSelectionCommandPosition] = useState<{ top: number; bottom: number; left: number } | null>(null);
     const [selectionCommandTarget, setSelectionCommandTarget] = useState<SlashCommandTarget | null>(null);
+    // Stable between renders (see BUBBLE_MENU_OPTIONS); it changes only when one of the popovers opens or closes.
+    const shouldShowSelectionBubbleMenu = useCallback(({ editor }: { editor: any }) => {
+        if (isMathSelectionActive(editor)) return false;
+        return linkPopoverOpen || selectionCommandOpen || editor.state.selection.content().size > 0;
+    }, [linkPopoverOpen, selectionCommandOpen]);
     const editorShellRef = useRef<HTMLDivElement>(null);
     const draggedBlockRef = useRef<BlockNodeRange | null>(null);
     const [blockHandle, setBlockHandle] = useState<{ top: number; left: number; height: number; range: BlockNodeRange } | null>(null);
@@ -1328,8 +1347,8 @@ export default function MarkdownEditor({
             {editor && !readOnly && (
                 <BubbleMenu
                     editor={editor}
-                    options={{ placement: 'top' as any }}
-                    shouldShow={({ editor }: { editor: any }) => editor.isActive('mathInline') || editor.isActive('mathBlock')}
+                    options={BUBBLE_MENU_OPTIONS}
+                    shouldShow={shouldShowMathBubbleMenu}
                     className="rounded-xl border es-global-outline shadow-2xl es-general-background p-2"
                 >
                     <div className="flex items-center gap-2 px-1 py-0.5">
@@ -1361,13 +1380,8 @@ export default function MarkdownEditor({
             {editor && !readOnly && (
                 <BubbleMenu
                     editor={editor}
-                    options={{ placement: 'top' as any }}
-                    shouldShow={({ editor }: { editor: any }) => {
-                        if (editor.isActive('mathInline') || editor.isActive('mathBlock')) {
-                            return false;
-                        }
-                        return linkPopoverOpen || selectionCommandOpen || editor.state.selection.content().size > 0;
-                    }}
+                    options={BUBBLE_MENU_OPTIONS}
+                    shouldShow={shouldShowSelectionBubbleMenu}
                     className={
                         hasCustomSelectionToolbarStyling
                             ? `rounded-xl border shadow-2xl ${selectionToolbarClassName}`.trim()

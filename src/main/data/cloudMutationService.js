@@ -78,6 +78,7 @@ function isCloudMutationCandidate(item = {}, accountId = '') {
     && String(item.syncAccountId || '') === activeAccountId
     && item.cloudPolicy !== 'paused'
     && item.cloudState !== 'paused'
+    && item.cloudState !== 'deletion-pending'
     && item.cloudState !== 'conflict'
     && !item.deletedAt
   );
@@ -152,21 +153,30 @@ function queueCloudDeleteMutation({
   entityType,
   item,
   deletedAt = Date.now(),
+  allowPaused = false,
 } = {}) {
   const activeAccountId = requireAccountId(accountId);
   const owningAccountId = requireAccountId(item && item.syncAccountId) || activeAccountId;
+  const existingBinding = cloudSyncStore && item && typeof item.id === 'string'
+    ? cloudSyncStore.getBindingForLocal(entityType, item.id)
+    : null;
+  const hasRemoteCopy = item && (
+    item.isCloudSynced === true
+    || Boolean(item.cloudRemoteId)
+    || Boolean(item.syncAccountId)
+    || Boolean(existingBinding)
+  );
   if (!cloudSyncStore
     || !owningAccountId
     || !item
     || typeof item.id !== 'string'
     || !item.id
-    || item.isCloudSynced !== true
+    || !hasRemoteCopy
     || String(item.syncAccountId || '') !== owningAccountId
-    || item.cloudPolicy === 'paused'
-    || item.cloudState === 'paused') {
+    || (!allowPaused && item.cloudPolicy === 'paused')
+    || (!allowPaused && item.cloudState === 'paused')) {
     return null;
   }
-  const existingBinding = cloudSyncStore.getBindingForLocal(entityType, item.id);
   if (existingBinding && existingBinding.accountId !== owningAccountId) return null;
   const remoteId = String(
     (existingBinding && existingBinding.remoteId)
@@ -263,6 +273,7 @@ function persistDomainMutation({
         entityType: deletion && deletion.entityType,
         item: deletion && deletion.item,
         deletedAt: deletion && deletion.deletedAt,
+        allowPaused: true,
       });
       if (outcome) queued.push(outcome);
     }
@@ -296,6 +307,7 @@ function persistDomainMutationBatch({
         entityType: deletion && deletion.entityType,
         item: deletion && deletion.item,
         deletedAt: deletion && deletion.deletedAt,
+        allowPaused: true,
       });
       if (outcome) queued.push(outcome);
     }

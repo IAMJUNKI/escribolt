@@ -1,6 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import {
     ArrowLeft,
     ArrowUpRight,
@@ -9,15 +7,20 @@ import {
     FileText,
     MessageSquare,
     Mic,
-    Play,
+    Radio,
     Send,
     Sparkles,
-    Square,
     Video,
 } from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import type { Note, RecordingItem, RecordModeStatus } from '../types';
 import OnboardingStepLayout from './OnboardingStepLayout';
+import { SettingsSwitch } from '../components/SettingsLayout';
 import { ipcRenderer } from '../electronBridge';
+import { ReadyScene, SceneFrame } from '../components/onboarding/OnboardingScenes';
+import type { ModelDownloadProgress } from '../components/LocalSpeechStatus';
+import '../components/onboarding/onboarding.css';
 
 type TutorialStepId = 'dictation' | 'recording' | 'quick-note';
 type TutorialTaskState = 'pending' | 'active' | 'completed' | 'skipped';
@@ -35,6 +38,7 @@ type RuntimeReadinessStatus = {
     status?: string;
     message?: string;
     stage?: string | null;
+    progress?: ModelDownloadProgress | null;
 };
 type ShortcutRuntimeStatus = {
     active?: {
@@ -50,9 +54,18 @@ interface OnboardingTutorialProps {
     notes: Note[];
     recordings: RecordingItem[];
     recordModeStatus: RecordModeStatus;
+    /** Why the last recording failed, when it did. */
+    recordModeError?: string;
     onBack: () => void;
     onComplete: () => void | Promise<void>;
     onProgressChange?: (progress: number) => void;
+    /** The meeting detection preference, offered on the meeting step. */
+    meetingDetection?: {
+        enabled: boolean;
+        busy: boolean;
+        unavailable: boolean;
+        onChange: (enabled: boolean) => void;
+    };
 }
 
 const TUTORIAL_STEPS: Array<{ id: TutorialStepId; label: string; kicker: string; title: string }> = [
@@ -79,34 +92,14 @@ function cleanDictationLabel(label: string | undefined, fallback: string) {
     return normalizeShortcutLabel(label, fallback).replace(/\s+(hold|toggle)$/i, '').trim();
 }
 
-function formatRuntimeLabel(runtime: RuntimeReadinessStatus | undefined) {
-    if (!runtime || runtime.available === true || runtime.isLocalRoute !== true) return 'Ready';
-    if (runtime.status === 'error') return 'Needs retry';
-    if (runtime.stage === 'loading-model') return 'Loading model';
-    if (runtime.stage === 'dummy-inference') return 'Warming up';
-    if (runtime.stage === 'importing-runtime') return 'Loading runtime';
-    return 'Preparing';
-}
-
-function formatRuntimeDetail(runtime: RuntimeReadinessStatus | undefined) {
-    const message = String(runtime?.message || '').trim();
-    if (message) return message;
-    if (runtime?.isLocalRoute === true && runtime.available !== true) {
-        return 'Local speech is preparing. You can begin as soon as it is ready.';
-    }
-    return 'Microphone and speech processing are ready.';
-}
-
 function KeycapBadge({ keys }: { keys: string }) {
     const parts = keys.split('+').map(k => k.trim());
     return (
         <span className="inline-flex items-center gap-1 mx-1 align-baseline">
             {parts.map((k, i) => (
                 <React.Fragment key={`${k}-${i}`}>
-                    {i > 0 ? <span className="text-xs text-gray-400 font-normal">+</span> : null}
-                    <kbd className="inline-flex items-center justify-center px-2 py-0.5 text-xs font-semibold text-gray-700 dark:text-gray-200 bg-white dark:bg-[#2B2B30] border border-gray-300 dark:border-gray-600 rounded shadow-sm">
-                        {k}
-                    </kbd>
+                    {i > 0 ? <span className="text-xs es-ob-muted font-normal">+</span> : null}
+                    <kbd className="es-ob-kbd">{k}</kbd>
                 </React.Fragment>
             ))}
         </span>
@@ -117,24 +110,24 @@ export default function OnboardingTutorial({
     notes,
     recordings,
     recordModeStatus,
+    recordModeError = '',
     onBack,
     onComplete,
     onProgressChange,
+    meetingDetection,
 }: OnboardingTutorialProps) {
     const [activeStep, setActiveStep] = useState<TutorialStepId>('dictation');
     const [taskStates, setTaskStates] = useState<TutorialTaskStates>(INITIAL_TASK_STATES);
     const [showReady, setShowReady] = useState(false);
     const [voiceStatus, setVoiceStatus] = useState<VoiceActionStatus>({});
     const [shortcutsRuntime, setShortcutsRuntime] = useState<ShortcutRuntimeStatus | null>(null);
-    const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
-    const [selectedMicDeviceId, setSelectedMicDeviceId] = useState('');
-    const [micActive, setMicActive] = useState(false);
-    const [micLevel, setMicLevel] = useState(0);
-    const [micError, setMicError] = useState('');
-    const [micRetryKey, setMicRetryKey] = useState(0);
     const [dictationText, setDictationText] = useState('');
     const [samplePlaybackState, setSamplePlaybackState] = useState<'idle' | 'playing' | 'played'>('idle');
     const [samplePlaybackError, setSamplePlaybackError] = useState('');
+    // Set when a meeting recording ends without a transcript, so the step says so
+    // instead of waiting for a recording that will never arrive.
+    const [recordingFailure, setRecordingFailure] = useState('');
+    const previousRecordModeStatusRef = useRef<RecordModeStatus>(recordModeStatus);
     const [sampleCurrentTime, setSampleCurrentTime] = useState(0);
     const [tutorialRecordingId, setTutorialRecordingId] = useState<string | null>(null);
     const [summaryText, setSummaryText] = useState('');
@@ -253,6 +246,17 @@ export default function OnboardingTutorial({
         return () => ipcRenderer.removeListener('voice-action:status', handleVoiceActionStatus);
     }, [refreshShortcutsRuntime]);
 
+    // Live model status (download bytes, stage) pushed from the main process.
+    useEffect(() => {
+        const handleLocalSttStatus = (_event: any, payload: any = {}) => {
+            const localSpeech = payload?.localSpeech;
+            if (!localSpeech || typeof localSpeech !== 'object') return;
+            setShortcutsRuntime((previous) => ({ ...(previous || {}), localSpeech: { ...(previous?.localSpeech || {}), ...localSpeech } }));
+        };
+        ipcRenderer.on('runtime:local-stt-status-changed', handleLocalSttStatus);
+        return () => ipcRenderer.removeListener('runtime:local-stt-status-changed', handleLocalSttStatus);
+    }, []);
+
     useEffect(() => {
         if (!localSpeechPreparing) return () => undefined;
         const timer = window.setInterval(() => {
@@ -298,57 +302,21 @@ export default function OnboardingTutorial({
     }, [activeStep, recordModeStatus]);
 
     useEffect(() => {
-        if (activeStep !== 'dictation') return () => undefined;
-        let mounted = true;
-        let stream: MediaStream | null = null;
-        let context: AudioContext | null = null;
-        let rafId = 0;
-
-        const start = async () => {
-            try {
-                const audio: MediaTrackConstraints = { echoCancellation: false, noiseSuppression: false };
-                if (selectedMicDeviceId) audio.deviceId = { exact: selectedMicDeviceId };
-                stream = await navigator.mediaDevices.getUserMedia({ audio, video: false });
-                const devices = await navigator.mediaDevices.enumerateDevices();
-                if (!mounted) return;
-                setMicDevices(devices.filter((device) => device.kind === 'audioinput'));
-                const AudioContextCtor = (window as any).AudioContext || (window as any).webkitAudioContext;
-                const nextContext: AudioContext = new AudioContextCtor();
-                context = nextContext;
-                const analyser = nextContext.createAnalyser();
-                analyser.fftSize = 512;
-                nextContext.createMediaStreamSource(stream).connect(analyser);
-                const values = new Uint8Array(analyser.fftSize);
-                const update = () => {
-                    analyser.getByteTimeDomainData(values);
-                    let sum = 0;
-                    for (let index = 0; index < values.length; index += 1) {
-                        const centered = (values[index] - 128) / 128;
-                        sum += centered * centered;
-                    }
-                    if (mounted) {
-                        setMicActive(true);
-                        setMicError('');
-                        setMicLevel(Math.min(1, Math.sqrt(sum / values.length) * 9));
-                        rafId = requestAnimationFrame(update);
-                    }
-                };
-                update();
-            } catch (error: any) {
-                if (!mounted) return;
-                setMicActive(false);
-                setMicError(error?.message || 'Microphone test is unavailable.');
-            }
-        };
-
-        void start();
-        return () => {
-            mounted = false;
-            cancelAnimationFrame(rafId);
-            stream?.getTracks().forEach((track) => track.stop());
-            context?.close().catch(() => undefined);
-        };
-    }, [activeStep, micRetryKey, selectedMicDeviceId]);
+        const previous = previousRecordModeStatusRef.current;
+        previousRecordModeStatusRef.current = recordModeStatus;
+        if (recordModeStatus === 'capturing') {
+            setRecordingFailure('');
+            return;
+        }
+        // Success ends in 'done'; a recording with no speech goes back to
+        // 'idle', and any other failure ends in 'error'.
+        if (activeStep !== 'recording' || previous !== 'processing') return;
+        if (recordModeStatus === 'error') {
+            setRecordingFailure(recordModeError || 'The recording could not be transcribed.');
+        } else if (recordModeStatus === 'idle') {
+            setRecordingFailure('No speech was found in the recording.');
+        }
+    }, [activeStep, recordModeError, recordModeStatus]);
 
     useEffect(() => {
         if (activeStep !== 'recording' || tutorialRecordingId) return;
@@ -405,15 +373,6 @@ export default function OnboardingTutorial({
         }
     };
 
-    const stopSample = () => {
-        const audio = sampleAudioRef.current;
-        if (audio) {
-            try { audio.pause(); } catch (_e) {}
-            audio.currentTime = 0;
-        }
-        setSamplePlaybackState('played');
-    };
-
     const generateSummary = async () => {
         if (!tutorialRecordingId || isGeneratingSummary) return;
         setSummaryText('');
@@ -430,80 +389,66 @@ export default function OnboardingTutorial({
         }
     };
 
-    // Render Messages Mock App Card (Dictation Step)
+    // Dictation step: a chat app with a message box to dictate into.
     const renderSlackCard = () => {
         const taskComplete = taskStates.dictation === 'completed';
-        const runtime = shortcutsRuntime?.localSpeech;
-        const runtimeLabel = formatRuntimeLabel(runtime);
-        const runtimeDetail = formatRuntimeDetail(runtime);
+        const listening = voiceStatus.mode === 'dictation' && voiceStatus.state === 'listening';
+        const processing = voiceStatus.mode === 'dictation' && voiceStatus.state === 'processing';
 
         return (
             <div className="w-full max-w-xl mx-auto">
-                <div className="bg-white dark:bg-[#1E1E22] rounded-2xl shadow-xl border border-gray-200/80 dark:border-gray-800 text-left relative">
-                    {/* App Header */}
-                    <div className="flex items-center justify-between px-5 py-3.5 bg-[#F9F8F6] dark:bg-[#28282D] border-b border-gray-200/80 dark:border-gray-800 rounded-t-2xl">
-                        <div className="flex items-center gap-2 font-bold text-xs text-gray-800 dark:text-gray-200">
-                            <MessageSquare size={16} className="text-gray-700 dark:text-gray-300" />
-                            <span>Messages</span>
-                        </div>
-                        {runtimeLabel !== 'Ready' ? (
-                            <div className="relative group flex items-center">
-                                {/* Hover Speech Bubble - macOS system popover glass theme */}
-                                <div className="opacity-0 group-hover:opacity-100 transition-all duration-200 pointer-events-none absolute right-0 bottom-full mb-2.5 w-64 p-3 bg-white/95 dark:bg-[#2C2C30]/95 backdrop-blur-md text-gray-800 dark:text-gray-100 text-[11px] font-medium rounded-xl shadow-2xl border border-gray-200/90 dark:border-gray-700/90 leading-relaxed text-left z-50">
-                                    {runtimeDetail}
-                                    <div className="absolute top-full right-4 -mt-1 border-4 border-transparent border-t-white/95 dark:border-t-[#2C2C30]/95" />
-                                </div>
-                                <span className="text-[11px] font-bold text-amber-600 dark:text-amber-400 flex items-center gap-1.5 bg-amber-50 dark:bg-amber-950/60 px-2.5 py-1 rounded-full border border-amber-200/80 dark:border-amber-800/80 cursor-help">
-                                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse" />
-                                    {runtimeLabel}
-                                </span>
-                            </div>
+                <div className="es-ob-card-raised text-left overflow-hidden">
+                    <MockAppHeader icon={MessageSquare} title="Messages">
+                        {taskComplete ? (
+                            <span className="es-ob-chip es-ob-chip-success"><Check size={12} strokeWidth={3} /> Dictated</span>
+                        ) : listening ? (
+                            <span className="es-ob-chip es-ob-chip-success">Listening…</span>
+                        ) : processing ? (
+                            <span className="es-ob-chip es-ob-chip-neutral">Writing…</span>
                         ) : null}
-                    </div>
+                    </MockAppHeader>
 
-                    {/* Chat Body */}
-                    <div className="p-6 space-y-4 bg-white dark:bg-[#1E1E22] rounded-b-2xl">
+                    <div className="p-6 space-y-5">
                         <div className="flex items-start gap-3">
-                            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#FDE68A] dark:bg-amber-900/60 text-xl font-bold shadow-xs">
-                                👨🏻‍🦰
-                            </div>
+                            <EmojiAvatar emoji="👨🏻‍🦰" color="#FDE68A" />
                             <div>
-                                <div className="text-xs font-bold text-gray-900 dark:text-gray-100">Lucas</div>
-                                <div className="mt-0.5 text-sm text-gray-700 dark:text-gray-300">Hey! How is it going?</div>
+                                <div className="text-xs font-semibold es-ob-text">Lucas</div>
+                                <div className="mt-1 inline-block rounded-2xl rounded-tl-md px-3.5 py-2 text-sm es-ob-text es-ob-field">
+                                    Hey! How is it going?
+                                </div>
                             </div>
                         </div>
 
-                        {/* Input Box Prompt - contentEditable div avoids Electron's dark-mode input background override */}
-                        <div className="relative mt-4">
-                            <div className="flex items-center justify-between rounded-xl border border-gray-200 dark:border-gray-800 bg-[#F4F3F0] dark:bg-[#141416] px-4 py-3 shadow-xs relative">
-                                <div
-                                    ref={dictationInputRef as any}
-                                    role="textbox"
-                                    tabIndex={0}
-                                    contentEditable
-                                    suppressContentEditableWarning
-                                    aria-label={`Hold down ${shortcutLabels.dictationHold}, speak, and release when you're done.`}
-                                    onInput={(e) => {
-                                        const text = (e.currentTarget as HTMLDivElement).textContent || '';
-                                        setDictationText(text);
-                                    }}
-                                    className="w-full relative z-10 bg-transparent border-0 border-none outline-none ring-0 shadow-none text-sm text-gray-900 dark:text-gray-100 focus:outline-none focus:ring-0 min-h-[1.5em] whitespace-nowrap overflow-hidden"
-                                />
-                                {!dictationText ? (
-                                    <div className="absolute inset-y-0 left-4 flex items-center pointer-events-none text-sm text-gray-400 dark:text-gray-400 z-20">
-                                        Hold down <KeycapBadge keys={shortcutLabels.dictationHold} />, speak, and release when you're done.
-                                    </div>
-                                ) : null}
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        if (dictationText.trim()) markCompleted('dictation');
-                                    }}
-                                    className="ml-2 shrink-0 relative z-10 p-1.5 rounded-lg text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
-                                >
-                                    <Send size={15} />
-                                </button>
-                            </div>
+                        {/* contentEditable avoids Electron's dark-mode input background override */}
+                        <div className="es-ob-field relative flex items-center justify-between px-4 py-3">
+                            <div
+                                ref={dictationInputRef as any}
+                                role="textbox"
+                                tabIndex={0}
+                                contentEditable
+                                suppressContentEditableWarning
+                                aria-label={`Hold down ${shortcutLabels.dictationHold}, speak, and release when you're done.`}
+                                onInput={(e) => {
+                                    const text = (e.currentTarget as HTMLDivElement).textContent || '';
+                                    setDictationText(text);
+                                }}
+                                className="w-full relative z-10 bg-transparent outline-none text-sm es-ob-text min-h-[1.5em] whitespace-nowrap overflow-hidden"
+                            />
+                            {!dictationText ? (
+                                <div className="absolute inset-y-0 left-4 flex items-center pointer-events-none text-sm es-ob-muted z-20">
+                                    Hold <KeycapBadge keys={shortcutLabels.dictationHold} /> and speak
+                                </div>
+                            ) : null}
+                            <button
+                                type="button"
+                                aria-label="Send message"
+                                onClick={() => {
+                                    if (dictationText.trim()) markCompleted('dictation');
+                                }}
+                                className="es-ob-focus ml-2 shrink-0 relative z-10 p-1.5 rounded-lg es-ob-muted hover:opacity-80"
+                            >
+                                <Send size={15} />
+                            </button>
                         </div>
 
                         {taskComplete ? <div className="sr-only">dictation is working</div> : null}
@@ -513,8 +458,33 @@ export default function OnboardingTutorial({
         );
     };
 
-    // Render Video Meeting Mock App Card / Transcript Card (Recording Step)
-    const renderMeetingCard = () => {
+    // Recording step: a video call that plays a sample conversation while you record.
+    const renderMeetingCard = () => (
+        <>
+            {renderMeetingSample()}
+            {meetingDetection ? (
+                <div className="w-full max-w-xl mx-auto mt-4 es-ob-card flex items-center gap-3 px-4 py-3 text-left">
+                    <span className="es-ob-status-dot" aria-hidden="true"><Radio size={15} /></span>
+                    <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold es-ob-text">Offer to record when a call starts</p>
+                        <p className="mt-0.5 text-xs leading-relaxed es-ob-muted">
+                            {meetingDetection.unavailable
+                                ? "Meeting detection isn't available on this Mac. You can try again in Settings › Recordings."
+                                : 'When Zoom, Teams, Meet, or another call app starts using your mic, Escribolt asks if you want to record. You can change this in Settings.'}
+                        </p>
+                    </div>
+                    <SettingsSwitch
+                        checked={meetingDetection.enabled && !meetingDetection.unavailable}
+                        disabled={meetingDetection.busy}
+                        ariaLabel="Offer to record when a call starts"
+                        onChange={meetingDetection.onChange}
+                    />
+                </div>
+            ) : null}
+        </>
+    );
+
+    const renderMeetingSample = () => {
         const taskComplete = taskStates.recording === 'completed';
         const isCapturing = recordModeStatus === 'capturing';
         const isPlayingSample = samplePlaybackState === 'playing' || isCapturing;
@@ -530,30 +500,27 @@ export default function OnboardingTutorial({
             (sampleCurrentTime > 20.7 && sampleCurrentTime < 22.0)
         );
 
-        // When transcript is done, substitute the meeting body with Tutorial Recording Transcript
+        const header = (
+            <MockAppHeader icon={Video} title="Weekly Sync" meta="4 participants">
+                {transcriptDone ? (
+                    <span className="es-ob-chip es-ob-chip-success"><Check size={12} strokeWidth={3} /> Transcribed</span>
+                ) : isCapturing ? (
+                    <span className="es-ob-chip es-ob-chip-danger">
+                        <span className="h-1.5 w-1.5 rounded-full bg-current animate-pulse" aria-hidden="true" /> Recording
+                    </span>
+                ) : null}
+            </MockAppHeader>
+        );
+
         if (transcriptDone) {
             return (
                 <div className="w-full max-w-xl mx-auto">
-                    <div className="bg-white dark:bg-[#1E1E22] rounded-2xl shadow-xl border border-gray-200/80 dark:border-gray-800 overflow-hidden text-left">
-                        {/* Header: Weekly Sync 4 participants (Unchanged) */}
-                        <div className="flex items-center justify-between px-5 py-3.5 bg-[#F9F8F6] dark:bg-[#28282D] border-b border-gray-200/80 dark:border-gray-800">
-                            <div className="flex items-center gap-2 text-xs font-bold text-gray-800 dark:text-gray-200">
-                                <Video size={16} className="text-gray-700 dark:text-gray-300" />
-                                <span>Weekly Sync</span>
-                                <span className="text-[11px] font-normal text-gray-400">4 participants</span>
-                            </div>
-                        </div>
-
-                        {/* Body - transcript lives directly inside main card body */}
-                        <div className="p-6 min-h-[290px] flex flex-col justify-between bg-white dark:bg-[#1E1E22] space-y-4">
-                            <div className="space-y-3">
-                                <div className="text-xs font-bold text-gray-900 dark:text-gray-100 flex items-center justify-between">
-                                    <span>Weekly Sync Transcript</span>
-                                    <span className="text-[11px] font-normal text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 rounded-full border border-emerald-200/80 dark:border-emerald-800/80">
-                                        Completed
-                                    </span>
-                                </div>
-                                <div className="text-xs text-gray-700 dark:text-gray-300 leading-relaxed max-h-40 overflow-y-auto">
+                    <div className="es-ob-card-raised overflow-hidden text-left">
+                        {header}
+                        <div className="p-6 min-h-[290px] flex flex-col justify-between gap-4">
+                            <div>
+                                <div className="text-sm font-semibold es-ob-text">Transcript</div>
+                                <div className="mt-2 text-sm es-ob-muted leading-relaxed max-h-40 overflow-y-auto">
                                     {tutorialRecording?.transcript || 'Weekly Sync transcript has been processed and saved to your recordings.'}
                                 </div>
                             </div>
@@ -563,15 +530,16 @@ export default function OnboardingTutorial({
                                     type="button"
                                     disabled={isGeneratingSummary}
                                     onClick={generateSummary}
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 dark:border-gray-700 bg-[#F9F8F6] dark:bg-[#28282D] px-3 py-1.5 text-xs font-bold text-gray-800 dark:text-gray-200 shadow-xs disabled:opacity-40"
+                                    className="es-ob-button es-ob-button-secondary es-ob-button-sm"
                                 >
                                     <Sparkles size={13} /> {isGeneratingSummary ? 'Generating…' : 'Generate optional summary'}
                                 </button>
                                 {summaryText ? (
-                                    <div className="mt-3 text-xs text-gray-700 dark:text-gray-300 bg-[#F9F8F6] dark:bg-[#28282D] p-3 rounded-lg border border-gray-200 dark:border-gray-700">
-                                        {summaryText}
+                                    <div className="mt-3 text-sm es-ob-text es-ob-field p-3 es-md-prose max-w-none max-h-72 overflow-y-auto [&>*:first-child]:mt-0">
+                                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{summaryText}</ReactMarkdown>
                                     </div>
                                 ) : null}
+                                {summaryError ? <p className="mt-2 text-xs es-ob-danger-text">{summaryError}</p> : null}
                             </div>
                         </div>
                     </div>
@@ -579,91 +547,53 @@ export default function OnboardingTutorial({
             );
         }
 
+        const people = [
+            { name: 'Lucas', emoji: '👨🏻‍🦰', color: '#FDE68A', ring: '#f59e0b', speaking: isSpeakingLucas },
+            { name: 'You', emoji: '👨🏽', color: '#BFDBFE', ring: '#3b82f6', speaking: false },
+            { name: 'Sarah', emoji: '👩🏻', color: '#FECDD3', ring: '#f43f5e', speaking: isSpeakingSarah },
+            { name: 'Mike', emoji: '🧔🏽‍♂️', color: '#A7F3D0', ring: '#10b981', speaking: false },
+        ];
+
         return (
             <div className="w-full max-w-xl mx-auto">
-                <div className="bg-white dark:bg-[#1E1E22] rounded-2xl shadow-xl border border-gray-200/80 dark:border-gray-800 overflow-hidden text-left">
-                    {/* Header */}
-                    <div className="flex items-center justify-between px-5 py-3.5 bg-[#F9F8F6] dark:bg-[#28282D] border-b border-gray-200/80 dark:border-gray-800">
-                        <div className="flex items-center gap-2 text-xs font-bold text-gray-800 dark:text-gray-200">
-                            <Video size={16} className="text-gray-700 dark:text-gray-300" />
-                            <span>Weekly Sync</span>
-                            <span className="text-[11px] font-normal text-gray-400">4 participants</span>
-                        </div>
-                    </div>
-
-                    {/* Participant Grid - min-h-[290px] matches transcript view height */}
-                    <div className="p-5 min-h-[290px] bg-white dark:bg-[#1E1E22] space-y-4">
+                <div className="es-ob-card-raised overflow-hidden text-left">
+                    {header}
+                    <div className="p-5 min-h-[290px] space-y-4">
                         <div className="grid grid-cols-2 gap-3">
-                            {[
-                                {
-                                    name: 'Lucas',
-                                    avatar: '👨🏻‍🦰',
-                                    bg: 'bg-[#FDE68A] dark:bg-amber-900/60',
-                                    speaking: isSpeakingLucas,
-                                    activeClass: 'bg-amber-50/90 dark:bg-amber-950/60 border-2 border-amber-500 shadow-md ring-2 ring-amber-500/20 scale-[1.02]',
-                                    activeMicClass: 'text-amber-600 dark:text-amber-400 animate-pulse',
-                                },
-                                {
-                                    name: 'You',
-                                    avatar: '👨🏽',
-                                    bg: 'bg-[#BFDBFE] dark:bg-blue-900/60',
-                                    speaking: false,
-                                    activeClass: 'bg-blue-50/90 dark:bg-blue-950/60 border-2 border-blue-500 shadow-md ring-2 ring-blue-500/20 scale-[1.02]',
-                                    activeMicClass: 'text-blue-600 dark:text-blue-400 animate-pulse',
-                                },
-                                {
-                                    name: 'Sarah',
-                                    avatar: '👩🏻',
-                                    bg: 'bg-[#FECDD3] dark:bg-rose-900/60',
-                                    speaking: isSpeakingSarah,
-                                    activeClass: 'bg-rose-50/90 dark:bg-rose-950/60 border-2 border-rose-500 shadow-md ring-2 ring-rose-500/20 scale-[1.02]',
-                                    activeMicClass: 'text-rose-600 dark:text-rose-400 animate-pulse',
-                                },
-                                {
-                                    name: 'Mike',
-                                    avatar: '🧔🏽‍♂️',
-                                    bg: 'bg-[#A7F3D0] dark:bg-emerald-900/60',
-                                    speaking: false,
-                                    activeClass: 'bg-emerald-50/90 dark:bg-emerald-950/60 border-2 border-emerald-500 shadow-md ring-2 ring-emerald-500/20 scale-[1.02]',
-                                    activeMicClass: 'text-emerald-600 dark:text-emerald-400 animate-pulse',
-                                },
-                            ].map((person) => {
-                                const isSpeaking = person.speaking;
-                                return (
-                                    <div
-                                        key={person.name}
-                                        className={`relative flex flex-col items-center justify-center rounded-2xl p-6 text-center transition-all duration-300 ease-in-out ${
-                                            isSpeaking
-                                                ? person.activeClass
-                                                : 'bg-[#EFECE6] dark:bg-[#28282D] border border-gray-200/60 dark:border-gray-700/60 opacity-80'
-                                        }`}
-                                    >
-                                        <div className={`relative flex h-12 w-12 items-center justify-center rounded-full ${person.bg} text-2xl shadow-xs transition-transform duration-300 ${isSpeaking ? 'scale-110' : ''}`}>
-                                            {person.avatar}
-                                        </div>
-                                        <div className="mt-2.5 flex items-center gap-1.5 text-xs font-semibold text-gray-800 dark:text-gray-200">
-                                            <span>{person.name}</span>
-                                            <Mic size={11} className={isSpeaking ? person.activeMicClass : 'text-gray-500 dark:text-gray-400'} />
-                                        </div>
+                            {people.map((person) => (
+                                <div
+                                    key={person.name}
+                                    className="es-ob-field relative flex flex-col items-center justify-center p-5 text-center transition-all duration-300"
+                                    style={person.speaking ? {
+                                        borderColor: person.ring,
+                                        boxShadow: `0 0 0 3px color-mix(in srgb, ${person.ring} 22%, transparent)`,
+                                        transform: 'scale(1.02)',
+                                    } : undefined}
+                                >
+                                    <EmojiAvatar emoji={person.emoji} color={person.color} size={48} speaking={person.speaking} />
+                                    <div className="mt-2.5 flex items-center gap-1.5 text-xs font-semibold es-ob-text">
+                                        <span>{person.name}</span>
+                                        <Mic size={11} className={person.speaking ? 'animate-pulse' : 'es-ob-muted'} style={person.speaking ? { color: person.ring } : undefined} />
                                     </div>
-                                );
-                            })}
+                                    {person.speaking ? <span className="sr-only">{person.name} is speaking</span> : null}
+                                </div>
+                            ))}
                         </div>
 
-                        {/* Bottom Action Bar: dynamic text when recording */}
-                        <div className="mt-4 flex items-center justify-between rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-[#141416] px-4 py-3 shadow-xs">
-                            <div className="text-xs text-gray-700 dark:text-gray-300">
-                                {isCapturing ? (
-                                    <>Press <KeycapBadge keys={shortcutLabels.record} /> to stop recording.</>
-                                ) : (
-                                    <>Press <KeycapBadge keys={shortcutLabels.record} /> to start a recording.</>
-                                )}
+                        {samplePlaybackError ? <p className="text-xs es-ob-danger-text">{samplePlaybackError}</p> : null}
+                        {recordingFailure && !taskComplete ? (
+                            <div className="es-ob-field px-4 py-3 text-left" role="alert">
+                                <p className="text-sm font-semibold es-ob-danger-text">That recording didn't produce a transcript</p>
+                                <p className="mt-1 text-xs leading-relaxed es-ob-muted">
+                                    {recordingFailure} Turn your volume up so the sample can be heard, then press{' '}
+                                    <KeycapBadge keys={shortcutLabels.record} /> to try again.
+                                </p>
                             </div>
-                        </div>
+                        ) : null}
                     </div>
                 </div>
 
-                {/* Hidden Audio Sample element (auto-plays when recording starts) */}
+                {/* Sample conversation: plays while you record */}
                 <audio
                     ref={sampleAudioRef}
                     src={SAMPLE_AUDIO_URL}
@@ -671,7 +601,7 @@ export default function OnboardingTutorial({
                     onTimeUpdate={(e) => setSampleCurrentTime(e.currentTarget.currentTime)}
                     onEnded={() => setSamplePlaybackState('played')}
                     onError={() => {
-                        setSamplePlaybackError('Sample audio could not be loaded.');
+                        setSamplePlaybackError('Sample audio could not be loaded. Read a short sentence aloud instead.');
                         setSamplePlaybackState('played');
                     }}
                 />
@@ -687,33 +617,28 @@ export default function OnboardingTutorial({
         );
     };
 
-    // Render Minimalist Note Mock App Card / Captured Pointer Screen (Quick Note Step)
+    // Quick note step: capture a note that pins itself to the screen.
     const renderNoteCard = () => {
         const taskComplete = taskStates['quick-note'] === 'completed';
-        const isCapturing = voiceStatus.mode === 'quick-note';
+        const isCapturing = voiceStatus.mode === 'quick-note' && (voiceStatus.state === 'listening' || voiceStatus.state === 'processing');
         const noteTaken = tutorialQuickNote !== null || taskComplete;
 
         if (noteTaken) {
             return (
-                <div className="w-full max-w-xl mx-auto space-y-6">
-                    {/* Floating callout card pointing top-right */}
-                    <div className="relative bg-white dark:bg-[#1E1E22] rounded-3xl shadow-2xl border border-gray-200/80 dark:border-gray-800 p-8 text-left space-y-4">
+                <div className="w-full max-w-xl mx-auto">
+                    <div className="es-ob-card-raised p-7 text-left space-y-4">
                         <div className="flex items-start justify-between gap-4">
-                            <div className="p-3 rounded-2xl bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400">
-                                <FileText size={28} />
-                            </div>
-                            <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-3 py-1.5 rounded-full">
-                                <span>Note created</span>
-                                <ArrowUpRight size={16} />
-                            </div>
+                            <span className="es-ob-status-dot" data-state="done" aria-hidden="true">
+                                <FileText size={15} />
+                            </span>
+                            <span className="es-ob-chip es-ob-chip-success">
+                                Pinned to the top corner <ArrowUpRight size={13} />
+                            </span>
                         </div>
-
-                        <div className="space-y-2">
-                            <h3 className="text-lg font-bold text-gray-900 dark:text-gray-100">
-                                Quick Note Saved
-                            </h3>
-                            <p className="text-sm text-gray-600 dark:text-gray-300 leading-relaxed">
-                                Now you can find your note on the top corner of your screen, the note will follow you around your computer until you close it, you may find it in the notes section of the main app later.
+                        <div>
+                            <h3 className="text-base font-semibold es-ob-text">Quick note saved</h3>
+                            <p className="mt-1.5 text-sm es-ob-muted leading-relaxed">
+                                Your note is in the top corner of your screen and stays with you across apps until you close it. You'll also find it under Notes in the app.
                             </p>
                             {tutorialQuickNote?.text ? <div className="sr-only">{tutorialQuickNote.text}</div> : null}
                         </div>
@@ -724,31 +649,17 @@ export default function OnboardingTutorial({
 
         return (
             <div className="w-full max-w-xl mx-auto">
-                <div className="bg-white dark:bg-[#1E1E22] rounded-2xl shadow-xl border border-gray-200/80 dark:border-gray-800 overflow-hidden text-left">
-                    {/* Header */}
-                    <div className="flex items-center justify-between px-5 py-3.5 bg-[#F9F8F6] dark:bg-[#28282D] border-b border-gray-200/80 dark:border-gray-800">
-                        <div className="flex items-center gap-2 text-xs font-bold text-gray-800 dark:text-gray-200">
-                            <FileText size={16} className="text-emerald-600 dark:text-emerald-400" />
-                            <span>Quick Notes</span>
-                        </div>
-                    </div>
-
-                    {/* Note Content */}
-                    <div className="p-6 space-y-4 bg-white dark:bg-[#1E1E22]">
+                <div className="es-ob-card-raised overflow-hidden text-left">
+                    <MockAppHeader icon={FileText} title="Quick Notes">
+                        {isCapturing ? <span className="es-ob-chip es-ob-chip-success">Listening…</span> : null}
+                    </MockAppHeader>
+                    <div className="p-6 space-y-4">
                         <div>
-                            <h3 className="text-base font-bold text-gray-900 dark:text-gray-100">Project Action Items</h3>
-                            <ul className="mt-3 space-y-2 text-xs text-gray-700 dark:text-gray-300 list-disc list-inside">
-                                <li>Review Q3 roadmap with the design team</li>
-                                <li>Finalize marketing website copy</li>
+                            <h3 className="text-base font-semibold es-ob-text">Project action items</h3>
+                            <ul className="es-task-list mt-3 text-sm leading-[1.7] es-ob-text">
+                                <li><span className="es-task-checkbox" aria-hidden="true" />Review Q3 roadmap with the design team</li>
+                                <li><span className="es-task-checkbox" aria-hidden="true" />Finalize marketing website copy</li>
                             </ul>
-                        </div>
-
-                        {/* Interactive Note Prompt */}
-                        <div className="mt-4 flex items-center justify-between rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-[#141416] px-4 py-3 shadow-xs">
-                            <div className="text-xs text-gray-700 dark:text-gray-300">
-                                Press <KeycapBadge keys={shortcutLabels.quickNote} /> to capture a quick note.
-                            </div>
-                            <FileText size={15} className={isCapturing ? 'text-emerald-500 animate-bounce' : 'text-gray-400'} />
                         </div>
                     </div>
                 </div>
@@ -756,125 +667,167 @@ export default function OnboardingTutorial({
         );
     };
 
-    // Render Ready / All Set Screen
+    // Ready screen
     if (showReady) {
         return (
-            <div className="min-h-screen bg-[#F6F4EE] dark:bg-[#141416] flex flex-col items-center justify-center p-6 text-center relative overflow-hidden">
-                <div className="relative z-10 w-full max-w-md bg-white dark:bg-[#1E1E22] rounded-3xl shadow-2xl p-8 text-center space-y-6 border border-gray-200/80 dark:border-gray-800">
-                    <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400">
-                        <Check size={28} strokeWidth={3} />
-                    </div>
-                    <div>
-                        <h2 className="text-2xl font-extrabold text-gray-900 dark:text-gray-100">You’re ready</h2>
-                        <p className="mt-2 text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
-                            Escribolt is ready to supercharge your writing, meetings, and note-taking.
+            <div className="es-ob flex-1 min-h-0 flex overflow-hidden">
+                <div className="flex-1 min-w-0 overflow-y-auto">
+                    <div className="mx-auto flex min-h-full w-full max-w-[500px] flex-col justify-center px-10 py-10">
+                        <span className="es-ob-status-dot" data-state="done" aria-hidden="true">
+                            <Check size={15} strokeWidth={3} />
+                        </span>
+                        <h1 className="es-ob-title mt-5">You’re ready</h1>
+                        <p className="es-ob-lead mt-3">
+                            Escribolt runs in the background. Use these shortcuts from any app.
                         </p>
-                    </div>
 
-                    <div className="space-y-2 rounded-xl bg-gray-50 dark:bg-[#141416] p-4 text-left border border-gray-200 dark:border-gray-800 text-xs">
-                        <div className="flex justify-between items-center text-gray-700 dark:text-gray-300">
-                            <span>Dictation</span>
-                            <KeycapBadge keys={shortcutLabels.dictationHold} />
-                        </div>
-                        <div className="flex justify-between items-center text-gray-700 dark:text-gray-300">
-                            <span>Record Meeting</span>
-                            <KeycapBadge keys={shortcutLabels.record} />
-                        </div>
-                        <div className="flex justify-between items-center text-gray-700 dark:text-gray-300">
-                            <span>Quick Note</span>
-                            <KeycapBadge keys={shortcutLabels.quickNote} />
+                        <dl className="mt-8">
+                            {[
+                                { label: 'Dictate', hint: 'Hold, speak, release', keys: shortcutLabels.dictationHold },
+                                { label: 'Hands-free dictation', hint: 'Press to start, press again to stop', keys: shortcutLabels.dictationHandsFree },
+                                { label: 'Record a meeting', hint: 'Press to start and stop', keys: shortcutLabels.record },
+                                { label: 'Quick note', hint: 'Press, speak, press again', keys: shortcutLabels.quickNote },
+                            ].map((item) => (
+                                <div key={item.label} className="es-ob-row flex items-center justify-between gap-4 py-3.5">
+                                    <div>
+                                        <dt className="text-sm font-semibold es-ob-text">{item.label}</dt>
+                                        <dd className="mt-0.5 text-xs es-ob-muted">{item.hint}</dd>
+                                    </div>
+                                    <KeycapBadge keys={item.keys} />
+                                </div>
+                            ))}
+                        </dl>
+
+                        <div className="mt-8 flex items-center justify-between border-t es-global-separator pt-5">
+                            <button type="button" onClick={goBack} className="es-ob-button es-ob-button-ghost">
+                                <ArrowLeft size={15} /> Back
+                            </button>
+                            <button type="button" onClick={() => void onComplete()} className="es-ob-button es-ob-button-primary">
+                                Open Escribolt <ChevronRight size={15} />
+                            </button>
                         </div>
                     </div>
-
-                    <button
-                        type="button"
-                        onClick={() => void onComplete()}
-                        className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gray-900 dark:bg-white px-6 py-3 text-sm font-bold text-white dark:text-gray-900 shadow-lg hover:opacity-95 transition-all"
-                    >
-                        <span>Open Escribolt</span>
-                        <ChevronRight size={16} />
-                    </button>
                 </div>
+                <SceneFrame
+                    tone="green"
+                    label="Your three shortcuts"
+                    sceneKey="ready"
+                    className="hidden md:flex w-[46%] max-w-[640px] shrink-0 p-8 border-l es-global-separator"
+                >
+                    <ReadyScene />
+                </SceneFrame>
             </div>
         );
     }
 
     const activeState = taskStates[activeStep];
+    const activeMeta = TUTORIAL_STEPS[activeIndex];
+
+    const subtitle = activeStep === 'dictation' ? (
+        <>Click the message box, hold <KeycapBadge keys={shortcutLabels.dictationHold} />, say a sentence, and let go. Your words appear where the cursor is.</>
+    ) : activeStep === 'recording' ? (
+        <>Press <KeycapBadge keys={shortcutLabels.record} /> to start. A short sample conversation plays; press it again to stop and get a transcript.</>
+    ) : (
+        <>Press <KeycapBadge keys={shortcutLabels.quickNote} />, say something to remember, and press it again. The note pins itself to your screen.</>
+    );
 
     return (
         <OnboardingStepLayout
             onBack={goBack}
-            title={
-                activeStep === 'dictation' ? (
-                    <>Use Escribolt to write a message</>
-                ) : activeStep === 'recording' ? (
-                    <>Use Escribolt to record a meeting</>
-                ) : (
-                    <>Use Escribolt to capture a note</>
-                )
-            }
-            rightAction={
-                <div className="flex items-center gap-2 shrink-0">
-                    <button
-                        type="button"
-                        onClick={() => moveForward('skipped')}
-                        className="text-xs font-semibold text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100 transition-colors px-3 py-1.5 rounded-lg hover:bg-gray-200/50 dark:hover:bg-gray-800/50"
-                    >
-                        Skip
-                    </button>
-                    {/* Render step buttons for test runner */}
-                    <div className="sr-only">
-                        {TUTORIAL_STEPS.map((step, index) => {
-                            const state = taskStates[step.id];
-                            const locked = index > activeIndex;
-                            return (
+            progress={(
+                <ol className="flex items-center gap-1" aria-label="Practice tasks">
+                    {TUTORIAL_STEPS.map((step, index) => {
+                        const state = taskStates[step.id];
+                        const locked = index > activeIndex && state === 'pending';
+                        const current = step.id === activeStep;
+                        return (
+                            <li key={step.id} className="flex items-center gap-1">
+                                {index > 0 ? <span className="h-px w-4 bg-current es-ob-muted opacity-40" aria-hidden="true" /> : null}
                                 <button
-                                    key={step.id}
                                     type="button"
                                     disabled={locked}
+                                    aria-current={current ? 'step' : undefined}
                                     onClick={() => setActiveStep(step.id)}
+                                    className={`es-ob-focus flex items-center gap-2 rounded-full py-1 pl-1 pr-3 text-xs font-medium transition-colors disabled:cursor-default ${current ? 'es-ob-text' : 'es-ob-muted'}`}
+                                    style={current ? { backgroundColor: 'var(--general-onhover-item-background)' } : undefined}
                                 >
+                                    <span
+                                        className="es-ob-status-dot !h-6 !w-6"
+                                        data-state={state === 'completed' ? 'done' : current ? 'current' : undefined}
+                                        aria-hidden="true"
+                                    >
+                                        {state === 'completed' ? <Check size={12} strokeWidth={3} /> : <span className="text-[11px] font-semibold">{index + 1}</span>}
+                                    </span>
                                     {step.label}
-                                    {state === 'skipped' ? <span>Later</span> : null}
+                                    {state === 'skipped' ? <span className="es-ob-chip es-ob-chip-neutral !px-1.5 !py-0">Later</span> : null}
                                 </button>
-                            );
-                        })}
-                    </div>
-                </div>
-            }
+                            </li>
+                        );
+                    })}
+                </ol>
+            )}
+            title={activeMeta.title}
+            subtitle={subtitle}
+            rightAction={(
+                <button
+                    type="button"
+                    onClick={() => moveForward('skipped')}
+                    className="es-ob-button es-ob-button-ghost"
+                >
+                    Do this later
+                </button>
+            )}
             footer={
-                <>
-                    <div className="h-10 flex items-center justify-end">
-                        {activeState === 'completed' ? (
-                            <button
-                                type="button"
-                                onClick={() => moveForward('completed')}
-                                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 px-5 py-2.5 text-xs font-bold text-white shadow-md transition-all animate-in fade-in duration-300"
-                            >
-                                <span>{activeIndex === TUTORIAL_STEPS.length - 1 ? 'Finish practice' : 'Continue'}</span>
-                                <ChevronRight size={14} />
-                            </button>
-                        ) : null}
-                    </div>
-
-                    {/* Hidden Do this later button for test suite matcher */}
+                activeState === 'completed' ? (
                     <button
                         type="button"
-                        onClick={() => moveForward('skipped')}
-                        className="sr-only"
+                        onClick={() => moveForward('completed')}
+                        className="es-ob-button es-ob-button-primary"
                     >
-                        Do this later
+                        <span>{activeIndex === TUTORIAL_STEPS.length - 1 ? 'Finish practice' : 'Continue'}</span>
+                        <ChevronRight size={15} />
                     </button>
-                </>
+                ) : null
             }
         >
-            {/* Accessibility text elements for test suite matcher */}
-            <div className="sr-only">
-                {activeStep === 'dictation' ? 'Dictate your first sentence' : activeStep === 'recording' ? 'Record a meeting sample' : 'Capture a quick note'}
-            </div>
-
-            {/* Mock Card */}
             {activeStep === 'dictation' ? renderSlackCard() : activeStep === 'recording' ? renderMeetingCard() : renderNoteCard()}
         </OnboardingStepLayout>
+    );
+}
+
+/* ── Small pieces ──────────────────────────────────── */
+
+function EmojiAvatar({ emoji, color, size = 40, speaking = false }: { emoji: string; color: string; size?: number; speaking?: boolean }) {
+    return (
+        <div
+            className={`flex shrink-0 items-center justify-center rounded-full transition-transform duration-300 ${speaking ? 'scale-110' : ''}`}
+            style={{ width: size, height: size, backgroundColor: color, fontSize: size * 0.5 }}
+            aria-hidden="true"
+        >
+            {emoji}
+        </div>
+    );
+}
+
+function MockAppHeader({ icon: IconComponent, title, meta, children }: {
+    icon: React.ComponentType<{ size?: number; className?: string }>;
+    title: string;
+    meta?: string;
+    children?: React.ReactNode;
+}) {
+    return (
+        <div className="es-ob-card-header flex items-center justify-between gap-3 px-5 py-3">
+            <div className="flex items-center gap-2 text-xs font-semibold es-ob-text">
+                <span className="flex gap-1.5 mr-1.5" aria-hidden="true">
+                    <span className="h-2.5 w-2.5 rounded-full bg-[#ff5f57]" />
+                    <span className="h-2.5 w-2.5 rounded-full bg-[#febc2e]" />
+                    <span className="h-2.5 w-2.5 rounded-full bg-[#28c840]" />
+                </span>
+                <IconComponent size={14} className="es-ob-muted" />
+                <span>{title}</span>
+                {meta ? <span className="font-normal es-ob-muted">{meta}</span> : null}
+            </div>
+            {children}
+        </div>
     );
 }

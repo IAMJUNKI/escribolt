@@ -5,6 +5,8 @@ const {
   STT_STREAMING_PROFILE_MONOLINGUAL,
   STT_STREAMING_PROFILE_MULTILINGUAL,
 } = require('./sttConfig');
+const { createStreamUsageReporter } = require('./streamUsageReporter');
+const { countDeepgramLanguages } = require('./detectedLanguage');
 
 function getCachedProStreamingToken(cachedToken, nowMs = Date.now()) {
   if (!cachedToken || !cachedToken.key || nowMs >= Number(cachedToken.expiresAt || 0)) {
@@ -262,6 +264,7 @@ function startSpeculativeSession(sessionId, {
     fallbackFinalTranscripts: [],
     lastFallbackFinal: '',
     latestProvisionalTranscript: '',
+    languageCounts: new Map(),
     onDrainedResolve: null,
     streamingConfig,
   };
@@ -343,7 +346,21 @@ function startSpeculativeSession(sessionId, {
         model: resolvedStreamingConfig.model,
         endpoint: resolvedStreamingConfig.endpoint,
         language: resolvedStreamingConfig.language,
+        languageHints: resolvedStreamingConfig.languageHints || [],
         keyterms: streamingKeyterms,
+        // Speculative sockets bill Deepgram even when the dictation is
+        // cancelled, so report usage whenever the socket closes.
+        onUsage: plan.route.mode === 'pro'
+          ? (usage) => {
+            void createStreamUsageReporter({
+              sttRouter,
+              readAuthJwtWithAutoRefresh,
+              getDeviceIdHash,
+              backendBaseUrl: BACKEND_BASE_URL,
+              logger,
+            })(usage);
+          }
+          : undefined,
         onTurnInfo: ({ text, eventType, turnIndex }) => {
           if (sessionId !== getActiveSessionId()) return;
           const clean = String(text || '').trim();
@@ -355,12 +372,13 @@ function startSpeculativeSession(sessionId, {
             session.lastFallbackFinal = clean;
           }
         },
-        onTranscript: ({ text, isFinal, eventType }) => {
+        onTranscript: ({ text, isFinal, eventType, raw }) => {
           if (sessionId !== getActiveSessionId()) return;
           const clean = String(text || '').trim();
           if (!clean) return;
           session.latestProvisionalTranscript = clean;
           if (!isFinal) return;
+          countDeepgramLanguages(raw, session.languageCounts);
           if (clean !== session.lastFallbackFinal) {
             session.fallbackFinalTranscripts.push(clean);
             session.lastFallbackFinal = clean;

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
-import { Ear, FileText, Languages, Mic, X } from 'lucide-react';
+import { AlignLeft, Ear, FileText, Languages, Mic, Video, X } from 'lucide-react';
 import ProcessingModeWidget from './ProcessingModeWidget';
 import { ipcRenderer, isElectronBridgeAvailable } from './electronBridge';
 import {
@@ -9,6 +9,9 @@ import {
 import meetsLogo from './assets/meeting-logos/meets.png';
 import teamsLogo from './assets/meeting-logos/teams.png';
 import zoomLogo from './assets/meeting-logos/zoom.png';
+import escriboltMark from './assets/escribolt-mark.png';
+import MeetingIdlePrompt, { IDLE_PROMPT_EVENT, type IdlePromptState } from './components/MeetingIdlePrompt';
+import WidgetCreditsPrompt, { CREDITS_PROMPT_EVENT, type WidgetCreditsPromptState } from './components/WidgetCreditsPrompt';
 
 const THEMES = {
     black: {
@@ -42,7 +45,7 @@ type MeetingPromptState = {
     } | null;
 };
 
-const MEETING_PROMPT_PROVIDERS: Record<string, { name: string; logo: string; alt: string }> = {
+const MEETING_PROMPT_PROVIDERS: Record<string, { name: string; logo: string | null; alt: string }> = {
     'google-meet': {
         name: 'Meets',
         logo: meetsLogo,
@@ -60,11 +63,13 @@ const MEETING_PROMPT_PROVIDERS: Record<string, { name: string; logo: string; alt
     },
 };
 
-function resolveMeetingPromptProvider(provider?: string) {
+// Calls detected in a browser or another call app have no logo of their own,
+// so they show the app name next to a generic camera icon.
+function resolveMeetingPromptProvider(provider?: string, providerLabel?: string) {
     return MEETING_PROMPT_PROVIDERS[provider || ''] || {
-        name: 'Meeting',
-        logo: meetsLogo,
-        alt: 'Meeting',
+        name: providerLabel || 'Meeting',
+        logo: null,
+        alt: providerLabel || 'Meeting',
     };
 }
 type DictationLanguageBadgeState = {
@@ -85,14 +90,29 @@ const IDLE_BAR_LEVEL = 0.08;
 const IDLE_BAR_LEVELS = Array.from({ length: BAR_COUNT }, () => IDLE_BAR_LEVEL);
 const clamp01 = (value: number) => Math.max(0, Math.min(1, value));
 
+// One AudioContext for the widget's mic meter, reused across dictations.
+// Creating a context starts the macOS output device, which on every fn press
+// delayed the meter; between dictations it is suspended instead of closed.
+let sharedMeterAudioContext: AudioContext | null = null;
+function getMeterAudioContext(): AudioContext | null {
+    if (sharedMeterAudioContext && sharedMeterAudioContext.state !== 'closed') {
+        return sharedMeterAudioContext;
+    }
+    const AudioContextCtor = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (!AudioContextCtor) return null;
+    sharedMeterAudioContext = new AudioContextCtor() as AudioContext;
+    return sharedMeterAudioContext;
+}
+
 function resolveDictationLanguageBadge(settings: any): DictationLanguageBadgeState {
     const aiEngine = settings && typeof settings === 'object' ? settings.aiEngine || {} : {};
     const isLocalDictation = settings?.mode === 'local' || settings?.processingModes?.dictation === 'local';
     const isStreamingDictation = !isLocalDictation
         && aiEngine.sttProvider === 'deepgram';
 
+    // Cloud and on-device dictation share one language setting.
     if (isLocalDictation) {
-        if (aiEngine.localSttLanguageMode !== 'fixed') {
+        if (aiEngine.sttStreamingProfile !== 'nova3-monolingual') {
             return {
                 mode: 'local-auto',
                 codeLabel: '',
@@ -101,8 +121,8 @@ function resolveDictationLanguageBadge(settings: any): DictationLanguageBadgeSta
             };
         }
 
-        const language = typeof aiEngine.localSttLanguage === 'string' && aiEngine.localSttLanguage.trim()
-            ? aiEngine.localSttLanguage.trim()
+        const language = typeof aiEngine.sttNova3Language === 'string' && aiEngine.sttNova3Language.trim()
+            ? aiEngine.sttNova3Language.trim()
             : 'en';
 
         return {
@@ -171,6 +191,10 @@ function buildCenteredBarsFromLevel(level: number): number[] {
 const App: React.FC = () => {
     const [status, setStatus] = useState<'idle' | 'listening' | 'processing' | 'result'>('idle');
     const [widgetMode, setWidgetMode] = useState<WidgetMode>('voice');
+    // A live meeting has a transcript window the widget can reopen.
+    const [liveMeetingActive, setLiveMeetingActive] = useState(false);
+    const [idlePrompt, setIdlePrompt] = useState<IdlePromptState>({ visible: false });
+    const [creditsPrompt, setCreditsPrompt] = useState<WidgetCreditsPromptState>({ visible: false });
     const [theme, setTheme] = useState<ThemeKey>('black');
     const [audioLevel, setAudioLevel] = useState(0);
     const [barLevels, setBarLevels] = useState<number[]>(IDLE_BAR_LEVELS);
@@ -424,6 +448,19 @@ const App: React.FC = () => {
             ipcRenderer.on('reset', handleReset);
             ipcRenderer.on('set-theme', handleSetTheme);
             ipcRenderer.on('record-mode:status', handleRecordModeWidgetStatus);
+            const handleLiveMeetingAvailability = (_event: any, payload: { active?: boolean; windowOpen?: boolean } = {}) => {
+                // The button reopens the transcript window, so it shows only while that window is closed.
+                setLiveMeetingActive(payload?.active === true && payload?.windowOpen !== true);
+            };
+            ipcRenderer.on('live-meeting:availability', handleLiveMeetingAvailability);
+            const handleIdlePrompt = (_event: any, payload: IdlePromptState = { visible: false }) => {
+                setIdlePrompt(payload && payload.visible ? payload : { visible: false });
+            };
+            ipcRenderer.on(IDLE_PROMPT_EVENT, handleIdlePrompt);
+            const handleCreditsPrompt = (_event: any, payload: WidgetCreditsPromptState = { visible: false }) => {
+                setCreditsPrompt(payload && payload.visible ? payload : { visible: false });
+            };
+            ipcRenderer.on(CREDITS_PROMPT_EVENT, handleCreditsPrompt);
             ipcRenderer.on('record-mode:system-audio', handleRecordModeSystemAudio);
             ipcRenderer.on('record-mode:show-error-banner', handleShowErrorBanner);
             ipcRenderer.on('meeting-prompt:state', handleMeetingPromptState);
@@ -437,6 +474,9 @@ const App: React.FC = () => {
                 ipcRenderer.removeListener('reset', handleReset);
                 ipcRenderer.removeListener('set-theme', handleSetTheme);
                 ipcRenderer.removeListener('record-mode:status', handleRecordModeWidgetStatus);
+                ipcRenderer.removeListener('live-meeting:availability', handleLiveMeetingAvailability);
+                ipcRenderer.removeListener(IDLE_PROMPT_EVENT, handleIdlePrompt);
+                ipcRenderer.removeListener(CREDITS_PROMPT_EVENT, handleCreditsPrompt);
                 ipcRenderer.removeListener('record-mode:system-audio', handleRecordModeSystemAudio);
                 ipcRenderer.removeListener('record-mode:show-error-banner', handleShowErrorBanner);
                 ipcRenderer.removeListener('meeting-prompt:state', handleMeetingPromptState);
@@ -577,7 +617,8 @@ const App: React.FC = () => {
                 analyser = null;
             }
             if (audioContext) {
-                audioContext.close().catch(() => undefined);
+                // Shared across dictations: suspend, don't close.
+                audioContext.suspend().catch(() => undefined);
                 audioContext = null;
             }
             if (stream) {
@@ -599,10 +640,19 @@ const App: React.FC = () => {
         }
 
         const startMeter = async () => {
+            const meterStartedAt = performance.now();
             try {
                 if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
                     return;
                 }
+
+                const ctx = getMeterAudioContext();
+                if (!ctx) {
+                    return;
+                }
+                audioContext = ctx;
+                // Resume in parallel with opening the mic.
+                const resumePromise = ctx.state === 'suspended' ? ctx.resume() : Promise.resolve();
 
                 stream = await navigator.mediaDevices.getUserMedia({
                     audio: {
@@ -612,18 +662,13 @@ const App: React.FC = () => {
                     } as MediaTrackConstraints,
                     video: false,
                 });
+                const micOpenedMs = Math.round(performance.now() - meterStartedAt);
+                await resumePromise;
                 if (!mounted) {
                     cleanup();
                     return;
                 }
 
-                const AudioContextCtor = (window as any).AudioContext || (window as any).webkitAudioContext;
-                if (!AudioContextCtor) {
-                    return;
-                }
-
-                const ctx: AudioContext = new AudioContextCtor();
-                audioContext = ctx;
                 sourceNode = ctx.createMediaStreamSource(stream);
                 analyser = ctx.createAnalyser();
                 analyser.fftSize = 1024;
@@ -635,6 +680,9 @@ const App: React.FC = () => {
                 const previousBars = IDLE_BAR_LEVELS.slice(0, BAR_COUNT);
                 let noiseFloor = 0.01;
                 let quietFrames = 0;
+                let loggedFirstSamples = false;
+                let loggedFirstVoice = false;
+                console.log(`[widget-meter] mic opened in ${micOpenedMs} ms, meter running at ${Math.round(performance.now() - meterStartedAt)} ms`);
 
                 const nyquist = ctx.sampleRate / 2;
                 const minHz = 120;
@@ -670,6 +718,10 @@ const App: React.FC = () => {
                         rmsSum += centered * centered;
                     }
                     const rms = Math.sqrt(rmsSum / timeData.length);
+                    if (!loggedFirstSamples && rms > 0) {
+                        loggedFirstSamples = true;
+                        console.log(`[widget-meter] first mic samples at ${Math.round(performance.now() - meterStartedAt)} ms`);
+                    }
                     if (rms < (noiseFloor + 0.03)) {
                         noiseFloor = (noiseFloor * 0.992) + (rms * 0.008);
                     }
@@ -722,6 +774,10 @@ const App: React.FC = () => {
                         return;
                     }
                     quietFrames = 0;
+                    if (!loggedFirstVoice) {
+                        loggedFirstVoice = true;
+                        console.log(`[widget-meter] first voice movement at ${Math.round(performance.now() - meterStartedAt)} ms`);
+                    }
 
                     // Map lower-frequency energy toward the center bars so the dominant movement is central.
                     const centeredBands = Array.from({ length: BAR_COUNT }, () => 0);
@@ -817,10 +873,10 @@ const App: React.FC = () => {
 
     const shouldShowMainPill = isListening || isProcessing;
     const shouldShowMeetingPrompt = meetingPrompt.visible && !!meetingPrompt.meeting && !shouldShowMainPill;
-    const meetingProvider = resolveMeetingPromptProvider(meetingPrompt.meeting?.provider);
+    const meetingProvider = resolveMeetingPromptProvider(meetingPrompt.meeting?.provider, meetingPrompt.meeting?.providerLabel);
     const meetingPromptDurationMs = Number.isFinite(meetingPrompt.durationMs)
-        ? Math.max(1000, meetingPrompt.durationMs || 4000)
-        : 4000;
+        ? Math.max(1000, meetingPrompt.durationMs || 12000)
+        : 12000;
     const shouldShowLanguageBadge = shouldShowMainPill && widgetMode !== 'record' && languageBadge.visible;
     const languageBadgeInlineLabel = languageBadge.mode === 'cloud-multilingual'
         ? 'Multilingual'
@@ -865,7 +921,7 @@ const App: React.FC = () => {
             </div>
 
             <div
-                className="absolute bottom-4 left-[250px] w-[280px] -translate-x-1/2 no-drag z-30 transition-all duration-200 ease-out"
+                className="absolute bottom-4 left-[200px] w-[370px] -translate-x-1/2 no-drag z-30 transition-all duration-200 ease-out"
                 aria-live="polite"
                 style={{
                     opacity: shouldShowMeetingPrompt ? 1 : 0,
@@ -889,37 +945,52 @@ const App: React.FC = () => {
                         backgroundColor: t.bg,
                         borderColor: t.border,
                         color: t.accent,
-                        width: '280px',
+                        width: '370px',
                         borderWidth: '1px',
                     }}
                 >
                     <button
                         type="button"
-                        className="absolute right-1.5 top-1.5 z-10 h-5 w-5 rounded-full inline-flex items-center justify-center opacity-60 transition-colors hover:bg-stone-500/10 hover:opacity-100"
+                        className="absolute right-1.5 top-1.5 z-10 h-6 w-6 rounded-full inline-flex items-center justify-center opacity-60 transition-colors hover:bg-stone-500/10 hover:opacity-100"
                         aria-label="Dismiss meeting prompt"
                         style={{ color: t.accent }}
                         onClick={dismissMeetingPrompt}
                     >
-                        <X size={11} />
+                        <X size={13} />
                     </button>
-                    <div className="flex items-center gap-3 px-3 py-2.5 pr-8">
-                        <div className="flex h-9 w-9 shrink-0 items-center justify-center">
-                            <img
-                                src={meetingProvider.logo}
-                                alt={meetingProvider.alt}
-                                className="h-7 w-7 object-contain"
-                                draggable={false}
-                            />
+                    <div className="flex items-center gap-2.5 py-3 pl-3.5 pr-9">
+                        <div className="flex h-7 w-7 shrink-0 items-center justify-center">
+                            {meetingProvider.logo ? (
+                                <img
+                                    src={meetingProvider.logo}
+                                    alt={meetingProvider.alt}
+                                    className="h-7 w-7 object-contain"
+                                    draggable={false}
+                                />
+                            ) : (
+                                <Video size={22} aria-label={meetingProvider.alt} />
+                            )}
                         </div>
-                        <div className="min-w-0 flex-1 truncate text-sm font-semibold leading-tight">
-                            {meetingProvider.name}
+                        <div className="min-w-0 flex-1">
+                            <div className="whitespace-nowrap text-sm font-semibold leading-tight">Meeting detected</div>
+                            <div className="mt-0.5 truncate text-xs leading-tight opacity-70" title={meetingProvider.name}>
+                                {meetingProvider.name}
+                            </div>
                         </div>
                         <button
                             type="button"
-                            className="h-8 shrink-0 rounded-md bg-[#4CAE6B] px-3 text-xs font-semibold text-white transition-all hover:opacity-90 active:scale-95"
+                            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[#4CAE6B] px-2.5 text-xs font-semibold text-white transition-all hover:opacity-90 active:scale-95"
+                            aria-label="Start recording"
                             onClick={startMeetingRecording}
                         >
-                            Start Recording
+                            <img
+                                src={escriboltMark}
+                                alt=""
+                                className="h-4 w-4 object-contain"
+                                style={{ filter: 'brightness(0) invert(1)' }}
+                                draggable={false}
+                            />
+                            Start recording
                         </button>
                     </div>
                     {shouldShowMeetingPrompt && (
@@ -936,6 +1007,67 @@ const App: React.FC = () => {
                     )}
                 </div>
             </div>
+
+            {/* Credits ran out and the live window is closed: ask here so it isn't missed. */}
+            {creditsPrompt.visible && isRecordListening && !idlePrompt.visible ? (
+                <div
+                    className="absolute left-[250px] -translate-x-1/2 no-drag z-40"
+                    style={{ bottom: '74px' }}
+                    onMouseEnter={() => {
+                        if (isElectronBridgeAvailable()) ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
+                    }}
+                    onMouseLeave={() => {
+                        if (isElectronBridgeAvailable()) ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
+                    }}
+                >
+                    <WidgetCreditsPrompt
+                        prompt={creditsPrompt}
+                        colors={{
+                            bg: t.bg,
+                            border: t.border,
+                            text: theme === 'black' ? '#ffffff' : '#111827',
+                            muted: theme === 'black' ? 'rgba(255, 255, 255, 0.62)' : 'rgba(17, 24, 39, 0.62)',
+                        }}
+                        onChoose={(choice) => {
+                            if (isElectronBridgeAvailable() && creditsPrompt.recordingId) {
+                                ipcRenderer.send('live-meeting:credits-choice', { recordingId: creditsPrompt.recordingId, choice });
+                            }
+                        }}
+                    />
+                </div>
+            ) : null}
+
+            {/* "Still in a meeting?" after a long silence; sits where the banner does. */}
+            {idlePrompt.visible && isRecordListening ? (
+                <div
+                    className="absolute left-[250px] -translate-x-1/2 no-drag z-40"
+                    style={{ bottom: '74px' }}
+                    onMouseEnter={() => {
+                        if (isElectronBridgeAvailable()) ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
+                    }}
+                    onMouseLeave={() => {
+                        if (isElectronBridgeAvailable()) ipcRenderer.send('record-widget:set-ignore-mouse-events', true, { forward: true });
+                    }}
+                >
+                    <MeetingIdlePrompt
+                        prompt={idlePrompt}
+                        colors={{
+                            bg: t.bg,
+                            border: t.border,
+                            text: theme === 'black' ? '#ffffff' : '#111827',
+                            muted: theme === 'black' ? 'rgba(255, 255, 255, 0.62)' : 'rgba(17, 24, 39, 0.62)',
+                        }}
+                        onKeep={() => {
+                            setIdlePrompt({ visible: false });
+                            if (isElectronBridgeAvailable()) ipcRenderer.send('record-widget:idle-keep');
+                        }}
+                        onStop={() => {
+                            setIdlePrompt({ visible: false });
+                            if (isElectronBridgeAvailable()) ipcRenderer.send('record-widget:idle-stop');
+                        }}
+                    />
+                </div>
+            ) : null}
 
             {/* Banner anchor stays fixed even after its related pill has finished. */}
             <div
@@ -1179,13 +1311,38 @@ const App: React.FC = () => {
                             </div>
                         </div>
 
+                        {isRecordListening && liveMeetingActive ? (
+                            // Outside the recording pill, like the language badge on the left.
+                            <button
+                                type="button"
+                                className="absolute top-1/2 z-30 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full no-drag active:scale-95 transition-all"
+                                style={{
+                                    left: 'calc(100% + 10px)',
+                                    background: t.bg,
+                                    border: `1px solid ${t.border}`,
+                                    color: theme === 'black' ? '#ffffff' : '#111827',
+                                }}
+                                onMouseEnter={() => {
+                                    if (isElectronBridgeAvailable()) ipcRenderer.send('record-widget:set-ignore-mouse-events', false);
+                                }}
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (isElectronBridgeAvailable()) ipcRenderer.send('live-meeting:open-window');
+                                }}
+                                aria-label="Show live transcript"
+                                title="Show live transcript"
+                            >
+                                <AlignLeft className="w-4 h-4" strokeWidth={2.25} />
+                            </button>
+                        ) : null}
+
                         {isRecordListening ? (
                             <div
                                 className="absolute left-1/2 bottom-0 z-20 flex h-4 -translate-x-1/2 translate-y-1/2 items-center rounded-md px-2 text-[9px] font-semibold tracking-[0.14em] tabular-nums no-drag"
                                 style={{
-                                    color: 'rgba(255, 255, 255, 0.84)',
-                                    background: 'rgba(16, 16, 16, 0.96)',
-                                    border: '1px solid rgba(255, 255, 255, 0.18)',
+                                    color: theme === 'black' ? 'rgba(255, 255, 255, 0.84)' : 'rgba(0, 0, 0, 0.84)',
+                                    background: theme === 'black' ? 'rgba(16, 16, 16, 0.96)' : 'rgba(255, 255, 255, 0.96)',
+                                    border: theme === 'black' ? '1px solid rgba(255, 255, 255, 0.18)' : '1px solid rgba(0, 0, 0, 0.18)',
                                 }}
                             >
                                 {recordTimerLabel}

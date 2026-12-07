@@ -1,3 +1,21 @@
+const LOCAL_STT_FAST_POLL_STAGES = new Set(['starting', 'downloading-model']);
+const LOCAL_STT_FAST_POLL_MS = 1000;
+
+function normalizeDownloadProgress(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const downloadedBytes = Number(raw.downloadedBytes);
+  const totalBytes = Number(raw.totalBytes);
+  if (!Number.isFinite(downloadedBytes) || downloadedBytes < 0) return null;
+  return {
+    downloadedBytes,
+    totalBytes: Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : null,
+  };
+}
+
+function localSttPollDelay(status = {}, pollMs = 5000) {
+  return LOCAL_STT_FAST_POLL_STAGES.has(status.stage) ? LOCAL_STT_FAST_POLL_MS : pollMs;
+}
+
 const LOCAL_STT_PREPARING_MESSAGE = 'Local speech is warming up the local model for this app session. Installed models usually need 10-40 seconds; first setup can take longer.';
 
 function normalizeLocalSttRuntimeStatus(raw = {}) {
@@ -24,6 +42,7 @@ function normalizeLocalSttRuntimeStatus(raw = {}) {
     startedAt: raw.startedAt || null,
     completedAt: raw.completedAt || null,
     durationMs: Number.isFinite(Number(raw.durationMs)) ? Number(raw.durationMs) : null,
+    progress: normalizeDownloadProgress(raw.progress),
   };
 }
 
@@ -82,6 +101,7 @@ function getLocalSpeechRuntimePayload(status = {}, { isLocalRoute = false } = {}
     stage: status.stage || null,
     model: status.model || null,
     durationMs: Number.isFinite(Number(status.durationMs)) ? Number(status.durationMs) : null,
+    progress: status.available === true ? null : normalizeDownloadProgress(status.progress),
   };
 }
 
@@ -131,7 +151,7 @@ function updateLocalSttRuntimeStatus(raw = {}, {
   setLocalSttRuntimeStatus(status);
   emitLocalSttRuntimeStatus();
   if (status.warming) {
-    scheduleLocalSttStatusPoll(status.stage === 'starting' ? 1000 : pollMs);
+    scheduleLocalSttStatusPoll(localSttPollDelay(status, pollMs));
   }
   return status;
 }
@@ -225,7 +245,7 @@ function scheduleLocalSttStatusPoll(delayMs = 5000, {
     refreshStatus()
       .then((status) => {
         if (status && status.warming) {
-          scheduleLocalSttStatusPoll(defaultPollMs, {
+          scheduleLocalSttStatusPoll(localSttPollDelay(status, defaultPollMs), {
             getLocalSttStatusPollTimer,
             setLocalSttStatusPollTimer,
             refreshLocalSttRuntimeStatus: refreshStatus,

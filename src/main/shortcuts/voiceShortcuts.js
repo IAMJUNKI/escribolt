@@ -16,6 +16,7 @@ function getShortcutsRuntimePayload({
   runtimeState = {},
   fnKeyHelperAvailable = false,
   fnKeyHelperLastError = '',
+  inputMonitoring = null,
   localSpeech = {},
   catalog = {},
 } = {}) {
@@ -24,10 +25,18 @@ function getShortcutsRuntimePayload({
     || shortcuts.quickNotePreset === 'fn_n_toggle'
     || shortcuts.recordModePreset === 'fn_r_toggle';
   const fnListenerSupported = platform === 'darwin';
-  const fnListenerAvailable = fnListenerEnabled && fnKeyHelperAvailable;
+  // The helper starts fine without Accessibility/Input Monitoring; macOS just never sends it keys.
+  const inputMonitoringMissing = fnListenerSupported
+    && fnListenerEnabled
+    && Boolean(inputMonitoring && inputMonitoring.status === 'denied');
+  const fnListenerAvailable = fnListenerEnabled && fnKeyHelperAvailable && !inputMonitoringMissing;
   const fnListenerReason = !fnListenerEnabled
     ? 'Disabled for current preset.'
-    : (fnListenerAvailable ? '' : (fnKeyHelperLastError || 'Unavailable.'));
+    : (fnListenerAvailable
+      ? ''
+      : (inputMonitoringMissing
+        ? `Needs Accessibility permission for ${inputMonitoring.hostApp || 'Escribolt'}.`
+        : (fnKeyHelperLastError || 'Unavailable.')));
   const active = runtimeState.active || {};
 
   return {
@@ -63,6 +72,7 @@ function getShortcutsRuntimePayload({
       fnListenerEnabled,
       fnListenerAvailable,
       fnListenerReason,
+      inputMonitoring: fnListenerSupported && inputMonitoring ? { ...inputMonitoring } : null,
     },
     localSpeech,
   };
@@ -656,6 +666,7 @@ function createVoiceShortcutsController({
   syncSettingsState = () => {},
   getFnKeyHelperAvailable = () => false,
   getFnKeyHelperLastError = () => '',
+  getInputMonitoringState = () => null,
   buildLocalSpeechRuntimePayloadForCurrentRoute = () => ({}),
   fnShortcutState,
   clearFnHoldTimer = () => {},
@@ -760,6 +771,7 @@ function createVoiceShortcutsController({
       runtimeState,
       fnKeyHelperAvailable: getFnKeyHelperAvailable(),
       fnKeyHelperLastError: getFnKeyHelperLastError(),
+      inputMonitoring: getInputMonitoringState(),
       catalog,
       localSpeech: buildLocalSpeechRuntimePayloadForCurrentRoute(),
     });

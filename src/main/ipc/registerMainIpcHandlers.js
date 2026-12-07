@@ -65,6 +65,7 @@ function registerMainIpcHandlers({
   notesData,
   recordingsData,
   chatsData,
+  flushLiveMeetingTranscripts = () => {},
   compressChatHistory,
   localSearchSpace,
   getByokApiKey,
@@ -95,6 +96,7 @@ function registerMainIpcHandlers({
   shell,
   runNativeFnKeyHelperAvailabilityProbe,
   runNativeFnKeyHelperPermissionCommand,
+  inputMonitoringMonitor,
   resolveNativeMacLoopbackHelperPath,
   runNativeMacSystemAudioPermissionPreflight,
   runNativeMacSystemAudioPermissionProbe,
@@ -103,7 +105,6 @@ function registerMainIpcHandlers({
   getScreenCapturePermissionStatus,
   desktopCapturer,
   requestMeetingPromptPermissions,
-  openMeetingPromptPermissionSettings,
   syncMeetingPromptWidget,
   dismissMeetingPrompt,
   startRecordingFromMeetingPrompt,
@@ -221,6 +222,9 @@ function registerMainIpcHandlers({
   hasStoredAuthJwt,
   getActiveAccountId = () => '',
   transcribeImportedAudioFile,
+  retryRecordingTranscription,
+  hasRecordingRetryAudio,
+  discardRecordingRetryAudio,
   probeAudioDurationMs,
   getFfmpegBinaryPath,
   addRecordingEntry,
@@ -285,7 +289,15 @@ function registerMainIpcHandlers({
     ipcMain,
     userSettingsStore,
     getNotesData: () => notesData,
-    getRecordingsData: () => recordingsData,
+    // A live meeting's newest words are saved first, so Ask answers from them.
+    getRecordingsData: () => {
+      try {
+        flushLiveMeetingTranscripts();
+      } catch (_error) {
+        // Answer from the last saved transcript.
+      }
+      return recordingsData;
+    },
     getChatsData: () => chatsData,
     getByokApiKey,
     readAuthJwtWithAutoRefresh,
@@ -323,6 +335,7 @@ function registerMainIpcHandlers({
     shell,
     runNativeFnKeyHelperAvailabilityProbe,
     runNativeFnKeyHelperPermissionCommand,
+    inputMonitoringMonitor,
     resolveNativeMacLoopbackHelperPath,
     runNativeMacSystemAudioPermissionPreflight,
     runNativeMacSystemAudioPermissionProbe,
@@ -335,8 +348,7 @@ function registerMainIpcHandlers({
   registerMeetingPromptIpc({
     ipcMain,
     requestMeetingPromptPermissions,
-    openMeetingPromptPermissionSettings,
-    syncMeetingPromptWidget,
+      syncMeetingPromptWidget,
     dismissMeetingPrompt,
     startRecordingFromMeetingPrompt,
   });
@@ -522,6 +534,9 @@ function registerMainIpcHandlers({
     hasStoredAuthJwt,
     getActiveAccountId,
     transcribeImportedAudioFile,
+    retryRecordingTranscription,
+    hasRecordingRetryAudio,
+    discardRecordingRetryAudio,
     probeAudioDurationMs,
     getFfmpegBinaryPath,
     addRecordingEntry,

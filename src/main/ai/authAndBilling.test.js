@@ -153,3 +153,31 @@ test('a late response from account A cannot clear or retry with account B', asyn
   assert.equal(clearCount, 0);
   assert.equal(callCount, 1);
 });
+
+test('credits running out in a meeting skips the generic "Recording warning" (the meeting explains it)', () => {
+  const { handleCloudTrialExhausted } = require('./authAndBilling');
+  const sent = [];
+  const shown = [];
+  class FakeNotification {
+    static isSupported() { return true; }
+    constructor(options) { this.options = options; }
+    show() { shown.push(this.options.body); }
+  }
+  const deps = {
+    settings: { mode: 'pro', syncSettings: { strictPrivacyMode: false }, processingModes: { dictation: 'cloud', meetingTranscription: 'cloud', aiActions: 'cloud', summaries: 'cloud' } },
+    persistSettings: () => {},
+    notificationClass: FakeNotification,
+    getLastNoticeAt: () => 0,
+    setLastNoticeAt: () => {},
+    sendDashboardCloudTrialExhausted: (payload) => sent.push(payload),
+  };
+  handleCloudTrialExhausted({ ...deps, detail: { service: 'stt', code: 'TRIAL_EXHAUSTED', intent: 'record' } });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(shown, []);
+  assert.deepEqual(deps.settings.processingModes, { dictation: 'local', meetingTranscription: 'local', aiActions: 'local', summaries: 'local' }, 'still switches to local processing');
+  assert.equal(deps.settings.syncSettings.strictPrivacyMode, false, 'storage is left alone');
+  // Dictation and AI actions still get the notice.
+  handleCloudTrialExhausted({ ...deps, detail: { service: 'stt', code: 'TRIAL_EXHAUSTED', intent: 'dictation' } });
+  assert.equal(sent.length, 1);
+  assert.equal(shown.length, 1);
+});

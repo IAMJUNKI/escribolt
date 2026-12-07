@@ -62,6 +62,7 @@ test('dashboard exposes only its approved IPC capabilities', async () => {
   await bridge.request('billing:get-subscription');
   await bridge.request('chat:v2:active');
   await bridge.request('sync:v2:set-cloud-policy', { entityType: 'note', id: 'note-1' });
+  await bridge.request('sync:delete-remote-copy', { entityType: 'notes', localId: 'note-1' });
   await bridge.request('sync:v2:duplicate-to-current-account', { entityType: 'note', id: 'note-1' });
   await bridge.request('sync:review-legacy', { action: 'acknowledge' });
   assert.deepEqual(invocations.map(([channel]) => channel), [
@@ -71,6 +72,7 @@ test('dashboard exposes only its approved IPC capabilities', async () => {
     'billing:get-subscription',
     'chat:v2:active',
     'sync:v2:set-cloud-policy',
+    'sync:delete-remote-copy',
     'sync:v2:duplicate-to-current-account',
     'sync:review-legacy',
   ]);
@@ -106,4 +108,54 @@ test('external links are available only on surfaces that render links', async ()
   assert.equal(widgetResult.status, 'error');
   assert.equal(widgetResult.message, 'External links are not allowed on widget');
   assert.deepEqual(widget.invocations, []);
+});
+
+test('dashboard allows the permission prompt channels', async () => {
+  const { bridge, invocations, listeners } = loadPreload('dashboard');
+  // Without these the toast hook's subscription throws and the dashboard renders blank.
+  for (const channel of [
+    'permissions:get-host-app',
+    'input-monitoring:get-state',
+    'input-monitoring:recheck',
+    'input-monitoring:open-settings',
+    'screen:get-access-status',
+    'screen:open-settings',
+  ]) {
+    await bridge.request(channel);
+  }
+  assert.equal(invocations.length, 6);
+  bridge.subscribe('input-monitoring:status-changed', () => {});
+  assert.ok(listeners.has('input-monitoring:status-changed'));
+  bridge.subscribe('record-mode:live-transcript', () => {});
+  assert.ok(listeners.has('record-mode:live-transcript'), 'live meeting transcript updates reach the dashboard');
+});
+
+test('the live meeting window can only read its meeting and stop the recording', async () => {
+  const { bridge, invocations, commands, listeners } = loadPreload('meeting');
+  await bridge.request('live-meeting:get-state');
+  bridge.command('record-widget:stop-recording');
+  bridge.command('live-meeting:open-in-dashboard');
+  bridge.subscribe('record-mode:live-transcript', () => {});
+  bridge.subscribe('live-meeting:state', () => {});
+  assert.equal(invocations.length, 1);
+  assert.ok(listeners.has('record-mode:live-transcript'));
+  bridge.command('live-meeting:ask', { prompt: 'What did I miss?' });
+  bridge.command('live-meeting:resume');
+  assert.equal(commands.length, 4);
+  assert.throws(() => bridge.request('get-notes-data'), /not allowed/);
+  assert.throws(() => bridge.request('recordings:delete'), /not allowed/);
+});
+
+test('the widget can reopen the live meeting window', () => {
+  const { bridge, commands, listeners } = loadPreload('widget');
+  bridge.command('live-meeting:open-window');
+  bridge.subscribe('live-meeting:availability', () => {});
+  assert.deepEqual(commands[0], ['live-meeting:open-window']);
+  assert.ok(listeners.has('live-meeting:availability'));
+});
+
+test('the dashboard can mirror the meeting chat to the live meeting window', () => {
+  const { bridge, commands } = loadPreload('dashboard');
+  bridge.command('live-meeting:chat-mirror', { recordingId: 'r1', messages: [] });
+  assert.equal(commands[0][0], 'live-meeting:chat-mirror');
 });

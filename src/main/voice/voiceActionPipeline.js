@@ -1,3 +1,41 @@
+const { createStreamUsageReporter } = require('./streamUsageReporter');
+const { buildUtterancesFromWhisperSegments } = require('../recordMode/speakerLabels');
+const { countDeepgramLanguages, dominantLanguage } = require('./detectedLanguage');
+const {
+  DEEPGRAM_BATCH_MODEL_NOVA3,
+  resolveSpeechPlanForSettings,
+} = require('./sttConfig');
+
+/**
+ * Encode audio for a cloud upload (Opus is ~8x smaller than 16 kHz PCM WAV).
+ * Falls back to the original file if encoding is unavailable or fails.
+ */
+async function prepareCloudUploadAudio(audioPath, encodeAudioForCloudUpload, logger = console) {
+  if (typeof encodeAudioForCloudUpload !== 'function') {
+    return { path: audioPath, cleanup: async () => {} };
+  }
+  try {
+    const encoded = await encodeAudioForCloudUpload(audioPath);
+    if (encoded && encoded.path) {
+      return {
+        path: encoded.path,
+        cleanup: typeof encoded.cleanup === 'function' ? encoded.cleanup : async () => {},
+      };
+    }
+  } catch (error) {
+    logger.warn('[stt-router] Cloud upload encoding failed; sending original audio:', error && error.message ? error.message : error);
+  }
+  return { path: audioPath, cleanup: async () => {} };
+}
+
+/** Send to the dictation widget, if its window still exists (it may have crashed or closed). */
+function sendToWidget(mainWindow, channel, ...args) {
+  if (!mainWindow || (typeof mainWindow.isDestroyed === 'function' && mainWindow.isDestroyed())) return false;
+  if (!mainWindow.webContents) return false;
+  mainWindow.webContents.send(channel, ...args);
+  return true;
+}
+
 function createExpectedDictationCancelError(message, code = 'DICTATION_EXPECTED_CANCEL') {
   const error = new Error(message || 'Dictation was cancelled intentionally.');
   error.code = code;
@@ -145,6 +183,11 @@ function createDictationPasteController({
 
   return {
     getLastDictationTranscript: () => lastDictationTranscript,
+    // Seeded from dictation history at startup, cleared when the user
+    // deletes that entry or clears history.
+    setLastDictationTranscript: (text) => {
+      lastDictationTranscript = typeof text === 'string' ? text : '';
+    },
     pasteDictationTranscript,
     pasteLastDictationTranscript,
     reportDictationPasteFailure,
@@ -160,6 +203,7 @@ async function transcribeAudioPathWithRouting(audioPath, {
   logContext = 'ask-listen',
   includeRoute = false,
   allowLocalFallback = null,
+  diarize = false,
 } = {}, {
   getSttRoutingPreview,
   resolveDeepgramBatchLanguage,
@@ -177,6 +221,7 @@ async function transcribeAudioPathWithRouting(audioPath, {
   handleCloudTrialExhausted,
   refreshAuthToken,
   getByokApiKey,
+  encodeAudioForCloudUpload = null,
   logger = console,
 } = {}) {
   if (!audioPath || typeof audioPath !== 'string') {
@@ -190,25 +235,53 @@ async function transcribeAudioPathWithRouting(audioPath, {
   const settings = getSettings() || {};
   const configuredByokSttModel = String(settings?.aiEngine?.sttModel || '').trim();
   const selectedByokSttModel = configuredByokSttModel || byokDeepgramModel;
-  const resolvedProLanguage = resolveDeepgramBatchLanguage(proModel, proLanguage);
-  const resolvedByokDeepgramLanguage = resolveDeepgramBatchLanguage(selectedByokSttModel, byokDeepgramLanguage);
-  const localWhisperLanguage = resolveLocalWhisperLanguageForSettings(settings.aiEngine || {}, resolveDefaultNova3Language());
+  // One shared language + vocabulary plan for dictation and meetings.
+  const speechPlan = resolveSpeechPlanForSettings(settings.aiEngine || {}, {
+    intent,
+    defaultLanguage: resolveDefaultNova3Language(),
+  });
+  const planLanguageForModel = (model) => (
+    String(model || '').trim().toLowerCase() === DEEPGRAM_BATCH_MODEL_NOVA3 ? speechPlan.cloudLanguage : null
+  );
+  const resolvedProLanguage = resolveDeepgramBatchLanguage(proModel, proLanguage || planLanguageForModel(proModel));
+  const resolvedByokDeepgramLanguage = resolveDeepgramBatchLanguage(
+    selectedByokSttModel,
+    byokDeepgramLanguage || planLanguageForModel(selectedByokSttModel)
+  );
+  const localWhisperLanguage = resolveLocalWhisperLanguageForSettings(
+    settings.aiEngine || {},
+    resolveDefaultNova3Language(),
+    { intent }
+  );
   const buildLocalTranscribePayload = () => ({
     audio_path: audioPath,
     ...(localWhisperLanguage ? { language: localWhisperLanguage } : {}),
+    // Whisper uses the vocabulary as a short glossary prompt.
+    ...(speechPlan.vocabulary.length ? { vocabulary: speechPlan.vocabulary } : {}),
+    // Meetings with speaker labels: timed segments let the app find "You".
+    ...(diarize === true ? { timestamps: true } : {}),
   });
   const adapter = sttRouter.getAdapterForRoute(batchPlan.route);
   const canFallBackToLocal = shouldAllowLocalSttFallback({ intent, allowLocalFallback });
-  const returnTranscript = (text, route) => {
+  // The user's key terms and preferred languages apply to batch audio too
+  // (meetings benefit most from names and jargon).
+  const cloudKeyterms = speechPlan.cloudKeyterms;
+  const cloudLanguageHints = speechPlan.languageHints;
+  const returnTranscript = (text, route, utterances = []) => {
     const cleanText = String(text || '').trim();
-    return includeRoute ? { text: cleanText, route } : cleanText;
+    return includeRoute
+      ? { text: cleanText, route, utterances: Array.isArray(utterances) ? utterances : [] }
+      : cleanText;
   };
-  const returnLocalTranscript = (text) => returnTranscript(text, {
+  // The local backend also reports the language Whisper used (detected
+  // when none was set).
+  const returnLocalTranscript = (localResult = {}) => returnTranscript(localResult.text, {
     provider: 'local',
     mode: 'local',
     transport: 'local',
     language: localWhisperLanguage || 'auto',
-  });
+    detectedLanguage: typeof localResult.language === 'string' ? localResult.language : '',
+  }, buildUtterancesFromWhisperSegments(localResult.segments || []));
   logger.log(`[stt-router][${logContext}] adapter=${batchPlan.adapter.id}, transport=${batchPlan.route.transport}, mode=${batchPlan.route.mode}, provider=${batchPlan.route.provider}`);
 
   if (isRoutePlanLocal(batchPlan)) {
@@ -216,7 +289,7 @@ async function transcribeAudioPathWithRouting(audioPath, {
     if (localResult.status !== 'success') {
       throw new Error(localResult.message || 'Local transcription failed');
     }
-    return returnLocalTranscript(localResult.text);
+    return returnLocalTranscript(localResult);
   }
 
   if (batchPlan.route.mode === 'pro') {
@@ -226,20 +299,29 @@ async function transcribeAudioPathWithRouting(audioPath, {
       throw new Error('PRO authentication is required for speech transcription');
     }
 
+    const cloudUpload = await prepareCloudUploadAudio(audioPath, encodeAudioForCloudUpload, logger);
+    const proFeatureOptions = {
+      diarize: diarize === true,
+      keyterms: cloudKeyterms,
+      languageHints: cloudLanguageHints,
+    };
     let result;
     try {
-      result = await adapter.transcribeBatch(audioPath, {
+      result = await adapter.transcribeBatch(cloudUpload.path, {
         jwt,
         model: proModel,
         language: resolvedProLanguage,
         serverUrl: backendBaseUrl,
         deviceIdHash,
+        ...proFeatureOptions,
       });
     } catch (proSttError) {
       if (isTrialExhaustedResponseError(proSttError)) {
         handleCloudTrialExhausted({
           service: 'stt',
           code: 'TRIAL_EXHAUSTED',
+          // Meetings tell the user in the live window / widget instead.
+          intent,
         });
         if (!canFallBackToLocal) {
           throw proSttError;
@@ -248,7 +330,7 @@ async function transcribeAudioPathWithRouting(audioPath, {
         if (localFallback.status !== 'success') {
           throw proSttError;
         }
-        return returnLocalTranscript(localFallback.text);
+        return returnLocalTranscript(localFallback);
       }
       if (proSttError.message && proSttError.message.includes('TOKEN_EXPIRED')) {
         logger.log(`[stt-router][${logContext}] TOKEN_EXPIRED during adapter call — refreshing and retrying`);
@@ -257,12 +339,13 @@ async function transcribeAudioPathWithRouting(audioPath, {
           throw proSttError;
         }
         try {
-          result = await adapter.transcribeBatch(audioPath, {
+          result = await adapter.transcribeBatch(cloudUpload.path, {
             jwt: refreshedJwt,
             model: proModel,
             language: resolvedProLanguage,
             serverUrl: backendBaseUrl,
             deviceIdHash,
+            ...proFeatureOptions,
           });
         } catch (retryError) {
           if (!canFallBackToLocal) {
@@ -274,7 +357,7 @@ async function transcribeAudioPathWithRouting(audioPath, {
           if (localFallback.status !== 'success') {
             throw retryError;
           }
-          return returnLocalTranscript(localFallback.text);
+          return returnLocalTranscript(localFallback);
         }
       } else {
         if (!canFallBackToLocal) {
@@ -286,8 +369,10 @@ async function transcribeAudioPathWithRouting(audioPath, {
         if (localFallback.status !== 'success') {
           throw proSttError;
         }
-        return returnLocalTranscript(localFallback.text);
+        return returnLocalTranscript(localFallback);
       }
+    } finally {
+      await cloudUpload.cleanup();
     }
 
     return returnTranscript(result && result.text, {
@@ -296,7 +381,9 @@ async function transcribeAudioPathWithRouting(audioPath, {
       transport: 'https-relay',
       model: (result && result.model) || proModel,
       language: (result && result.language) || resolvedProLanguage,
-    });
+      detectedLanguage: (result && result.detectedLanguage) || '',
+      diarized: diarize === true,
+    }, result && result.utterances);
   }
 
   const provider = batchPlan.route.provider === 'groq'
@@ -309,13 +396,24 @@ async function transcribeAudioPathWithRouting(audioPath, {
     throw new Error(`Missing BYOK API key for ${provider}`);
   }
 
-  const result = provider === 'deepgram'
-    ? await adapter.transcribeBatch(audioPath, {
-      apiKey,
-      model: selectedByokSttModel,
-      language: resolvedByokDeepgramLanguage,
-    })
-    : await adapter.transcribeBatch(audioPath, { apiKey, model: selectedByokSttModel });
+  let result;
+  if (provider === 'deepgram') {
+    const cloudUpload = await prepareCloudUploadAudio(audioPath, encodeAudioForCloudUpload, logger);
+    try {
+      result = await adapter.transcribeBatch(cloudUpload.path, {
+        apiKey,
+        model: selectedByokSttModel,
+        language: resolvedByokDeepgramLanguage,
+        diarize: diarize === true,
+        keyterms: cloudKeyterms,
+        languageHints: cloudLanguageHints,
+      });
+    } finally {
+      await cloudUpload.cleanup();
+    }
+  } else {
+    result = await adapter.transcribeBatch(audioPath, { apiKey, model: selectedByokSttModel });
+  }
 
   return returnTranscript(result && result.text, {
     provider,
@@ -323,7 +421,9 @@ async function transcribeAudioPathWithRouting(audioPath, {
     transport: provider === 'deepgram' ? 'https-pre-recorded' : batchPlan.route.transport,
     model: (result && result.model) || selectedByokSttModel,
     language: provider === 'deepgram' ? ((result && result.language) || resolvedByokDeepgramLanguage) : undefined,
-  });
+    detectedLanguage: (result && result.detectedLanguage) || '',
+    diarized: provider === 'deepgram' && diarize === true,
+  }, result && result.utterances);
 }
 
 async function runStreamingDictationPipeline({ sessionId, actionMode, dashboardWasFocused, plan } = {}, {
@@ -358,6 +458,7 @@ async function runStreamingDictationPipeline({ sessionId, actionMode, dashboardW
   pasteDictationTranscript,
   reportDictationPasteFailure = () => {},
   hideMainWidgetWindowIfUnused = () => {},
+  onDictationOutcome = () => {},
   logger = console,
 } = {}) {
   if (!sessionId) {
@@ -378,6 +479,13 @@ async function runStreamingDictationPipeline({ sessionId, actionMode, dashboardW
   const fallbackFinalTranscripts = adoptedSession ? adoptedSession.fallbackFinalTranscripts : [];
   let lastFallbackFinal = adoptedSession ? adoptedSession.lastFallbackFinal : '';
   let latestProvisionalTranscript = adoptedSession ? (adoptedSession.latestProvisionalTranscript || '') : '';
+  // Languages Deepgram heard, and the language the stream asked for.
+  const languageCounts = adoptedSession
+    ? (adoptedSession.languageCounts || (adoptedSession.languageCounts = new Map()))
+    : new Map();
+  let requestedLanguage = adoptedSession && adoptedSession.streamingConfig
+    ? adoptedSession.streamingConfig.language
+    : '';
   let recordedAudioPath = '';
   let captureErrorCode = '';
   let captureErrorMessage = '';
@@ -446,6 +554,7 @@ async function runStreamingDictationPipeline({ sessionId, actionMode, dashboardW
       wsAuthType = 'token';
     }
 
+    requestedLanguage = streamingConfig.language;
     const latestSettings = getSettings() || {};
     const streamingKeyterms = resolveKeytermsForStreaming(latestSettings?.aiEngine || {});
     logger.log(`[stt-router][dictation-streaming] Nova-3 profile=${streamingConfig.streamingProfile} language=${streamingConfig.language}`);
@@ -456,7 +565,19 @@ async function runStreamingDictationPipeline({ sessionId, actionMode, dashboardW
       model: streamingConfig.model,
       endpoint: streamingConfig.endpoint,
       language: streamingConfig.language,
+      languageHints: streamingConfig.languageHints || [],
       keyterms: streamingKeyterms,
+      onUsage: plan.route.mode === 'pro'
+        ? (usage) => {
+          void createStreamUsageReporter({
+            sttRouter,
+            readAuthJwtWithAutoRefresh,
+            getDeviceIdHash,
+            backendBaseUrl,
+            logger,
+          })(usage);
+        }
+        : undefined,
       onTurnInfo: ({ text, eventType, turnIndex }) => {
         if (sessionId !== getActiveSessionId()) return;
         const clean = String(text || '').trim();
@@ -468,12 +589,13 @@ async function runStreamingDictationPipeline({ sessionId, actionMode, dashboardW
           lastFallbackFinal = clean;
         }
       },
-      onTranscript: ({ text, isFinal, eventType }) => {
+      onTranscript: ({ text, isFinal, eventType, raw }) => {
         if (sessionId !== getActiveSessionId()) return;
         const clean = String(text || '').trim();
         if (!clean) return;
         latestProvisionalTranscript = clean;
         if (!isFinal) return;
+        countDeepgramLanguages(raw, languageCounts);
         if (clean !== lastFallbackFinal) {
           fallbackFinalTranscripts.push(clean);
           lastFallbackFinal = clean;
@@ -640,7 +762,7 @@ async function runStreamingDictationPipeline({ sessionId, actionMode, dashboardW
       setDictationLifecycleState(dictationLifecycleStates.PROCESSING, 'streaming recording finished');
       const mainWindow = getMainWindow();
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('processing', actionMode);
+        sendToWidget(mainWindow, 'processing', actionMode);
       }
     }
   }
@@ -692,21 +814,32 @@ async function runStreamingDictationPipeline({ sessionId, actionMode, dashboardW
   }
 
   const mainWindow = getMainWindow();
+  const streamedRoute = {
+    ...plan.route,
+    language: requestedLanguage || plan.route.language,
+    detectedLanguage: dominantLanguage(languageCounts),
+  };
   if (isQuickNoteAction) {
     handleQuickNoteCompletion(finalTranscript);
+    onDictationOutcome({
+      sessionId, actionMode, status: 'completed', rawText: finalTranscript, route: streamedRoute, streaming: true,
+    });
   } else {
     const pastePromise = pasteDictationTranscript(finalTranscript);
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('reset');
+      sendToWidget(mainWindow, 'reset');
     }
     const pasteResult = await pastePromise;
+    onDictationOutcome({
+      sessionId, actionMode, status: 'completed', rawText: finalTranscript, route: streamedRoute, streaming: true, deliveryResult: pasteResult,
+    });
     if (sessionId !== getActiveSessionId()) return;
     reportDictationPasteFailure(pasteResult, '[dictation][streaming]');
   }
 
   hideMainWidgetWindowIfUnused();
   if (isQuickNoteAction && mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('reset');
+    sendToWidget(mainWindow, 'reset');
   }
 
   if (maxDurationReached) {
@@ -749,6 +882,7 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
   emitVoiceActionStatus = () => {},
   teardownSpeculativeSession = () => false,
   disarmDictationCapture = () => {},
+  onDictationOutcome = () => {},
   logger = console,
 } = {}) {
   if (!sessionId) {
@@ -814,12 +948,13 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
           clearFnHoldTimer();
           clearPendingVoiceActionStart();
           setActiveVoiceActionContext(null);
-          mainWindow.webContents.send('reset');
+          sendToWidget(mainWindow, 'reset');
           hideMainWidgetWindowIfUnused();
           return;
         }
         if (isExpectedCancelError(streamError)) {
           logger.log(`[stt-router][dictation] Streaming cancelled intentionally: ${streamError.code || streamError.message}`);
+          onDictationOutcome({ sessionId, actionMode, status: 'cancelled' });
           setIsRecording(false);
           setDictationLifecycleState(dictationLifecycleStates.IDLE, 'streaming expected cancel');
           fnShortcutState.toggleActive = false;
@@ -827,7 +962,7 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
           clearFnHoldTimer();
           clearPendingVoiceActionStart();
           setActiveVoiceActionContext(null);
-          mainWindow.webContents.send('reset');
+          sendToWidget(mainWindow, 'reset');
           hideMainWidgetWindowIfUnused();
           return;
         }
@@ -849,7 +984,7 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
           if (capturedFallback.captureCompleted) {
             setIsRecording(false);
             setDictationLifecycleState(dictationLifecycleStates.PROCESSING, 'speculative capture ready for batch fallback');
-            mainWindow.webContents.send('processing', actionMode);
+            sendToWidget(mainWindow, 'processing', actionMode);
           }
         }
 
@@ -867,11 +1002,12 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
           try {
             logger.warn(`[stt-router][dictation] Streaming failed, retrying with batch transcription on captured stream audio: ${streamError.message}`);
             const fallbackTranscript = await runWithTimeout(
+              // Language comes from the shared speech settings (same as
+              // the stream that just failed).
               () => transcribeAudioPathWithRouting(fallbackAudioPath, {
                 proModel: proSttModel,
-                proLanguage: proSttLanguage,
                 byokDeepgramModel: proSttModel,
-                byokDeepgramLanguage: proSttLanguage,
+                includeRoute: true,
               }),
               {
                 timeoutMs: dictationCapturedFallbackTimeoutMs,
@@ -879,22 +1015,34 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
               }
             );
             if (sessionId !== getActiveSessionId()) return;
-            const cleanedFallbackTranscript = String(fallbackTranscript || '').trim();
+            const fallbackText = fallbackTranscript && typeof fallbackTranscript === 'object'
+              ? fallbackTranscript.text
+              : fallbackTranscript;
+            const fallbackRoute = fallbackTranscript && typeof fallbackTranscript === 'object'
+              ? fallbackTranscript.route
+              : null;
+            const cleanedFallbackTranscript = String(fallbackText || '').trim();
             if (cleanedFallbackTranscript) {
               let didResetPillForPaste = false;
               if (isQuickNoteAction) {
                 handleQuickNoteCompletion(cleanedFallbackTranscript);
+                onDictationOutcome({
+                  sessionId, actionMode, status: 'completed', rawText: cleanedFallbackTranscript, route: fallbackRoute,
+                });
               } else {
                 const pastePromise = pasteDictationTranscript(cleanedFallbackTranscript);
-                mainWindow.webContents.send('reset');
+                sendToWidget(mainWindow, 'reset');
                 didResetPillForPaste = true;
                 const pasteResult = await pastePromise;
+                onDictationOutcome({
+                  sessionId, actionMode, status: 'completed', rawText: cleanedFallbackTranscript, route: fallbackRoute, deliveryResult: pasteResult,
+                });
                 if (sessionId !== getActiveSessionId()) return;
                 reportDictationPasteFailure(pasteResult, '[dictation][streaming-fallback]');
               }
               hideMainWidgetWindowIfUnused();
               if (!didResetPillForPaste) {
-                mainWindow.webContents.send('reset');
+                sendToWidget(mainWindow, 'reset');
               }
               setDictationLifecycleState(dictationLifecycleStates.IDLE, 'streaming fallback batch complete');
               fnShortcutState.toggleActive = false;
@@ -924,13 +1072,23 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
           logger.warn(`[stt-router][dictation] Streaming and captured fallbacks failed, and no live capture is possible (user already released key). Aborting cleanly: ${streamError.message}${fallbackFailureSuffix}`);
           setIsRecording(false);
           showMainWidgetErrorBanner(getFailureBannerMessage(bannerSourceError));
+          onDictationOutcome({
+            sessionId,
+            actionMode,
+            status: 'failed',
+            route: plan.route,
+            streaming: true,
+            error: getFailureBannerMessage(bannerSourceError),
+            // The words are still in this recording: kept so they can be transcribed again.
+            audioPath: fallbackAudioPath,
+          });
           setDictationLifecycleState(dictationLifecycleStates.IDLE, 'streaming failed clean abort');
           fnShortcutState.toggleActive = false;
           fnShortcutState.holdStarted = false;
           clearFnHoldTimer();
           clearPendingVoiceActionStart();
           setActiveVoiceActionContext(null);
-          mainWindow.webContents.send('reset');
+          sendToWidget(mainWindow, 'reset');
           hideMainWidgetWindowIfUnused();
           return;
         }
@@ -970,7 +1128,7 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
 
     setIsRecording(false);
     setDictationLifecycleState(dictationLifecycleStates.PROCESSING, 'batch recording finished');
-    getMainWindow().webContents.send('processing', actionMode);
+    sendToWidget(getMainWindow(), 'processing', actionMode);
 
     let transcribeResult = null;
 
@@ -998,6 +1156,7 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
     } catch (sttError) {
       if (sessionId !== getActiveSessionId()) return;
       logger.warn('[stt-router][dictation] Adapter transcription failed:', sttError.message);
+      if (sttError && typeof sttError === 'object' && audioPath) sttError.dictationAudioPath = audioPath;
       throw sttError;
     }
 
@@ -1011,9 +1170,12 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
       const transcribedText = String(transcribeResult.text || '').trim();
       if (transcribedText) {
         const pastePromise = pasteDictationTranscript(transcribedText);
-        mainWindow.webContents.send('reset');
+        sendToWidget(mainWindow, 'reset');
         didResetPillForPaste = true;
         const pasteResult = await pastePromise;
+        onDictationOutcome({
+          sessionId, actionMode, status: 'completed', rawText: transcribedText, route: transcribeResult.route, deliveryResult: pasteResult,
+        });
         if (sessionId !== getActiveSessionId()) return;
         reportDictationPasteFailure(pasteResult, 'dictation');
       }
@@ -1021,12 +1183,15 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
 
     hideMainWidgetWindowIfUnused();
     if (!didResetPillForPaste) {
-      mainWindow.webContents.send('reset');
+      sendToWidget(mainWindow, 'reset');
     }
 
     if (isQuickNoteAction && transcribeResult.text) {
       const transcribedText = String(transcribeResult.text || '').trim();
       handleQuickNoteCompletion(transcribedText);
+      onDictationOutcome({
+        sessionId, actionMode, status: 'completed', rawText: transcribedText, route: transcribeResult.route,
+      });
     }
     setDictationLifecycleState(dictationLifecycleStates.IDLE, 'batch dictation complete');
     fnShortcutState.toggleActive = false;
@@ -1041,9 +1206,17 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
     const activeVoiceActionContext = getActiveVoiceActionContext();
     if (isExpectedCancelError(error)) {
       logger.log(`[dictation] pipeline cancelled intentionally: ${error.code || error.message}`);
+      onDictationOutcome({ sessionId, actionMode, status: 'cancelled' });
     } else {
       logger.error('Voice action pipeline failed:', error.message);
       const bannerMessage = getFailureBannerMessage(error);
+      onDictationOutcome({
+        sessionId,
+        actionMode,
+        status: 'failed',
+        error: bannerMessage,
+        audioPath: error && typeof error.dictationAudioPath === 'string' ? error.dictationAudioPath : '',
+      });
       emitVoiceActionStatus(actionMode, 'error', {
         source: activeVoiceActionContext && activeVoiceActionContext.activationSource,
         message: bannerMessage,
@@ -1061,7 +1234,7 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
     if (!stoppedSpeculativeCapture) {
       disarmDictationCapture();
     }
-    getMainWindow().webContents.send('reset');
+    sendToWidget(getMainWindow(), 'reset');
   }
 }
 
@@ -1118,6 +1291,8 @@ function createVoiceActionPipelineController({
   emitVoiceActionStatus = () => {},
   teardownSpeculativeSession = () => false,
   disarmDictationCapture = () => {},
+  encodeAudioForCloudUpload = null,
+  onDictationOutcome = () => {},
   logger = console,
 } = {}) {
   function controllerRunStreamingDictationPipeline({ sessionId, actionMode, dashboardWasFocused, plan } = {}) {
@@ -1153,6 +1328,7 @@ function createVoiceActionPipelineController({
       pasteDictationTranscript,
       reportDictationPasteFailure,
       hideMainWidgetWindowIfUnused,
+      onDictationOutcome,
       logger,
     });
   }
@@ -1166,6 +1342,7 @@ function createVoiceActionPipelineController({
     logContext = 'ask-listen',
     includeRoute = false,
     allowLocalFallback = null,
+    diarize = false,
   } = {}) {
     return transcribeAudioPathWithRouting(audioPath, {
       proModel,
@@ -1176,7 +1353,9 @@ function createVoiceActionPipelineController({
       logContext,
       includeRoute,
       allowLocalFallback,
+      diarize,
     }, {
+      encodeAudioForCloudUpload,
       getSttRoutingPreview,
       resolveDeepgramBatchLanguage,
       resolveLocalWhisperLanguageForSettings,
@@ -1231,6 +1410,7 @@ function createVoiceActionPipelineController({
       emitVoiceActionStatus,
       teardownSpeculativeSession,
       disarmDictationCapture,
+      onDictationOutcome,
       logger,
     });
   }

@@ -159,14 +159,14 @@ class HttpLlmAdapter extends BaseLlmAdapter {
     return body;
   }
 
-  async _request({ apiKey, model, messages, tools, maxTokens, stream = false }) {
+  async _request({ apiKey, model, messages, tools, maxTokens, stream = false, signal }) {
     const body = this.definition.protocol === 'openai-compatible'
       ? this._buildOpenAiBody({ messages, model, tools, maxTokens, stream })
       : this.definition.protocol === 'anthropic'
         ? this._buildAnthropicBody({ messages, model, tools, maxTokens, stream })
         : this._buildGeminiBody({ messages, tools, maxTokens });
     const response = await fetch(this._endpoint(model, stream), {
-      method: 'POST', headers: this._headers(apiKey), body: JSON.stringify(body),
+      method: 'POST', headers: this._headers(apiKey), body: JSON.stringify(body), ...(signal ? { signal } : {}),
     });
     if (!response.ok) {
       await response.text().catch(() => '');
@@ -204,13 +204,15 @@ class HttpLlmAdapter extends BaseLlmAdapter {
     return this._normalizeCompletion(await response.json(), selectedModel);
   }
 
-  async stream({ prompt, selectedText, messages, apiKey, model, tools = [], maxTokens = 2048 } = {}, onEvent = () => {}) {
+  async stream({ prompt, selectedText, messages, apiKey, model, tools = [], maxTokens = 2048, signal } = {}, onEvent = () => {}) {
     if (!String(apiKey || '').trim()) throw normalizeProviderError({ provider: this.provider, model, message: `Missing API key for ${this.provider}` });
     const selectedModel = String(model || this.definition.defaultModel).trim();
     let response;
     try {
-      response = await this._request({ apiKey, model: selectedModel, messages: asMessages({ messages, prompt, selectedText }), tools: normalizeToolDefinitions(tools), maxTokens, stream: true });
+      response = await this._request({ apiKey, model: selectedModel, messages: asMessages({ messages, prompt, selectedText }), tools: normalizeToolDefinitions(tools), maxTokens, stream: true, signal });
     } catch (error) {
+      // Stopped by the user: not a provider failure.
+      if (error && error.name === 'AbortError') throw error;
       const normalized = error && error.code === 'BYOK_PROVIDER_ERROR'
         ? error
         : normalizeProviderError({ provider: this.provider, model: selectedModel, status: error?.status || 0, message: error?.message || 'Provider streaming request failed' });

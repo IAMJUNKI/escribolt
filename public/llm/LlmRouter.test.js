@@ -3,9 +3,10 @@ const test = require('node:test');
 
 const { LlmRouter } = require('./LlmRouter');
 
-function createRouter(settings) {
+function createRouter(settings, authState = {}) {
   return new LlmRouter({
     getSettings: () => settings,
+    getAuthState: () => authState,
   });
 }
 
@@ -46,7 +47,7 @@ test('summary route uses summaries processing setting independently', () => {
   const router = createRouter(createSettings({
     aiActions: 'local',
     summaries: 'cloud',
-  }, 'local'));
+  }, 'pro'));
 
   const plan = router.createSessionPlan({ intent: 'recording-summary' });
 
@@ -58,7 +59,7 @@ test('summary route can be local while chat route is cloud', () => {
   const router = createRouter(createSettings({
     aiActions: 'cloud',
     summaries: 'local',
-  }, 'local'));
+  }, 'pro'));
 
   const summaryPlan = router.createSessionPlan({ intent: 'recording-summary' });
   const chatPlan = router.createSessionPlan({ intent: 'global-ask' });
@@ -67,21 +68,56 @@ test('summary route can be local while chat route is cloud', () => {
   assert.equal(chatPlan.route.mode, 'pro');
 });
 
-test('cloud route uses BYOK when the selected provider has a key', () => {
+test('without a cloud provider (local mode) a workflow set to Cloud still runs on this Mac', () => {
+  const router = createRouter(createSettings({
+    aiActions: 'cloud',
+    summaries: 'cloud',
+  }, 'local'), { isLoggedIn: true, plan: 'pro' });
+
+  assert.equal(router.createSessionPlan({ intent: 'recording-summary' }).route.mode, 'local');
+  assert.equal(router.createSessionPlan({ intent: 'global-ask' }).route.mode, 'local');
+});
+
+test('PRO mode stays on managed routing when a BYOK key is also present', () => {
   const settings = createSettings({
     aiActions: 'cloud',
     summaries: 'cloud',
-  }, 'local');
+    }, 'pro');
   settings.aiEngine.apiKeys.openai.present = true;
 
-  const router = createRouter(settings);
+  const router = createRouter(settings, { isLoggedIn: true, plan: 'pro' });
   const summaryPlan = router.createSessionPlan({ intent: 'recording-summary' });
   const chatPlan = router.createSessionPlan({ intent: 'global-ask' });
 
-  assert.equal(summaryPlan.route.mode, 'byok');
-  assert.equal(chatPlan.route.mode, 'byok');
-  assert.equal(summaryPlan.route.provider, 'openai');
-  assert.equal(chatPlan.route.provider, 'openai');
+    assert.equal(summaryPlan.route.mode, 'pro');
+    assert.equal(chatPlan.route.mode, 'pro');
+    assert.equal(summaryPlan.route.provider, 'escribolt');
+    assert.equal(chatPlan.route.provider, 'escribolt');
+});
+
+test('Community PRO route is limited to Hercules', () => {
+    const settings = createSettings({ aiActions: 'cloud', summaries: 'cloud' }, 'pro');
+    settings.aiEngine.llmModel = 'zeus';
+    const plan = createRouter(settings, { isLoggedIn: true, plan: 'free' }).createSessionPlan({ intent: 'global-ask' });
+    assert.equal(plan.route.mode, 'pro');
+    assert.equal(plan.route.modelAlias, 'hercules');
+});
+
+test('BYOK mode uses the selected provider when its key is present', () => {
+    const settings = createSettings({
+        aiActions: 'cloud',
+        summaries: 'cloud',
+    }, 'byok');
+    settings.aiEngine.apiKeys.openai.present = true;
+
+    const router = createRouter(settings);
+    const summaryPlan = router.createSessionPlan({ intent: 'recording-summary' });
+    const chatPlan = router.createSessionPlan({ intent: 'global-ask' });
+
+    assert.equal(summaryPlan.route.mode, 'byok');
+    assert.equal(chatPlan.route.mode, 'byok');
+    assert.equal(summaryPlan.route.provider, 'openai');
+    assert.equal(chatPlan.route.provider, 'openai');
 });
 
 test('explicit BYOK mode never falls back to PRO when the selected key is missing', () => {

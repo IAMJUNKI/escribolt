@@ -57,3 +57,16 @@ test('tool continuation is bounded and passes local results back to the provider
   assert.equal(calls[1].options.messages.at(-1).role, 'tool');
   assert.equal(events.some((event) => event.type === 'text_delta'), true);
 });
+
+test('discovery refresh bypasses the cache so a replaced key is re-checked', async () => {
+  let listCalls = 0;
+  const controller = createByokController({
+    llmRouter: { getAdapterForRoute: () => ({ async listModels() { listCalls += 1; return [{ id: 'm', label: 'M' }]; } }) },
+    getByokApiKey: () => 'secret',
+    logger: { warn() {} },
+  });
+  assert.equal((await controller.discoverModels('openai')).cached, false);
+  assert.equal((await controller.discoverModels('openai')).cached, true);
+  assert.equal((await controller.discoverModels('openai', { refresh: true })).cached, false);
+  assert.equal(listCalls, 2);
+});

@@ -481,6 +481,41 @@ function mergeRemoteRecordings(items = [], {
 // desktop vault stores the text on its recording row.  Keep a virtual local
 // identity (recording id) so transcript mutations still get their own binding,
 // cursor, conflict, and outbox lifecycle without duplicating local data.
+/**
+ * Meetings whose transcript was erased by an empty transcript record (see
+ * mergeRemoteTranscripts) still have their words in the synced recording.
+ * Put them back and sync again, which uploads the text properly.
+ */
+function restoreTranscriptsErasedBySync({ recordingsData = {}, cloudSyncStore = null } = {}) {
+  if (!cloudSyncStore || typeof cloudSyncStore.getBindingForLocal !== 'function') return false;
+  const recordings = Array.isArray(recordingsData.recordings) ? recordingsData.recordings : [];
+  let changed = false;
+  recordings.forEach((entry, index) => {
+    if (!entry || entry.deletedAt || String(entry.transcript || '').trim() || entry.isCloudSynced !== true) return;
+    let binding = null;
+    try {
+      binding = cloudSyncStore.getBindingForLocal('recordings', entry.id);
+    } catch (_error) {
+      return;
+    }
+    const saved = binding && binding.observedPayload && typeof binding.observedPayload.transcript === 'string'
+      ? binding.observedPayload.transcript.trim()
+      : '';
+    if (!saved) return;
+    recordings[index] = normalizeRecordingEntry({
+      ...entry,
+      transcript: saved,
+      version: (Number.parseInt(entry.version, 10) || 1) + 1,
+      localRevision: (Number.parseInt(entry.localRevision, 10) || 1) + 1,
+      updatedAt: Date.now(),
+      syncStatus: 'pending',
+      cloudState: 'pending',
+    });
+    changed = true;
+  });
+  return changed;
+}
+
 function mergeRemoteTranscripts(items = [], {
   recordingsData = {},
   accountId = '',
@@ -511,6 +546,9 @@ function mergeRemoteTranscripts(items = [], {
       const transcript = typeof remote.transcript === 'string'
         ? remote.transcript
         : (typeof remote.text === 'string' ? remote.text : existing.transcript || '');
+      // Older app versions uploaded transcript records without their text, so an
+      // empty one must not erase a meeting's words (deletions use deletedAt).
+      if (!transcript.trim() && String(existing.transcript || '').trim()) continue;
       if (transcript !== String(existing.transcript || '')) {
         recordings[index] = normalizeRecordingEntry({
           ...existing,
@@ -960,6 +998,31 @@ function applySyncV2PushResult(pushPayloadResult = {}, chunk = [], {
         });
         const localMatchesAcknowledgedRevision = localItem
           && Number(localItem.localRevision || 1) === Number(entry.localRevision || 1);
+        if (entry.operation === 'delete') {
+          if (localItem) {
+            changes[entry.entityType] = updateLocalSyncV2Entity(
+              entry.entityType,
+              entry.localId,
+              (current) => ({
+                ...current,
+                isCloudSynced: false,
+                cloudPolicy: 'paused',
+                cloudState: 'local-only',
+                syncStatus: 'synced',
+                syncAccountId: '',
+                cloudRemoteId: '',
+                syncedAt: null,
+                localRevision: Math.max(Number(current.localRevision || 1), Number(entry.localRevision || 1)),
+              }),
+              { notesData, recordingsData, chatsData },
+            ) || changes[entry.entityType];
+          }
+          if (typeof cloudSyncStore.removeBinding === 'function') {
+            cloudSyncStore.removeBinding(entry.entityType, entry.localId);
+          }
+          cloudSyncStore.acknowledgeMutation(entry.mutationId);
+          continue;
+        }
         if (entry.operation !== 'delete' && localMatchesAcknowledgedRevision) {
           changes[entry.entityType] = updateLocalSyncV2Entity(
             entry.entityType,
@@ -1153,6 +1216,8 @@ function getSyncEntityItems(entityType, {
       transcriptId: recording.transcriptId || recording.id,
       recordingId: recording.id,
       transcript: recording.transcript || '',
+      // The server stores a transcript's words in `text`.
+      text: recording.transcript || '',
       version: recording.version,
       updatedAt: recording.updatedAt,
       localRevision: recording.localRevision,
@@ -2618,6 +2683,13 @@ function createSyncOperationsController({
   }
 
   async function controllerRunSyncCycle() {
+    try {
+      if (restoreTranscriptsErasedBySync({ recordingsData, cloudSyncStore })) {
+        persistRecordingsData({ triggerSync: false });
+      }
+    } catch (error) {
+      console.warn('[sync] Could not restore meeting transcripts:', error.message);
+    }
     return runSyncCycle({
       shouldRunSync: controllerShouldRunSync,
       getSyncBackoffUntil,
@@ -2704,6 +2776,7 @@ function createSyncOperationsController({
 }
 
 module.exports = {
+  restoreTranscriptsErasedBySync,
   SYNC_ENTITY_TYPES,
   addPendingDelete,
   addSyncOutboxItem,

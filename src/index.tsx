@@ -5,6 +5,7 @@ import App from './App';
 import StickyApp from './StickyApp';
 import DashboardApp from './DashboardApp';
 import ProcessingModeWidget from './ProcessingModeWidget';
+import LiveMeetingApp from './LiveMeetingApp';
 import { ipcRenderer, isElectronBridgeAvailable } from './electronBridge';
 
 const root = ReactDOM.createRoot(
@@ -15,6 +16,7 @@ const { hash } = window.location;
 const isSticky = hash.startsWith('#sticky');
 const isDashboard = hash.startsWith('#dashboard');
 const isProcessingWidget = hash.startsWith('#processing-widget');
+const isLiveMeeting = hash.startsWith('#live-meeting');
 
 function installDashboardRecordModeCommandBridge() {
     if (!isDashboard || !isElectronBridgeAvailable() || window.__escriboltRecordModeCommandBridgeInstalled) {
@@ -74,8 +76,15 @@ function installDashboardRecordModeCommandBridge() {
 
 installDashboardRecordModeCommandBridge();
 
-root.render(
+// Development only: http://localhost:3000/#onboarding-preview shows onboarding with a
+// fake Electron bridge (see src/dev/OnboardingPreview.tsx). Production builds drop this branch.
+if (process.env.NODE_ENV === 'development' && hash.startsWith('#onboarding-preview')) {
+    void import('./dev/OnboardingPreview').then(({ default: OnboardingPreview, installPreviewBridge }) => {
+        installPreviewBridge();
+        root.render(<OnboardingPreview />);
+    });
+} else root.render(
     <React.StrictMode>
-        {isDashboard ? <DashboardApp /> : (isProcessingWidget ? <ProcessingModeWidget /> : (isSticky ? <StickyApp /> : <App />))}
+        {isDashboard ? <DashboardApp /> : (isLiveMeeting ? <LiveMeetingApp /> : (isProcessingWidget ? <ProcessingModeWidget /> : (isSticky ? <StickyApp /> : <App />)))}
     </React.StrictMode>
 );

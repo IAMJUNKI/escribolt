@@ -1,11 +1,13 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from 'react';
-import { ChevronDown, ChevronRight, Send, FileText, Volume2, Folder, Mic, Check, Search, X, Copy, Plus, MessageCircle, Lock, Sparkles } from 'lucide-react';
+import { ArrowUp, ArrowUpRight, ChevronDown, ChevronRight, FileText, Volume2, Folder, Check, Search, X, Copy, MessageCircle, Lock, Sparkles, Users, FilePlus } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import MarkdownListItem from './MarkdownListItem';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import HoverTooltip from './HoverTooltip';
+import ComposerModelPicker from './ComposerModelPicker';
 import { ipcRenderer, openExternal } from '../electronBridge';
 import { classifyMarkdownUrl, markdownUrlTransform } from '../security/urlPolicy';
 
@@ -80,6 +82,16 @@ export interface GlobalAskTabProps {
     onCreateNote?: (text: string) => void;
     conversationKey?: string;
     authState?: any;
+    /** "panel" is the compact layout used beside a meeting: tighter padding, no hero or sign-up banner. */
+    variant?: 'full' | 'panel';
+    /** Replaces the default empty state in the "panel" variant (the composer is still rendered below it). */
+    panelEmptyState?: React.ReactNode;
+    /** Hide the context selector under the composer (e.g. inside a meeting, where the context is the meeting). */
+    hideContextSelector?: boolean;
+    /** Hide the per-answer Sources row (e.g. inside a meeting, where every answer cites that meeting). */
+    hideSources?: boolean;
+    /** Overrides the placeholder derived from the selected context. */
+    placeholder?: string;
 }
 
 const DEFAULT_MODEL_OPTION: GlobalAskModelOption = {
@@ -88,10 +100,8 @@ const DEFAULT_MODEL_OPTION: GlobalAskModelOption = {
     selection: { mode: 'auto' },
 };
 
-const COMPOSER_BASE_HEIGHT = 108;
-const COMPOSER_MAX_HEIGHT = 227; // Limited growth by 30% (from 324 to 227)
-const COMPOSER_MIN_TEXTAREA_HEIGHT = 44;
-const COMPOSER_CHROME_HEIGHT = 64;
+const COMPOSER_MIN_TEXTAREA_HEIGHT = 32; // one line
+const COMPOSER_MAX_TEXTAREA_HEIGHT = 168;
 
 // Source-level citations (canonical + tolerant input):
 // 1) [citation:note:<uuid>] or [citation:recording:<uuid>]
@@ -259,7 +269,7 @@ function contextMentionToken(option: GlobalAskContextOption): string {
 }
 
 function renderContextMentionIcon(kind: GlobalAskContextKind, size: number, className = 'shrink-0'): React.ReactNode {
-    if (kind === 'recording') return <Mic size={size} className={className} />;
+    if (kind === 'recording') return <Users size={size} className={className} />;
     if (kind === 'note') return <FileText size={size} className={className} />;
     if (kind === 'folder') return <Folder size={size} className={className} />;
     if (kind === 'chat') return <MessageCircle size={size} className={className} />;
@@ -302,9 +312,15 @@ function appendComposerMentionIcon(parent: HTMLElement, kind: GlobalAskContextKi
     };
 
     if (kind === 'recording') {
-        path('M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z');
-        path('M19 10v2a7 7 0 0 1-14 0v-2');
-        line(12, 19, 12, 22);
+        // lucide "users" (meetings)
+        path('M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2');
+        const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        circle.setAttribute('cx', '9');
+        circle.setAttribute('cy', '7');
+        circle.setAttribute('r', '4');
+        svg.appendChild(circle);
+        path('M22 21v-2a4 4 0 0 0-3-3.87');
+        path('M16 3.13a4 4 0 0 1 0 7.75');
     } else if (kind === 'note') {
         path('M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z');
         path('M14 2v4a2 2 0 0 0 2 2h4');
@@ -521,11 +537,9 @@ function setComposerSelectionFromOffset(root: HTMLElement, targetOffset: number)
 }
 
 function resolvePlaceholder(contextOption: GlobalAskContextOption | null): string {
-    if (!contextOption) return 'Ask anything about your notes and recordings...';
-    if (contextOption.kind === 'recording') return `Ask about "${contextOption.label}"...`;
-    if (contextOption.kind === 'note') return `Ask about note "${contextOption.label}"...`;
-    if (contextOption.kind === 'chat') return `Ask about chat "${contextOption.label}"...`;
-    return `Ask about folder "${contextOption.label}"...`;
+    // Same wording as the meeting ask bar.
+    if (!contextOption) return 'Ask anything about your notes and meetings…';
+    return `Ask anything about ${contextOption.label}…`;
 }
 
 function markdownToHtml(markdown: string): string {
@@ -612,7 +626,14 @@ export default function GlobalAskTab({
     onCreateNote,
     conversationKey,
     authState,
+    variant = 'full',
+    panelEmptyState,
+    hideContextSelector = false,
+    hideSources = false,
+    placeholder,
 }: GlobalAskTabProps) {
+    const isPanel = variant === 'panel';
+    const horizontalPadding = isPanel ? 'px-4' : 'px-8';
     const scrollRef = useRef<HTMLDivElement>(null);
     const composerEditorRef = useRef<HTMLDivElement>(null);
     const [isBannerDismissed, setIsBannerDismissed] = useState(() => {
@@ -627,12 +648,6 @@ export default function GlobalAskTab({
     const [textareaHeight, setTextareaHeight] = useState(COMPOSER_MIN_TEXTAREA_HEIGHT);
     const hasConversation = messages.length > 0;
 
-    const composerHeight = useMemo(() => {
-        return Math.min(
-            COMPOSER_MAX_HEIGHT,
-            Math.max(COMPOSER_BASE_HEIGHT, textareaHeight + COMPOSER_CHROME_HEIGHT),
-        );
-    }, [textareaHeight]);
 
     // Citation hover tooltip state
     const [hoveredCitation, setHoveredCitation] = useState<{
@@ -734,7 +749,7 @@ export default function GlobalAskTab({
         el.style.flex = 'none';
         el.style.height = 'auto';
         
-        const maxTextareaHeight = COMPOSER_MAX_HEIGHT - COMPOSER_CHROME_HEIGHT;
+        const maxTextareaHeight = COMPOSER_MAX_TEXTAREA_HEIGHT;
         const nextHeight = el.scrollHeight;
         
         // Restore flex styling
@@ -782,8 +797,6 @@ export default function GlobalAskTab({
     // Dropdown & search state
     const [contextDropdownOpen, setContextDropdownOpen] = useState(false);
     const [contextDropdownRect, setContextDropdownRect] = useState<DOMRect | null>(null);
-    const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
-    const [modelDropdownRect, setModelDropdownRect] = useState<DOMRect | null>(null);
     const [contextSearch, setContextSearch] = useState('');
     const [contextActiveTab, setContextActiveTab] = useState<'all' | 'note' | 'recording' | 'folder' | 'chat'>('all');
 
@@ -1066,6 +1079,11 @@ export default function GlobalAskTab({
         return seen;
     }, []);
 
+    // With a single meeting or note as context every citation points at that one source,
+    // so inline numbers and the Sources row add nothing. With several sources they stay.
+    const isSingleDocumentContext = activeContextItems.length === 1
+        && (activeContextItems[0].kind === 'recording' || activeContextItems[0].kind === 'note');
+
     const formattedContent = (msg: AskMessage) => {
         if (msg.role !== 'assistant') return msg.content;
         const { mainContent } = parseThinkBlock(msg.content);
@@ -1080,6 +1098,12 @@ export default function GlobalAskTab({
             const num = seen.get(key) || 1;
             return `[${num}](citation://${kind}/${uuid})`;
         };
+
+        if (isSingleDocumentContext) {
+            // Drop the markers along with the space before them ("risk [1]." -> "risk.").
+            return normalizedMainContent
+                .replace(new RegExp(`[ \\t]*(?:${CITATION_TOKEN_PATTERN}|${CITATION_LINK_PATTERN})`, 'gi'), '');
+        }
 
         const tokenRegex = new RegExp(CITATION_TOKEN_REGEX.source, 'gi');
         const linkRegex = new RegExp(CITATION_LINK_REGEX.source, 'gi');
@@ -1112,6 +1136,7 @@ export default function GlobalAskTab({
     }, []);
 
     const renderers = useMemo(() => ({
+        li: MarkdownListItem,
         a: ({ href, children, ...props }: any) => {
             const destination = classifyMarkdownUrl(href);
             if (destination?.kind === 'citation') {
@@ -1295,15 +1320,12 @@ export default function GlobalAskTab({
         <div
             data-tour-id="ask-composer"
             className="relative w-full overflow-visible"
-            style={{
-                marginTop: compact ? `${Math.min(0, COMPOSER_BASE_HEIGHT - composerHeight)}px` : '0px',
-            }}
         >
             {/* Mention popover */}
             {mentionPopoverOpen && mentionRecommendations.length > 0 && (
                 <div className="absolute bottom-full left-0 mb-2 w-full max-w-[450px] z-50 rounded-xl border es-global-outline es-general-background shadow-2xl overflow-hidden flex flex-col max-h-[200px] overflow-y-auto py-1 animate-[esFadeSlideIn_0.2s_ease-out]">
                     <div className="px-3 py-1.5 text-[10px] font-bold text-stone-400 uppercase tracking-wider bg-stone-50/50 dark:bg-stone-900/50 border-b es-global-separator">
-                        Reference Note, Recording, Space or Chat
+                        Reference a note, meeting, space or chat
                     </div>
                     {mentionRecommendations.map((opt, idx) => {
                         const isSelected = idx === mentionSelectedIndex;
@@ -1319,7 +1341,7 @@ export default function GlobalAskTab({
                                 }`}
                             >
                                 {opt.kind === 'recording' ? (
-                                    <Mic size={12} className={isSelected ? "text-[#4CAE6B] shrink-0" : "text-stone-400 shrink-0"} />
+                                    <Users size={12} className={isSelected ? "text-[#4CAE6B] shrink-0" : "text-stone-400 shrink-0"} />
                                 ) : opt.kind === 'note' ? (
                                     <FileText size={12} className={isSelected ? "text-[#4CAE6B] shrink-0" : "text-stone-400 shrink-0"} />
                                 ) : opt.kind === 'folder' ? (
@@ -1343,32 +1365,81 @@ export default function GlobalAskTab({
                 </div>
             )}
 
-            <div
-                className="relative w-full flex flex-col overflow-hidden rounded-xl border border-[var(--global-outlines)] hover:border-[#4CAE6B] focus-within:border-[#4CAE6B] focus-within:ring-1 focus-within:ring-[#4CAE6B] transition shadow-sm"
-                style={{
-                    backgroundColor: 'var(--input-background)',
-                    height: `${composerHeight}px`,
-                }}
-            >
-                <div
-                    ref={composerEditorRef}
-                    role="textbox"
-                    aria-multiline="true"
-                    contentEditable={!isLoading}
-                    suppressContentEditableWarning
-                    data-placeholder={dynamicPlaceholder}
-                    onInput={handleComposerInput}
-                    onKeyDown={handleKeyDown}
-                    onKeyUp={refreshMentionTriggerFromSelection}
-                    onMouseUp={refreshMentionTriggerFromSelection}
-                    onPaste={handleComposerPaste}
-                    className="ask-composer-editor relative z-10 flex-1 min-h-0 w-full border-0 px-4 pt-3.5 pr-12 text-sm leading-relaxed focus:outline-none focus:ring-0 es-general-text"
-                    style={{
-                        height: `${textareaHeight}px`,
-                    }}
-                />
-
-                <div className="h-10 px-3 flex items-center justify-between gap-2">
+            {/* Same pill as the meeting ask bar. With a context selector (Threads), the model and
+                send controls share its row under the message; without one, they sit beside it. */}
+            <div className="relative w-full rounded-2xl border border-[var(--global-outlines)] bg-[var(--input-background)] shadow-lg transition-[border-color,box-shadow] focus-within:border-[#4CAE6B] focus-within:ring-1 focus-within:ring-[#4CAE6B]">
+                {hideContextSelector ? (
+                    <div className="flex items-end gap-1 py-1.5 pl-4 pr-1.5">
+                        <div
+                            ref={composerEditorRef}
+                            role="textbox"
+                            aria-multiline="true"
+                            contentEditable={!isLoading}
+                            suppressContentEditableWarning
+                            data-placeholder={placeholder || dynamicPlaceholder}
+                            onInput={handleComposerInput}
+                            onKeyDown={handleKeyDown}
+                            onKeyUp={refreshMentionTriggerFromSelection}
+                            onMouseUp={refreshMentionTriggerFromSelection}
+                            onPaste={handleComposerPaste}
+                            aria-label="Message"
+                            className="ask-composer-editor relative z-10 min-w-0 flex-1 border-0 py-1.5 text-[13px] leading-5 focus:outline-none focus:ring-0 es-general-text"
+                            style={{
+                                height: `${textareaHeight}px`,
+                            }}
+                        />
+                    <ComposerModelPicker
+                        options={modelOptions.length ? modelOptions : [DEFAULT_MODEL_OPTION]}
+                        selectedId={selectedModelOption.id}
+                        onChange={onModelOptionChange}
+                    />
+                    {isLoading ? (
+                        <button
+                            type="button"
+                            onClick={onCancel}
+                            disabled={!onCancel}
+                            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--general-text)] text-[var(--general-background)] transition-opacity hover:opacity-90 disabled:opacity-30 cursor-pointer"
+                            aria-label="Stop response"
+                            title="Stop response"
+                        >
+                            <span className="h-2.5 w-2.5 rounded-[3px] bg-current" />
+                        </button>
+                    ) : (
+                        <button
+                            type="button"
+                            onClick={() => submitDraft()}
+                            disabled={!draft.trim()}
+                            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--general-text)] text-[var(--general-background)] transition-opacity hover:opacity-90 disabled:opacity-30 cursor-pointer"
+                            aria-label="Send message"
+                            title="Send"
+                        >
+                            <ArrowUp size={15} strokeWidth={2.25} />
+                        </button>
+                    )}
+                    </div>
+                ) : (
+                    <>
+                        <div className="flex px-4 pt-1.5">
+                        <div
+                            ref={composerEditorRef}
+                            role="textbox"
+                            aria-multiline="true"
+                            contentEditable={!isLoading}
+                            suppressContentEditableWarning
+                            data-placeholder={placeholder || dynamicPlaceholder}
+                            onInput={handleComposerInput}
+                            onKeyDown={handleKeyDown}
+                            onKeyUp={refreshMentionTriggerFromSelection}
+                            onMouseUp={refreshMentionTriggerFromSelection}
+                            onPaste={handleComposerPaste}
+                            aria-label="Message"
+                            className="ask-composer-editor relative z-10 min-w-0 flex-1 border-0 py-1.5 text-[13px] leading-5 focus:outline-none focus:ring-0 es-general-text"
+                            style={{
+                                height: `${textareaHeight}px`,
+                            }}
+                        />
+                        </div>
+                        <div className="flex items-center gap-1 pb-1.5 pl-2 pr-1.5">
                     {/* ─── Custom Context Selector (multi-select) ─── */}
                     <div className="relative min-w-0">
                         <HoverTooltip label={hasConversation ? "Click to view active context" : "Select Context"}>
@@ -1401,90 +1472,129 @@ export default function GlobalAskTab({
                         </HoverTooltip>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                        {/* ─── Custom Model Selector (single-select) ─── */}
-                        <div className="relative">
-                            <HoverTooltip label="Select model">
-                                <button
-                                    type="button"
-                                    onClick={(e) => {
-                                        setModelDropdownRect(e.currentTarget.getBoundingClientRect());
-                                        setModelDropdownOpen(!modelDropdownOpen);
-                                    }}
-                                    className="flex items-center gap-1 h-7 rounded-lg pl-2.5 pr-2 text-xs font-medium es-ask-selector es-general-item-hover transition-colors cursor-pointer"
-                                >
-                                    <span>{selectedModelOption.label}</span>
-                                    <ChevronDown size={12} className={`shrink-0 transition-transform ${modelDropdownOpen ? 'rotate-180' : ''}`} />
-                                </button>
-                            </HoverTooltip>
+                            <div className="ml-auto flex items-center gap-1">
+                    <ComposerModelPicker
+                        options={modelOptions.length ? modelOptions : [DEFAULT_MODEL_OPTION]}
+                        selectedId={selectedModelOption.id}
+                        onChange={onModelOptionChange}
+                    />
+                    {isLoading ? (
+                        <button
+                            type="button"
+                            onClick={onCancel}
+                            disabled={!onCancel}
+                            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--general-text)] text-[var(--general-background)] transition-opacity hover:opacity-90 disabled:opacity-30 cursor-pointer"
+                            aria-label="Stop response"
+                            title="Stop response"
+                        >
+                            <span className="h-2.5 w-2.5 rounded-[3px] bg-current" />
+                        </button>
+                    ) : (
+                        <button
+                            type="button"
+                            onClick={() => submitDraft()}
+                            disabled={!draft.trim()}
+                            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--general-text)] text-[var(--general-background)] transition-opacity hover:opacity-90 disabled:opacity-30 cursor-pointer"
+                            aria-label="Send message"
+                            title="Send"
+                        >
+                            <ArrowUp size={15} strokeWidth={2.25} />
+                        </button>
+                    )}
+                            </div>
                         </div>
-
-                        {isLoading ? (
-                            <button
-                                type="button"
-                                onClick={onCancel}
-                                disabled={!onCancel}
-                                className="w-7 h-7 rounded-full inline-flex items-center justify-center bg-stone-700 text-white hover:opacity-90 disabled:opacity-40 transition-all shadow-sm cursor-pointer"
-                                aria-label="Stop response"
-                                title="Stop response"
-                            >
-                                <X size={12} strokeWidth={3} />
-                            </button>
-                        ) : (
-                            <button
-                                type="button"
-                                onClick={() => submitDraft()}
-                                disabled={!draft.trim()}
-                                className="w-7 h-7 rounded-full inline-flex items-center justify-center bg-[#4CAE6B] text-white hover:opacity-90 disabled:opacity-40 transition-all shadow-sm cursor-pointer"
-                                aria-label="Send message"
-                                title="Send"
-                            >
-                                <Send size={12} />
-                            </button>
-                        )}
-                    </div>
-                </div>
+                    </>
+                )}
             </div>
         </div>
     );
 
+    /** Neutral, clickable chip for a referenced meeting / note / space / chat. */
+    const renderContextChip = (item: GlobalAskContextOption, small = false) => {
+        const target = resolveContextNavigationTarget(item);
+        const className = `group/chip inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border es-global-outline text-[var(--general-text)] transition-colors ${small ? 'h-6 px-2 text-[11px]' : 'h-7 px-2.5 text-[12px]'} ${target ? 'es-general-item-hover cursor-pointer' : ''}`;
+        const content = (
+            <>
+                <span className="text-[var(--general-secondary-text)]">{renderContextOptionIcon(item, small ? 11 : 12)}</span>
+                <span className="truncate">{item.label}</span>
+                {target ? <ArrowUpRight size={small ? 10 : 11} className="shrink-0 text-[var(--general-secondary-text)] opacity-0 transition-opacity group-hover/chip:opacity-100" /> : null}
+            </>
+        );
+        return target ? (
+            <button key={item.id} type="button" className={className} onClick={() => openContextPill(item)} title={`Open ${item.label}`}>
+                {content}
+            </button>
+        ) : (
+            <span key={item.id} className={className}>{content}</span>
+        );
+    };
+
+    /** Sources (numbered like the inline citations) plus Copy / Save as note. */
+    const renderAssistantFooter = (msg: AskMessage, formattedTime: string, isCopied: boolean, isLatest: boolean) => {
+        const sources = Array.from(buildCitationIndex(msg.content).entries())
+            .map(([key, num]) => {
+                const [kind, uuid] = key.split(':');
+                const sourceKind = kind === 'note' ? 'note' : 'recording';
+                return {
+                    key,
+                    num,
+                    kind: sourceKind as 'note' | 'recording',
+                    uuid,
+                    title: resolveCitationTitle?.(sourceKind, uuid) || (sourceKind === 'note' ? 'Note' : 'Meeting'),
+                };
+            })
+            .sort((left, right) => left.num - right.num);
+        const actionClassName = 'inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--general-secondary-text)] hover:text-[var(--general-text)] es-general-item-hover transition-colors cursor-pointer';
+
+        return (
+            <div className="mt-2">
+                {sources.length > 0 && !hideSources && !isSingleDocumentContext ? (
+                    <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+                        <span className="mr-0.5 text-[11px] font-medium text-[var(--general-secondary-text)]">Sources</span>
+                        {sources.map((source) => (
+                            <button
+                                key={source.key}
+                                type="button"
+                                onClick={() => onSelectLibraryItem?.(source.kind, source.uuid)}
+                                className="group/chip inline-flex h-6 max-w-[240px] items-center gap-1.5 rounded-lg border es-global-outline px-2 text-[11px] text-[var(--general-text)] es-general-item-hover transition-colors cursor-pointer"
+                                title={`Open ${source.title}`}
+                            >
+                                <span className="tabular-nums text-[var(--general-secondary-text)]">{source.num}</span>
+                                <span className="text-[var(--general-secondary-text)]">{renderContextMentionIcon(source.kind, 11)}</span>
+                                <span className="truncate">{source.title}</span>
+                            </button>
+                        ))}
+                    </div>
+                ) : null}
+                <div className={`-ml-1.5 flex items-center gap-0.5 transition-opacity duration-150 ${isLatest ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'}`}>
+                    <HoverTooltip label={isCopied ? 'Copied' : 'Copy'}>
+                        <button type="button" onClick={() => handleCopy(msg.id, msg.content)} className={actionClassName} aria-label="Copy response">
+                            {isCopied ? <Check size={13} className="text-[#4CAE6B]" /> : <Copy size={13} />}
+                        </button>
+                    </HoverTooltip>
+                    <HoverTooltip label="Save as note">
+                        <button type="button" onClick={() => handleSaveAsNote(msg.content)} className={actionClassName} aria-label="Save as a note">
+                            <FilePlus size={13} />
+                        </button>
+                    </HoverTooltip>
+                    <span className="ml-auto pr-1 text-[10px] text-[var(--general-secondary-text)] opacity-0 group-hover:opacity-70 select-none">{formattedTime}</span>
+                </div>
+            </div>
+        );
+    };
+
     /* ─── Main Render ─── */
     return (
-        <div className="flex-1 min-h-0 flex flex-col overflow-hidden es-general-background">
+        <div className={`flex-1 min-h-0 flex flex-col overflow-hidden ${isPanel ? '' : 'es-general-background'}`}>
             {hasConversation ? (
                 <div className="flex-1 min-h-0 h-full flex flex-col overflow-hidden">
-                    <div ref={scrollRef} onScroll={handleMessagesScroll} className="flex-1 min-h-0 h-0 overflow-y-auto px-8 py-6">
+                    <div ref={scrollRef} onScroll={handleMessagesScroll} className={`flex-1 min-h-0 h-0 overflow-y-auto ${horizontalPadding} ${isPanel ? 'py-4' : 'py-6'}`}>
                         <div className="mx-auto w-full max-w-[760px] space-y-4">
-                            {/* Initial context pills shown above the first user bubble */}
-                            {initialContextItems.length > 0 && (
-                                <div className="flex justify-end">
-                                    <div className="flex items-center justify-end gap-1.5 flex-wrap max-w-[82%]">
-                                        {initialContextItems.map((item) => {
-                                            const target = resolveContextNavigationTarget(item);
-                                            const isClickable = !!target;
-                                            const pillClassName = "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#4CAE6B]/10 text-[#4CAE6B] border border-[#4CAE6B]/20 transition-colors";
-                                            if (!isClickable) {
-                                                return (
-                                                    <span key={item.id} className={pillClassName}>
-                                                        {renderContextOptionIcon(item, 9)}
-                                                        {item.label}
-                                                    </span>
-                                                );
-                                            }
-                                            return (
-                                                <button
-                                                    key={item.id}
-                                                    type="button"
-                                                    onClick={() => openContextPill(item)}
-                                                    className={`${pillClassName} hover:bg-[#4CAE6B]/20 cursor-pointer`}
-                                                    title={`Open ${item.label}`}
-                                                >
-                                                    {renderContextOptionIcon(item, 9)}
-                                                    {item.label}
-                                                </button>
-                                            );
-                                        })}
-                                    </div>
+                            {/* What this thread is about. Hidden in the meeting panel, where it is obvious. */}
+                            {!isPanel && initialContextItems.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1.5 border-b es-global-separator pb-3">
+                                    <span className="mr-0.5 text-[11px] font-medium text-[var(--general-secondary-text)]">Asking about</span>
+                                    {initialContextItems.map((item) => renderContextChip(item))}
                                 </div>
                             )}
 
@@ -1509,36 +1619,12 @@ export default function GlobalAskTab({
                                         <div key={msg.id} className="flex flex-col items-end my-2 w-full relative group pb-5">
                                             {/* Inline @ mention pills above the user message bubble */}
                                             {newMentions.length > 0 && (
-                                                <div className="flex items-center gap-1.5 flex-wrap mb-1.5 max-w-[82%]">
-                                                    <span className="text-[9px] font-semibold uppercase tracking-wider text-[#4CAE6B] opacity-80">+ context</span>
-                                                    {newMentions.map((m) => {
-                                                        const target = resolveContextNavigationTarget(m);
-                                                        const isClickable = !!target;
-                                                        const pillClassName = "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-[#4CAE6B]/10 text-[#4CAE6B] border border-[#4CAE6B]/25 transition-colors";
-                                                        if (!isClickable) {
-                                                            return (
-                                                                <span key={m.id} className={pillClassName}>
-                                                                    {m.kind === 'recording' ? <Mic size={8} /> : m.kind === 'note' ? <FileText size={8} /> : m.kind === 'folder' ? <Folder size={8} /> : m.kind === 'chat' ? <MessageCircle size={8} /> : <Volume2 size={8} />}
-                                                                    {m.label}
-                                                                </span>
-                                                            );
-                                                        }
-                                                        return (
-                                                            <button
-                                                                key={m.id}
-                                                                type="button"
-                                                                onClick={() => openContextPill(m)}
-                                                                className={`${pillClassName} hover:bg-[#4CAE6B]/20 cursor-pointer`}
-                                                                title={`Open ${m.label}`}
-                                                            >
-                                                                {m.kind === 'recording' ? <Mic size={8} /> : m.kind === 'note' ? <FileText size={8} /> : m.kind === 'folder' ? <Folder size={8} /> : m.kind === 'chat' ? <MessageCircle size={8} /> : <Volume2 size={8} />}
-                                                                {m.label}
-                                                            </button>
-                                                        );
-                                                    })}
+                                                <div className="mb-1.5 flex max-w-[82%] flex-wrap items-center justify-end gap-1">
+                                                    <span className="text-[10px] text-[var(--general-secondary-text)]">Added</span>
+                                                    {newMentions.map((m) => renderContextChip(m, true))}
                                                 </div>
                                             )}
-                                            <div className="max-w-[82%] px-4 py-3 rounded-2xl rounded-tr-none text-sm leading-relaxed shadow-sm border es-user-message-bubble whitespace-pre-wrap relative">
+                                            <div className="max-w-[82%] px-4 py-2.5 rounded-2xl rounded-br-md text-sm leading-relaxed shadow-sm border es-user-message-bubble whitespace-pre-wrap relative">
                                                 {renderUserMessageContent(msg.content, contextOptions)}
                                             </div>
                                             <div className="absolute bottom-0 right-2 flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity duration-200 text-[10px] text-[var(--general-secondary-text)] select-none">
@@ -1562,7 +1648,7 @@ export default function GlobalAskTab({
 
                                     return (
                                         <div key={msg.id} className="flex justify-center my-4 w-full relative group">
-                                            <div className="w-full max-w-[96%] text-sm leading-relaxed text-[var(--general-text)] relative pb-6">
+                                            <div className="w-full max-w-[96%] text-sm leading-relaxed text-[var(--general-text)] relative">
                                                 {/* Active reasoning trace for streaming message */}
                                                 {msgIndex === messages.length - 1 && isLoading && renderReasoningTrace()}
 
@@ -1578,36 +1664,7 @@ export default function GlobalAskTab({
                                                     </ReactMarkdown>
                                                 </div>
 
-                                                {/* Hover Toolbar (Time left bottom, Actions right bottom) */}
-                                                {!(msgIndex === messages.length - 1 && isLoading) && (
-                                                    <>
-                                                        <div className="absolute bottom-0 left-0 opacity-0 group-hover:opacity-100 transition-opacity duration-200 text-[10px] text-[var(--general-secondary-text)] select-none">
-                                                            {formattedTime}
-                                                        </div>
-                                                        <div className="absolute bottom-0 right-0 flex items-center gap-1.5 opacity-80 hover:opacity-100 transition-opacity duration-150">
-                                                            <HoverTooltip label={isCopied ? "Copied" : "Copy"}>
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() => handleCopy(msg.id, msg.content)}
-                                                                    className="p-1 rounded hover:bg-[var(--general-item-hover)] text-[var(--general-secondary-text)] hover:text-[var(--general-text)] transition-colors cursor-pointer"
-                                                                    aria-label="Copy response"
-                                                                >
-                                                                    {isCopied ? <Check size={12} className="text-[#4CAE6B]" /> : <Copy size={12} />}
-                                                                </button>
-                                                            </HoverTooltip>
-                                                            <HoverTooltip label="Save as a note">
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() => handleSaveAsNote(msg.content)}
-                                                                    className="p-1 rounded hover:bg-[var(--general-item-hover)] text-[var(--general-secondary-text)] hover:text-[var(--general-text)] transition-colors cursor-pointer"
-                                                                    aria-label="Save as a note"
-                                                                >
-                                                                    <Plus size={12} />
-                                                                </button>
-                                                            </HoverTooltip>
-                                                        </div>
-                                                    </>
-                                                )}
+                                                {!(msgIndex === messages.length - 1 && isLoading) && renderAssistantFooter(msg, formattedTime, isCopied, msgIndex === messages.length - 1)}
                                             </div>
                                         </div>
                                     );
@@ -1616,10 +1673,19 @@ export default function GlobalAskTab({
                         </div>
                     </div>
 
-                    <div className="shrink-0 px-8 pb-5 pt-3 es-general-background">
+                    <div className={`shrink-0 ${horizontalPadding} ${isPanel ? 'pb-4 pt-2' : 'pb-5 pt-3 es-general-background'}`}>
                         <div className="mx-auto w-full max-w-[760px]">
                             {renderComposer(true)}
                         </div>
+                    </div>
+                </div>
+            ) : isPanel ? (
+                <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+                    <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4">
+                        {panelEmptyState}
+                    </div>
+                    <div className="shrink-0 px-4 pb-4 pt-2">
+                        {renderComposer(true)}
                     </div>
                 </div>
             ) : (
@@ -1887,43 +1953,6 @@ export default function GlobalAskTab({
                                 </div>
                             </>
                         )}
-                    </div>
-                </>
-            )}
-
-            {modelDropdownOpen && modelDropdownRect && (
-                <>
-                    <div className="fixed inset-0 z-40" onClick={() => setModelDropdownOpen(false)} />
-                    <div
-                        className="fixed z-50 w-52 rounded-2xl border es-global-outline es-general-background shadow-2xl overflow-hidden py-1"
-                        style={
-                            (window.innerHeight - modelDropdownRect.bottom) < 180 ? {
-                                bottom: window.innerHeight - modelDropdownRect.top + 6,
-                                right: window.innerWidth - modelDropdownRect.right,
-                            } : {
-                                top: modelDropdownRect.bottom + 6,
-                                right: window.innerWidth - modelDropdownRect.right,
-                            }
-                        }
-                    >
-                        {modelOptions.map((entry) => (
-                            <button
-                                key={entry.id}
-                                type="button"
-                                onClick={() => {
-                                    onModelOptionChange(entry.id);
-                                    setModelDropdownOpen(false);
-                                }}
-                                className={`w-full flex items-center justify-between px-4 py-2 text-sm text-left es-general-item-hover transition-colors ${
-                                    entry.id === selectedModelOptionId ? 'es-general-text font-medium' : 'es-general-secondary-text'
-                                }`}
-                            >
-                                <span>{entry.label}</span>
-                                {entry.id === selectedModelOptionId && (
-                                    <Check size={13} style={{ color: '#4CAE6B' }} />
-                                )}
-                            </button>
-                        ))}
                     </div>
                 </>
             )}

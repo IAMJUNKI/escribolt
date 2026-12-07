@@ -15,9 +15,11 @@ export type FluxLanguageHint = 'en' | 'es' | 'fr' | 'de' | 'hi' | 'ru' | 'pt' | 
 export type SectionId = 'library' | 'settings' | 'account' | 'notes' | 'recordings' | 'general' | 'ai';
 export type RecordModeStatus = 'idle' | 'selecting' | 'capturing' | 'processing' | 'done' | 'error';
 export type RecordModeCaptureEngine = 'electron-mediarecorder' | 'native-helper';
+export type MeetingSpeakerLabels = 'me-them' | 'speakers';
 export type RecordingCaptureMode = 'system-only' | 'all-audio';
 export type RecordingNoticeLevel = 'error' | 'warning';
 export type ProcessingLocation = 'local' | 'cloud';
+export type ProcessingFeature = 'dictation' | 'meetingTranscription' | 'aiActions' | 'summaries';
 export type DictationHoldShortcutPreset = 'fn_hold' | 'disabled';
 export type DictationHandsFreeShortcutPreset = 'fn_space_toggle' | 'ctrl_space_toggle' | 'cmd_ctrl_e_toggle';
 export type QuickNoteShortcutPreset = 'ctrl_n' | 'fn_n_toggle' | 'cmd_ctrl_n' | 'cmd_shift_n' | 'opt_cmd_n';
@@ -51,6 +53,8 @@ export interface CustomByokProvider {
     custom?: true;
 }
 
+export type RecordingSummaryStyle = 'concise' | 'standard' | 'detailed';
+
 export interface UiSettings {
     mode: AppMode;
     theme: ThemePreference;
@@ -60,6 +64,8 @@ export interface UiSettings {
     launchAtLogin: boolean;
     quickNotePopupEnabled: boolean;
     meetingPromptEnabled: boolean;
+    meetingPromptConsentGranted?: boolean;
+    recordingConsentGranted?: boolean;
     stickyNoteDefaultPlacement: StickyNoteDefaultPlacement;
     stickyNoteDefaultColorId: StickyNoteColorId;
     model: 'qwen' | 'gemma';
@@ -78,6 +84,9 @@ export interface UiSettings {
         sttKeyterms: string[];
         sttFluxKeyterms?: string[];
         sttFluxLanguageHints?: FluxLanguageHint[];
+        sttLanguageHints?: string[];
+        meetingLanguageMode?: 'shared' | 'auto';
+        sttDictionary?: Array<{ term: string; heardAs?: string; addedAt: number | null }>;
         customProviders: CustomByokProvider[];
         apiKeys: {
             deepgram: ApiKeyMetadata;
@@ -90,7 +99,13 @@ export interface UiSettings {
         };
     };
     recordingCaptureMode?: RecordingCaptureMode;
+    /** Stream meetings to the cloud for a live transcript (counts meeting hours twice). */
+    meetingLiveTranscript?: boolean;
+    meetingSpeakerLabels?: MeetingSpeakerLabels;
     recordingSummaryLanguage?: string;
+    recordingSummaryStyle?: RecordingSummaryStyle;
+    /** Free-text preferences added to the summary prompt (max 500 characters). */
+    recordingSummaryInstructions?: string;
     processingModes: {
         dictation: ProcessingLocation;
         meetingTranscription: ProcessingLocation;
@@ -111,6 +126,7 @@ export interface UiSettings {
     syncSettings?: {
         autoSyncEnabled?: boolean;
         intervalMs?: number;
+        /** Device-only storage for new library items. It does not affect where workflows run. */
         strictPrivacyMode?: boolean;
     };
     shortcuts?: ShortcutSettings;
@@ -160,7 +176,7 @@ export interface RecordingItem {
     transcript: string;
     summary: string;
     isCloudSynced: boolean;
-    syncStatus?: 'synced' | 'pending' | 'failed';
+    syncStatus?: 'synced' | 'pending' | 'failed' | 'deletion-pending';
     syncedAt?: number | null;
     summaryUpdatedAt: number | null;
     createdAt: number;
@@ -169,7 +185,17 @@ export interface RecordingItem {
         provider?: string;
         mode?: string;
         transport?: string;
+        source?: string;
     };
+    summaryRoute?: {
+        provider?: string;
+        mode?: string;
+        transport?: string;
+    } | null;
+    captureMode?: RecordingCaptureMode;
+    recordingConsentAt?: number | null;
+    /** 'live' while a live meeting is recording; 'interrupted' if it never finished. */
+    liveStatus?: '' | 'live' | 'interrupted';
     stats: {
         chunkCount?: number;
         totalBytes?: number;
@@ -178,17 +204,20 @@ export interface RecordingItem {
     linkedNoteId?: string | null;
     folderId?: string;
     cloudPolicy?: 'enabled' | 'paused';
-    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'conflict' | 'failed';
+    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'deletion-pending' | 'conflict' | 'failed';
     syncAccountId?: string;
     cloudRemoteId?: string;
     localRevision?: number;
 }
+
+export type RecordingNoticeAction = 'open-screen-recording-settings';
 
 export interface RecordingNotice {
     id: string;
     level: RecordingNoticeLevel;
     message: string;
     createdAt: number;
+    action?: RecordingNoticeAction;
 }
 
 export interface SyncConflict {
@@ -204,7 +233,7 @@ export interface Note {
     title?: string;
     text?: string;
     isCloudSynced?: boolean;
-    syncStatus?: 'synced' | 'pending' | 'failed';
+    syncStatus?: 'synced' | 'pending' | 'failed' | 'deletion-pending';
     colorId: string;
     folderId: string;
     createdAt: number;
@@ -215,7 +244,7 @@ export interface Note {
     version?: number;
     deletedAt?: number | null;
     cloudPolicy?: 'enabled' | 'paused';
-    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'conflict' | 'failed';
+    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'deletion-pending' | 'conflict' | 'failed';
     syncAccountId?: string;
     cloudRemoteId?: string;
     localRevision?: number;
@@ -228,14 +257,14 @@ export interface Folder {
     iconId?: string;
     colorId?: string;
     isCloudSynced?: boolean;
-    syncStatus?: 'synced' | 'pending' | 'failed';
+    syncStatus?: 'synced' | 'pending' | 'failed' | 'deletion-pending';
     createdAt?: number;
     updatedAt?: number;
     version?: number;
     deletedAt?: number | null;
     syncedAt?: number | null;
     cloudPolicy?: 'enabled' | 'paused';
-    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'conflict' | 'failed';
+    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'deletion-pending' | 'conflict' | 'failed';
     syncAccountId?: string;
     cloudRemoteId?: string;
     localRevision?: number;
@@ -259,7 +288,7 @@ export interface ChatSession {
     title: string;
     messages: AskMessage[];
     isCloudSynced: boolean;
-    syncStatus?: 'synced' | 'pending' | 'failed';
+    syncStatus?: 'synced' | 'pending' | 'failed' | 'deletion-pending';
     createdAt: number;
     updatedAt: number;
     version?: number;
@@ -268,7 +297,7 @@ export interface ChatSession {
     folderId?: string;
     contextOptionIds?: string[];
     cloudPolicy?: 'enabled' | 'paused';
-    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'conflict' | 'failed';
+    cloudState?: 'local-only' | 'pending' | 'synced' | 'paused' | 'deletion-pending' | 'conflict' | 'failed';
     syncAccountId?: string;
     cloudRemoteId?: string;
     localRevision?: number;

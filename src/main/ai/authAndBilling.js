@@ -74,18 +74,25 @@ function handleCloudTrialExhausted({
   setLastNoticeAt,
   sendDashboardCloudTrialExhausted,
 } = {}) {
-  const shouldLockStrictPrivacy = settings && settings.mode === 'pro';
-  const alreadyStrict = settings && settings.syncSettings && settings.syncSettings.strictPrivacyMode === true;
-
-  if (shouldLockStrictPrivacy && !alreadyStrict) {
-    settings.syncSettings = {
-      ...(settings.syncSettings || {}),
-      strictPrivacyMode: true,
+  // Out of Cloud Starter credits: move every workflow to this Mac. Where content is stored
+  // (device-only or cloud) is a separate setting and stays as it is.
+  const modes = settings && settings.processingModes ? settings.processingModes : {};
+  const anyCloud = Object.values(modes).some((location) => location === 'cloud');
+  if (settings && settings.mode === 'pro' && anyCloud) {
+    settings.processingModes = {
+      ...modes,
+      dictation: 'local',
+      meetingTranscription: 'local',
+      aiActions: 'local',
+      summaries: 'local',
     };
     persistSettings();
   }
 
   const message = 'Cloud starter credits exhausted. Switched to Local processing';
+  // Meetings already explain it (live window or recording widget), with a choice.
+  const fromMeeting = detail && (detail.intent === 'record' || detail.intent === 'meeting-transcription');
+  if (fromMeeting) return;
   const now = Date.now();
   if ((now - getLastNoticeAt()) > 10_000) {
     setLastNoticeAt(now);
@@ -595,6 +602,7 @@ function createAuthAndBillingController({
   decodeJwtPayload,
   proLlmProviderId,
   normalizeProLlmModelAlias,
+  applyAiEngineModeSelection,
   createDashboardWindow,
   logger = console,
 } = {}) {
@@ -770,6 +778,7 @@ function createAuthAndBillingController({
       settings: resolveSettings(),
       proLlmProviderId,
       normalizeProLlmModelAlias,
+      applyAiEngineModeSelection,
       persistSettings,
       broadcastAuthState,
       applyCloudProcessingDefaultsForEligibleAccount: applyCloudProcessingDefaultsForEligibleAccountController,
@@ -806,6 +815,7 @@ function handleAuthDeepLink({
   settings,
   proLlmProviderId,
   normalizeProLlmModelAlias,
+  applyAiEngineModeSelection,
   persistSettings,
   broadcastAuthState,
   applyCloudProcessingDefaultsForEligibleAccount,
@@ -828,11 +838,15 @@ function handleAuthDeepLink({
       plan: payload && typeof payload.plan === 'string' ? payload.plan : String(storedProfile.plan || 'free'),
     });
     settings.mode = 'pro';
-    settings.aiEngine.sttProvider = 'deepgram';
-    settings.aiEngine.llmProvider = proLlmProviderId;
-    settings.aiEngine.summaryProvider = proLlmProviderId;
-    settings.aiEngine.llmModel = normalizeProLlmModelAlias(settings.aiEngine.llmModel);
-    settings.aiEngine.summaryModel = normalizeProLlmModelAlias(settings.aiEngine.summaryModel);
+    if (typeof applyAiEngineModeSelection === 'function') {
+      settings.aiEngine = applyAiEngineModeSelection(settings.aiEngine, 'pro');
+    } else {
+      settings.aiEngine.sttProvider = 'deepgram';
+      settings.aiEngine.llmProvider = proLlmProviderId;
+      settings.aiEngine.summaryProvider = proLlmProviderId;
+      settings.aiEngine.llmModel = normalizeProLlmModelAlias(settings.aiEngine.llmModel);
+      settings.aiEngine.summaryModel = normalizeProLlmModelAlias(settings.aiEngine.summaryModel);
+    }
 
     persistSettings();
     broadcastAuthState();

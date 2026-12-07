@@ -130,6 +130,27 @@ function formatSpaceSearchSummary({ folderId, folderName, query, results }) {
   return lines.join('\n');
 }
 
+/** Seconds without any data from the backend before a chat request is given up. */
+const CHAT_STREAM_IDLE_TIMEOUT_MS = 120000;
+
+/** The message for a chat request the backend answered with an HTTP error. */
+function describeChatHttpError(statusCode, body = '') {
+  let detail = '';
+  try {
+    const parsed = JSON.parse(body);
+    const raw = parsed && (parsed.detail || parsed.message || parsed.error);
+    detail = typeof raw === 'string' ? raw : (raw && typeof raw.message === 'string' ? raw.message : '');
+  } catch (_error) {
+    detail = '';
+  }
+  if (Number(statusCode) === 401 || Number(statusCode) === 403) {
+    return 'The assistant could not verify this app. Restart Escribolt and try again.';
+  }
+  return detail
+    ? `The assistant failed (${statusCode}): ${detail.slice(0, 300)}`
+    : `The assistant failed (HTTP ${statusCode}). Please try again.`;
+}
+
 function getFallbackChatTitle(firstMessage) {
   return firstMessage.trim().split('\n')[0].slice(0, 40);
 }
@@ -283,6 +304,7 @@ function registerChatStreamIpc({
   backendHost,
   getBackendPort,
   httpModule = http,
+  chatStreamIdleTimeoutMs = CHAT_STREAM_IDLE_TIMEOUT_MS,
   logger = console,
 } = {}) {
   const correlatedRuns = new Map();
@@ -465,7 +487,9 @@ function registerChatStreamIpc({
 
         const transcript = selectedRecordings
           .filter((recording) => !recording.deletedAt)
-          .map((recording) => `--- Recording: ${recording.title || 'Untitled Recording'} (ID: ${recording.id}) ---\n${recording.transcription || recording.transcript || ''}`)
+          .map((recording) => `--- Recording: ${recording.title || 'Untitled Recording'} (ID: ${recording.id}) ---\n`
+            + (recording.liveStatus === 'live' ? '(This meeting is still in progress; this is the transcript so far.)\n' : '')
+            + `${recording.transcription || recording.transcript || ''}`)
           .join('\n\n');
 
         const chatHistoryStr = (chatHistory || [])
@@ -516,7 +540,7 @@ function registerChatStreamIpc({
             if (note) entry.label = note.title || 'Untitled note';
           } else if (selection.kind === 'recording' && selection.id) {
             const rec = (recordingsData.recordings || []).find((candidate) => candidate.id === selection.id);
-            if (rec) entry.label = rec.title || 'Untitled recording';
+            if (rec) entry.label = rec.title || 'Untitled meeting';
           } else if (selection.kind === 'chat' && selection.id) {
             const chat = (chatsData.chats || []).find((candidate) => candidate.id === selection.id);
             if (chat) entry.label = chat.title || 'Untitled chat';
@@ -560,6 +584,11 @@ function registerChatStreamIpc({
           if (!byokController || typeof byokController.stream !== 'function') {
             throw new Error('BYOK chat is unavailable in this Electron session.');
           }
+          // Stop (chat:v2:cancel) aborts the provider request through this.
+          const abortController = new AbortController();
+          if (typeof streamOptions.onRequest === 'function') {
+            streamOptions.onRequest({ destroy: () => abortController.abort() });
+          }
           const ragTools = createLocalRagTools({
             notesData,
             recordingsData,
@@ -594,6 +623,7 @@ function registerChatStreamIpc({
               return ragTools.executeTool(toolCall);
             },
             maxTokens: 2048,
+            signal: abortController.signal,
           }, (streamEvent) => {
             if (streamEvent.type === 'text_delta' && streamEvent.text) event.sender.send('chat:chunk', streamEvent.text);
             if (streamEvent.type === 'tool_call' && streamEvent.toolCalls) event.sender.send('chat:progress', { step: 'tool', message: 'Reading selected local context' });
@@ -617,7 +647,23 @@ function registerChatStreamIpc({
           headers: chatStreamHeaders,
         }, (res) => {
           res.setEncoding('utf8');
+          // An HTTP error (token mismatch after a backend restart, validation,
+          // server error) is a failed answer, not an empty one.
+          if (Number(res.statusCode) >= 400) {
+            let errorBody = '';
+            res.on('data', (chunk) => {
+              if (errorBody.length < 4000) errorBody += chunk;
+            });
+            res.on('end', () => {
+              if (!doneSent) {
+                doneSent = true;
+                event.sender.send('chat:error', describeChatHttpError(res.statusCode, errorBody));
+              }
+            });
+            return;
+          }
           let buffer = '';
+          let receivedText = false;
           res.on('data', (chunk) => {
             buffer += chunk;
             const lines = buffer.split('\n');
@@ -630,6 +676,7 @@ function registerChatStreamIpc({
                 try {
                   const parsed = JSON.parse(dataStr);
                   if (parsed.event === 'chunk') {
+                    if (parsed.text) receivedText = true;
                     event.sender.send('chat:chunk', parsed.text);
                   } else if (parsed.event === 'progress') {
                     event.sender.send('chat:progress', { step: parsed.step || 'llm', message: parsed.message || '' });
@@ -654,17 +701,30 @@ function registerChatStreamIpc({
           res.on('end', () => {
             if (!doneSent) {
               doneSent = true;
-              event.sender.send('chat:done');
+              // Ended without a done event: keep what came, but never save an empty answer.
+              if (receivedText) event.sender.send('chat:done');
+              else event.sender.send('chat:error', 'The assistant ended without an answer. Please try again.');
             }
           });
         });
+
+        // A stalled backend (busy loading a model, stuck) must not leave the chat spinning forever.
+        if (typeof req.setTimeout === 'function') {
+          req.setTimeout(chatStreamIdleTimeoutMs, () => {
+            req.destroy(new Error('The assistant stopped responding.'));
+          });
+        }
 
         if (typeof streamOptions.onRequest === 'function') {
           streamOptions.onRequest(req);
         }
 
         req.on('error', (err) => {
-          event.sender.send('chat:error', `FastAPI connection error: ${err.message}`);
+          if (doneSent) return;
+          doneSent = true;
+          event.sender.send('chat:error', err && err.message === 'The assistant stopped responding.'
+            ? 'The assistant stopped responding. Please try again.'
+            : `FastAPI connection error: ${err.message}`);
         });
 
         req.write(JSON.stringify(payload));
@@ -801,6 +861,7 @@ module.exports = {
   buildChatTitlePrompt,
   buildFlatChatContextMarkdown,
   compressChatHistory,
+  describeChatHttpError,
   formatSelectedContextForPrompt,
   formatSpaceSearchSummary,
   generateChatTitle,

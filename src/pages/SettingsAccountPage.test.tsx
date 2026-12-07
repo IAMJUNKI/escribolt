@@ -78,7 +78,7 @@ test('shows subscription status and routes subscribed billing actions through Ma
     );
 
     expect((await screen.findAllByText('Manage plan')).length).toBeGreaterThan(0);
-    await waitFor(() => expect(screen.getByText(/Status: active/i)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Billing:')).toBeTruthy());
     expect(screen.getByText(/Renews/)).toBeTruthy();
     fireEvent.click(screen.getAllByText('Manage plan')[0]);
     expect(await screen.findByText('Manage billing')).toBeTruthy();
@@ -166,4 +166,53 @@ test('opens Stripe Checkout for a selected paid plan from a free account', async
         plan: 'annual',
         currency: 'eur',
     }));
+});
+
+test('shows the active processing mode and links mode changes to AI Engine', async () => {
+    const onOpenAIEngine = jest.fn();
+    invokeMock.mockImplementation(async (channel: string) => {
+        if (channel === 'billing:get-subscription') return { status: 'success', subscription: { plan: 'free', status: 'inactive' } };
+        if (channel === 'fetch-usage-summary') return usage;
+        return { status: 'success' };
+    });
+
+    render(
+        <SettingsAccountPage
+            settings={settings}
+            authState={{ ...authState('free'), isLoggedIn: false, email: undefined, accessToken: undefined }}
+            modeLabel="Local Mode"
+            updateSettings={async () => {}}
+            logout={() => {}}
+            onOpenAIEngine={onOpenAIEngine}
+        />,
+    );
+
+    expect(screen.getByText('Community Plan')).toBeTruthy();
+    expect(screen.getByText('Local')).toBeTruthy();
+    fireEvent.click(screen.getByText('Configure'));
+    expect(onOpenAIEngine).toHaveBeenCalledTimes(1);
+});
+
+test('opens "Manage your Escribolt plan" right away when asked (Change plan from a meeting)', async () => {
+    invokeMock.mockImplementation(async (channel: string) => {
+        if (channel === 'billing:get-subscription') {
+            return { status: 'success', subscription: { plan: 'free', status: 'inactive' } };
+        }
+        if (channel === 'fetch-usage-summary') return usage;
+        return { status: 'success' };
+    });
+    const onPlanTableOpened = jest.fn();
+    render(
+        <SettingsAccountPage
+            settings={settings}
+            authState={authState('free')}
+            modeLabel="PRO Mode"
+            updateSettings={async () => {}}
+            logout={() => {}}
+            openPlanTable
+            onPlanTableOpened={onPlanTableOpened}
+        />,
+    );
+    expect(await screen.findByRole('dialog', { name: 'Manage your Escribolt plan' })).toBeTruthy();
+    expect(onPlanTableOpened).toHaveBeenCalled();
 });

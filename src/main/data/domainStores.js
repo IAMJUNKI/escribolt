@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const { persistDomainMutation, persistDomainMutationBatch } = require('./cloudMutationService');
 
 const CLOUD_POLICIES = new Set(['enabled', 'paused']);
-const CLOUD_STATES = new Set(['local-only', 'pending', 'synced', 'paused', 'conflict', 'failed']);
+const CLOUD_STATES = new Set(['local-only', 'pending', 'synced', 'paused', 'deletion-pending', 'conflict', 'failed']);
 
 function normalizeCloudMetadata(entry = {}, { version = 1 } = {}) {
   const syncAccountId = typeof entry.syncAccountId === 'string' ? entry.syncAccountId.trim() : '';
@@ -236,12 +236,16 @@ function buildRecordingTitle(transcript, createdAt) {
   return firstLine.trim().slice(0, 72);
 }
 
+const LIVE_RECORDING_STATUSES = ['live', 'interrupted'];
+
 function normalizeRecordingEntry(entry = {}) {
   const createdAt = Number(entry.createdAt || Date.now());
   const updatedAt = Number(entry.updatedAt || createdAt || Date.now());
   const transcript = typeof entry.transcript === 'string' ? entry.transcript : '';
   const summary = typeof entry.summary === 'string' ? entry.summary : '';
   const route = entry.route && typeof entry.route === 'object' ? entry.route : {};
+  const summaryRoute = entry.summaryRoute && typeof entry.summaryRoute === 'object' ? entry.summaryRoute : null;
+  const captureMode = entry.captureMode === 'all-audio' ? 'all-audio' : 'system-only';
   const versionRaw = Number.parseInt(entry.version, 10);
   const version = Number.isFinite(versionRaw) && versionRaw > 0 ? versionRaw : 1;
   const cloudMetadata = normalizeCloudMetadata(entry, { version });
@@ -277,9 +281,14 @@ function normalizeRecordingEntry(entry = {}) {
     deletedAt,
     syncedAt,
     route,
+    summaryRoute,
+    captureMode,
+    recordingConsentAt: Number(entry.recordingConsentAt || 0) || null,
     stats: entry.stats && typeof entry.stats === 'object' ? entry.stats : {},
     linkedNoteId,
     folderId,
+    // 'live' while a live meeting is being transcribed; 'interrupted' if it never finished.
+    liveStatus: LIVE_RECORDING_STATUSES.includes(entry.liveStatus) ? entry.liveStatus : '',
     ...cloudMetadata,
   };
 }
@@ -381,7 +390,10 @@ function loadRecordingsData({
   if (!Array.isArray(recordingsData.recordings)) {
     recordingsData.recordings = [];
   }
-  recordingsData.recordings = recordingsData.recordings.map((entry) => normalizeRecordingEntry(entry));
+  recordingsData.recordings = recordingsData.recordings.map((entry) => normalizeRecordingEntry(
+    // A meeting still marked live at startup was cut off (the app quit or crashed).
+    entry && entry.liveStatus === 'live' ? { ...entry, liveStatus: 'interrupted' } : entry,
+  ));
   if (Object.prototype.hasOwnProperty.call(recordingsData, 'tags')) {
     delete recordingsData.tags;
   }
@@ -389,7 +401,183 @@ function loadRecordingsData({
   return recordingsData;
 }
 
-function addRecordingEntry({ transcript = '', route = {}, stats = {} } = {}, {
+function padTwo(value) {
+  return String(value).padStart(2, '0');
+}
+
+/**
+ * Default meeting title: "Meeting DD-MM-YYYY HH:MM" in local time, using when the meeting
+ * started. Falls back to save time minus duration, then to save time.
+ */
+function buildDefaultMeetingTitle(stats = {}, createdAt = Date.now()) {
+  const startedAt = Number(stats && stats.startedAt) || 0;
+  const durationMs = Number(stats && stats.durationMs) || 0;
+  const timestamp = startedAt > 0
+    ? startedAt
+    : (durationMs > 0 ? createdAt - durationMs : createdAt);
+  const date = new Date(timestamp);
+  return `Meeting ${padTwo(date.getDate())}-${padTwo(date.getMonth() + 1)}-${date.getFullYear()} ${padTwo(date.getHours())}:${padTwo(date.getMinutes())}`;
+}
+
+function resolveNewRecordingCloudFields({ settings, hasStoredAuthJwt, getActiveAccountId = () => '' } = {}) {
+  const isAuthenticated = hasStoredAuthJwt();
+  const isStrictPrivacy = settings?.syncSettings?.strictPrivacyMode === true;
+  const syncAccountId = String(getActiveAccountId() || '').trim();
+  const shouldCloudSync = isAuthenticated && Boolean(syncAccountId) && !isStrictPrivacy;
+  return {
+    isCloudSynced: shouldCloudSync,
+    syncStatus: shouldCloudSync ? 'pending' : 'synced',
+    cloudPolicy: shouldCloudSync ? 'enabled' : 'paused',
+    cloudState: shouldCloudSync ? 'pending' : 'local-only',
+    syncAccountId: shouldCloudSync ? syncAccountId : '',
+  };
+}
+
+/**
+ * A meeting with a live transcript gets its entry (and tab) as soon as it starts.
+ * It stays local-only until it is finished, so a half-done meeting is never synced.
+ */
+function addLiveRecordingEntry({ captureMode = 'system-only', recordingConsentAt = null, startedAt = Date.now() } = {}, {
+  recordingsData,
+  persistRecordingsData,
+} = {}) {
+  const createdAt = Date.now();
+  const stats = { startedAt };
+  const entry = normalizeRecordingEntry({
+    id: crypto.randomUUID(),
+    title: buildDefaultMeetingTitle(stats, createdAt),
+    transcript: '',
+    summary: '',
+    summaryUpdatedAt: null,
+    createdAt,
+    updatedAt: createdAt,
+    route: { transport: 'live-stream' },
+    summaryRoute: null,
+    captureMode,
+    recordingConsentAt,
+    stats,
+    version: 1,
+    isCloudSynced: false,
+    syncStatus: 'synced',
+    cloudPolicy: 'paused',
+    cloudState: 'local-only',
+    syncAccountId: '',
+    cloudRemoteId: '',
+    localRevision: 1,
+    liveStatus: 'live',
+  });
+  recordingsData.recordings.push(entry);
+  persistRecordingsData();
+  return entry;
+}
+
+/** Fill in a live meeting when it ends (or mark it interrupted), then let it sync like any other. */
+function finishLiveRecordingEntry(recordingId, {
+  transcript = '',
+  route = null,
+  stats = null,
+  liveStatus = '',
+} = {}, {
+  recordingsData,
+  settings,
+  hasStoredAuthJwt,
+  getActiveAccountId = () => '',
+  persistRecordingsData,
+} = {}) {
+  const index = recordingsData.recordings.findIndex((item) => item.id === recordingId);
+  if (index < 0) return null;
+  const current = recordingsData.recordings[index];
+  const updatedAt = Date.now();
+  const updated = normalizeRecordingEntry({
+    ...current,
+    ...resolveNewRecordingCloudFields({ settings, hasStoredAuthJwt, getActiveAccountId }),
+    transcript: typeof transcript === 'string' ? transcript.trim() : '',
+    route: route && typeof route === 'object' ? route : current.route,
+    stats: stats && typeof stats === 'object' ? { ...current.stats, ...stats } : current.stats,
+    liveStatus,
+    updatedAt,
+    version: (Number.parseInt(current.version, 10) || 1) + 1,
+    localRevision: (Number.parseInt(current.localRevision, 10) || 1) + 1,
+  });
+  recordingsData.recordings[index] = updated;
+  persistRecordingsData();
+  return updated;
+}
+
+/**
+ * Save a live meeting's transcript as it grows (for chat context and crash safety).
+ * No version bump: the meeting is not synced until it ends.
+ */
+function updateLiveRecordingTranscript(recordingId, transcript, {
+  recordingsData,
+  persistRecordingsData,
+} = {}) {
+  const index = recordingsData.recordings.findIndex((item) => item.id === recordingId);
+  if (index < 0 || recordingsData.recordings[index].liveStatus !== 'live') return null;
+  const nextTranscript = typeof transcript === 'string' ? transcript.trim() : '';
+  if (recordingsData.recordings[index].transcript === nextTranscript) return recordingsData.recordings[index];
+  recordingsData.recordings[index] = normalizeRecordingEntry({
+    ...recordingsData.recordings[index],
+    transcript: nextTranscript,
+    updatedAt: Date.now(),
+  });
+  persistRecordingsData();
+  return recordingsData.recordings[index];
+}
+
+/** Resuming a finished meeting: mark it live again (when transcribing live) and keep everything else. */
+function resumeRecordingEntry(recordingId, { live = false } = {}, {
+  recordingsData,
+  persistRecordingsData,
+} = {}) {
+  const index = recordingsData.recordings.findIndex((item) => item.id === recordingId);
+  if (index < 0) return null;
+  if (live) {
+    recordingsData.recordings[index] = normalizeRecordingEntry({
+      ...recordingsData.recordings[index],
+      liveStatus: 'live',
+      updatedAt: Date.now(),
+    });
+    persistRecordingsData();
+  }
+  return recordingsData.recordings[index];
+}
+
+/** A resumed meeting ends: keep its sync choices, add the new time, and sync if it syncs. */
+function finishResumedRecordingEntry(recordingId, {
+  transcript,
+  addedDurationMs = 0,
+  liveStatus = '',
+} = {}, {
+  recordingsData,
+  persistRecordingsData,
+} = {}) {
+  const index = recordingsData.recordings.findIndex((item) => item.id === recordingId);
+  if (index < 0) return null;
+  const current = recordingsData.recordings[index];
+  const nextTranscript = typeof transcript === 'string' ? transcript.trim() : current.transcript;
+  const changed = nextTranscript !== current.transcript;
+  const previousDuration = Number(current.stats && current.stats.durationMs) || 0;
+  recordingsData.recordings[index] = normalizeRecordingEntry({
+    ...current,
+    transcript: nextTranscript,
+    stats: {
+      ...(current.stats || {}),
+      ...(addedDurationMs > 0 ? { durationMs: previousDuration + addedDurationMs } : {}),
+    },
+    liveStatus,
+    updatedAt: Date.now(),
+    ...(changed ? {
+      syncStatus: current.isCloudSynced ? 'pending' : current.syncStatus,
+      version: (Number.parseInt(current.version, 10) || 1) + 1,
+      localRevision: (Number.parseInt(current.localRevision, 10) || 1) + 1,
+    } : {}),
+  });
+  persistRecordingsData();
+  return recordingsData.recordings[index];
+}
+
+function addRecordingEntry({ transcript = '', route = {}, summaryRoute = null, captureMode = 'system-only', recordingConsentAt = null, stats = {}, liveStatus = '' } = {}, {
   recordingsData,
   settings,
   hasStoredAuthJwt,
@@ -398,7 +586,6 @@ function addRecordingEntry({ transcript = '', route = {}, stats = {} } = {}, {
 } = {}) {
   const createdAt = Date.now();
   const cleanTranscript = typeof transcript === 'string' ? transcript.trim() : '';
-  const nextNumber = recordingsData.recordings.length + 1;
   const isAuthenticated = hasStoredAuthJwt();
   const isStrictPrivacy = settings?.syncSettings?.strictPrivacyMode === true;
   const syncAccountId = String(getActiveAccountId() || '').trim();
@@ -406,13 +593,16 @@ function addRecordingEntry({ transcript = '', route = {}, stats = {} } = {}, {
 
   const entry = normalizeRecordingEntry({
     id: crypto.randomUUID(),
-    title: `Recording #${nextNumber}`,
+    title: buildDefaultMeetingTitle(stats, createdAt),
     transcript: cleanTranscript,
     summary: '',
     summaryUpdatedAt: null,
     createdAt,
     updatedAt: createdAt,
     route,
+    summaryRoute,
+    captureMode,
+    recordingConsentAt,
     stats,
     version: 1,
     isCloudSynced: shouldCloudSync,
@@ -422,6 +612,7 @@ function addRecordingEntry({ transcript = '', route = {}, stats = {} } = {}, {
     syncAccountId: shouldCloudSync ? syncAccountId : '',
     cloudRemoteId: '',
     localRevision: 1,
+    liveStatus,
   });
   recordingsData.recordings.push(entry);
   persistRecordingsData();
@@ -447,6 +638,36 @@ function updateRecordingTranscript(recordingId, transcript, {
     summary: '',
     summaryUpdatedAt: null,
     updatedAt,
+    syncStatus: current.isCloudSynced ? 'pending' : current.syncStatus,
+    version: (Number.parseInt(current.version, 10) || 1) + 1,
+    localRevision: (Number.parseInt(current.localRevision, 10) || 1) + 1,
+  });
+  recordingsData.recordings[index] = updated;
+  persistRecordingsData();
+  return updated;
+}
+
+/**
+ * Fill in a meeting whose transcription failed once it has been transcribed
+ * again from the kept audio: new transcript and route, no longer "cut off".
+ */
+function completeRecordingRetry(recordingId, { transcript = '', route = null } = {}, {
+  recordingsData,
+  persistRecordingsData,
+} = {}) {
+  const index = recordingsData.recordings.findIndex((item) => item.id === recordingId);
+  if (index < 0) return null;
+  const current = recordingsData.recordings[index];
+  const { endedBecause: _endedBecause, ...stats } = current.stats || {};
+  const updated = normalizeRecordingEntry({
+    ...current,
+    transcript: typeof transcript === 'string' ? transcript.trim() : '',
+    route: route && typeof route === 'object' ? route : current.route,
+    stats,
+    summary: '',
+    summaryUpdatedAt: null,
+    liveStatus: '',
+    updatedAt: Date.now(),
     syncStatus: current.isCloudSynced ? 'pending' : current.syncStatus,
     version: (Number.parseInt(current.version, 10) || 1) + 1,
     localRevision: (Number.parseInt(current.localRevision, 10) || 1) + 1,
@@ -507,7 +728,7 @@ function updateRecordingMetadata(recordingId, updates = {}, {
   return updated;
 }
 
-function updateRecordingSummary(recordingId, summaryText, {
+function updateRecordingSummary(recordingId, summaryText, summaryRoute = null, {
   recordingsData,
   persistRecordingsData,
 } = {}) {
@@ -521,6 +742,7 @@ function updateRecordingSummary(recordingId, summaryText, {
   const updated = normalizeRecordingEntry({
     ...current,
     summary: typeof summaryText === 'string' ? summaryText.trim() : '',
+    summaryRoute: summaryRoute && typeof summaryRoute === 'object' ? summaryRoute : current.summaryRoute || null,
     summaryUpdatedAt: updatedAt,
     updatedAt,
     syncStatus: current.isCloudSynced ? 'pending' : current.syncStatus,
@@ -579,6 +801,27 @@ function deleteRecording(recordingId, {
     });
   }
   return true;
+}
+
+/**
+ * Deletes the chats about a meeting (any chat whose context includes it), so deleting a
+ * meeting does not leave answers that quote its transcript behind. Returns the number deleted.
+ */
+function deleteChatsForRecording(recordingId, {
+  chatsData,
+  persistChatsData,
+} = {}) {
+  const contextId = `ctx:recording:${recordingId}`;
+  const chats = Array.isArray(chatsData && chatsData.chats) ? chatsData.chats : [];
+  const related = chats.filter((chat) => Array.isArray(chat.contextOptionIds) && chat.contextOptionIds.includes(contextId));
+  if (!related.length) return 0;
+  const deletedAt = Date.now();
+  const relatedIds = new Set(related.map((chat) => chat.id));
+  chatsData.chats = chats.filter((chat) => !relatedIds.has(chat.id));
+  persistChatsData({
+    cloudDeletions: related.map((item) => ({ entityType: 'chats', item, deletedAt })),
+  });
+  return related.length;
 }
 
 function createLinkedNoteFromRecording(recordingId, {
@@ -962,14 +1205,44 @@ function createDomainDataController({
     if (shouldScheduleSync) scheduleSyncRun();
   }
 
-  function addRecordingEntryForController({ transcript = '', route = {}, stats = {} } = {}) {
-    return addRecordingEntry({ transcript, route, stats }, {
+  function addRecordingEntryForController({ transcript = '', route = {}, summaryRoute = null, captureMode = 'system-only', recordingConsentAt = null, stats = {} } = {}) {
+    return addRecordingEntry({ transcript, route, summaryRoute, captureMode, recordingConsentAt, stats }, {
       recordingsData,
       settings: getSettings(),
       hasStoredAuthJwt,
       getActiveAccountId,
       persistRecordingsData,
     });
+  }
+
+  function addLiveRecordingEntryForController(options = {}) {
+    return addLiveRecordingEntry(options, { recordingsData, persistRecordingsData });
+  }
+
+  function finishLiveRecordingEntryForController(recordingId, updates = {}) {
+    return finishLiveRecordingEntry(recordingId, updates, {
+      recordingsData,
+      settings: getSettings(),
+      hasStoredAuthJwt,
+      getActiveAccountId,
+      persistRecordingsData,
+    });
+  }
+
+  function updateLiveRecordingTranscriptForController(recordingId, transcript) {
+    return updateLiveRecordingTranscript(recordingId, transcript, { recordingsData, persistRecordingsData });
+  }
+
+  function resumeRecordingEntryForController(recordingId, options = {}) {
+    return resumeRecordingEntry(recordingId, options, { recordingsData, persistRecordingsData });
+  }
+
+  function finishResumedRecordingEntryForController(recordingId, updates = {}) {
+    return finishResumedRecordingEntry(recordingId, updates, { recordingsData, persistRecordingsData });
+  }
+
+  function completeRecordingRetryForController(recordingId, updates = {}) {
+    return completeRecordingRetry(recordingId, updates, { recordingsData, persistRecordingsData });
   }
 
   function updateRecordingTranscriptForController(recordingId, transcript) {
@@ -987,15 +1260,15 @@ function createDomainDataController({
     });
   }
 
-  function updateRecordingSummaryForController(recordingId, summaryText) {
-    return updateRecordingSummary(recordingId, summaryText, {
+  function updateRecordingSummaryForController(recordingId, summaryText, summaryRoute = null) {
+    return updateRecordingSummary(recordingId, summaryText, summaryRoute, {
       recordingsData,
       persistRecordingsData,
     });
   }
 
   function deleteRecordingForController(recordingId) {
-    return deleteRecording(recordingId, {
+    const deleted = deleteRecording(recordingId, {
       recordingsData,
       notesData,
       addPendingDelete,
@@ -1003,6 +1276,10 @@ function createDomainDataController({
       persistRecordingsData,
       persistDomainBatch,
     });
+    if (deleted) {
+      deleteChatsForRecording(recordingId, { chatsData, persistChatsData });
+    }
+    return deleted;
   }
 
   function createLinkedNoteFromRecordingForController(recordingId) {
@@ -1041,6 +1318,13 @@ function createDomainDataController({
 
   return {
     addRecordingEntry: addRecordingEntryForController,
+    addLiveRecordingEntry: addLiveRecordingEntryForController,
+    finishLiveRecordingEntry: finishLiveRecordingEntryForController,
+    updateLiveRecordingTranscript: updateLiveRecordingTranscriptForController,
+    resumeRecordingEntry: resumeRecordingEntryForController,
+    finishResumedRecordingEntry: finishResumedRecordingEntryForController,
+    completeRecordingRetry: completeRecordingRetryForController,
+    getRecordingEntry: (recordingId) => recordingsData.recordings.find((item) => item.id === recordingId) || null,
     broadcastChatsUpdate,
     broadcastNotesUpdate,
     broadcastRecordingsUpdate,
@@ -1064,7 +1348,15 @@ function createDomainDataController({
 }
 
 module.exports = {
+  addLiveRecordingEntry,
+  completeRecordingRetry,
   addRecordingEntry,
+  finishLiveRecordingEntry,
+  finishResumedRecordingEntry,
+  resumeRecordingEntry,
+  updateLiveRecordingTranscript,
+  buildDefaultMeetingTitle,
+  deleteChatsForRecording,
   buildLinkedNoteTextFromRecording,
   buildRecordingTitle,
   createDomainDataController,

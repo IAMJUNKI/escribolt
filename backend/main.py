@@ -105,6 +105,7 @@ _local_stt_status = {
     "startedAt": None,
     "completedAt": None,
     "durationMs": None,
+    "progress": None,
 }
 _local_llm_warmup_lock = Lock()
 _local_llm_warmup_thread = None
@@ -191,6 +192,10 @@ class ActionResponse(BaseModel):
     audio_file: Optional[str] = None
     error_code: Optional[str] = None
     paste_error: Optional[str] = None
+    # Timed segments (with words) when /transcribe_file is asked for timestamps.
+    segments: Optional[list[dict]] = None
+    # The language Whisper used (detected when none was given), from /transcribe_file.
+    language: Optional[str] = None
 
 class RecordingRequest(BaseModel):
     requested_mode: Optional[str] = None  # "agent" | "transcription"
@@ -291,7 +296,7 @@ def _set_local_stt_status(**updates):
 def _run_local_stt_warmup():
     started = time.monotonic()
 
-    def report_warmup_status(stage, message):
+    def report_warmup_status(stage, message, progress=None):
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
         _set_local_stt_status(
             status="warming",
@@ -303,8 +308,11 @@ def _run_local_stt_warmup():
             model=LOCAL_STT_MODEL,
             warmupRan=False,
             durationMs=elapsed_ms,
+            # Only the download stage has byte progress; other stages clear it.
+            progress=dict(progress) if isinstance(progress, dict) else None,
         )
-        print(f"[runtime-local-stt] warmup stage={stage} elapsed_ms={elapsed_ms} message={message}")
+        if progress is None:
+            print(f"[runtime-local-stt] warmup stage={stage} elapsed_ms={elapsed_ms} message={message}")
 
     begin_model_activity()
     try:
@@ -321,6 +329,7 @@ def _run_local_stt_warmup():
             warming=False,
             message="Local speech runtime is ready.",
             stage="ready",
+            progress=None,
             engine=flags["engine"],
             model=LOCAL_STT_MODEL,
             warmupRan=flags["warmupRan"],
@@ -337,6 +346,7 @@ def _run_local_stt_warmup():
             warming=False,
             message=message,
             stage="error",
+            progress=None,
             engine=LOCAL_STT_ENGINE,
             model=LOCAL_STT_MODEL,
             warmupRan=False,
@@ -2412,6 +2422,37 @@ def handle_tool_call(
 class TranscribeFileRequest(BaseModel):
     audio_path: str
     language: Optional[str] = None
+    # User vocabulary (names, products, jargon) passed to Whisper as a prompt.
+    vocabulary: Optional[list[str]] = None
+    # Meetings: also return timed segments so the app can tell "You" from the call.
+    timestamps: bool = False
+
+
+WHISPER_VOCABULARY_MAX_TERMS = 50
+# Whisper keeps roughly 224 prompt tokens; stay well under that.
+WHISPER_VOCABULARY_MAX_CHARS = 600
+
+
+def build_whisper_vocabulary_prompt(vocabulary) -> Optional[str]:
+    """Turn the user's vocabulary into a short Whisper initial_prompt."""
+    if not vocabulary:
+        return None
+    terms = []
+    seen = set()
+    total = 0
+    for entry in vocabulary[:WHISPER_VOCABULARY_MAX_TERMS]:
+        term = " ".join(str(entry or "").replace(",", " ").split())
+        key = term.lower()
+        if not term or key in seen:
+            continue
+        if total + len(term) + 2 > WHISPER_VOCABULARY_MAX_CHARS:
+            break
+        seen.add(key)
+        terms.append(term)
+        total += len(term) + 2
+    if not terms:
+        return None
+    return "Glossary: " + ", ".join(terms) + "."
 
 
 @app.post("/transcribe_file", response_model=ActionResponse)
@@ -2432,11 +2473,20 @@ def transcribe_file(req: TranscribeFileRequest):
         return {"status": "error", "mode": "record", "message": "Audio file not found"}
 
     begin_model_activity()
+    segments = None
+    detected_language = None
     try:
-        text = get_transcriber().transcribe(
-            req.audio_path,
-            language=normalize_whisper_language_code(req.language) or _current_language,
-        )
+        transcriber = get_transcriber()
+        options = {
+            "language": normalize_whisper_language_code(req.language) or _current_language,
+            "initial_prompt": build_whisper_vocabulary_prompt(req.vocabulary),
+            # The language Whisper used (detected when none was given), for dictation history.
+            "include_language": True,
+        }
+        if req.timestamps:
+            text, segments, detected_language = transcriber.transcribe_with_segments(req.audio_path, **options)
+        else:
+            text, detected_language = transcriber.transcribe(req.audio_path, **options)
     except Exception as error:
         message = local_transcription_error_message(error)
         print(f"[transcribe_file] {message}")
@@ -2446,7 +2496,12 @@ def transcribe_file(req: TranscribeFileRequest):
     if not text:
         return {"status": "error", "mode": "record", "message": "No speech detected"}
 
-    return {"status": "success", "mode": "record", "text": text}
+    response = {"status": "success", "mode": "record", "text": text}
+    if segments is not None:
+        response["segments"] = segments
+    if detected_language:
+        response["language"] = detected_language
+    return response
 
 
 @app.post("/transcribe", response_model=ActionResponse)

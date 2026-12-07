@@ -265,6 +265,7 @@ function registerPermissionsIpc({
   shell,
   runNativeFnKeyHelperAvailabilityProbe,
   runNativeFnKeyHelperPermissionCommand,
+  inputMonitoringMonitor = null,
   resolveNativeMacLoopbackHelperPath,
   runNativeMacSystemAudioPermissionPreflight,
   runNativeMacSystemAudioPermissionProbe,
@@ -289,13 +290,18 @@ function registerPermissionsIpc({
     platform,
     systemPreferences,
   }));
-  ipcMain.handle('accessibility:open-settings', async () => openMacPrivacySettings([
-    'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
-    'x-apple.systempreferences:com.apple.preference.security',
-  ], {
-    platform,
-    shell,
-  }));
+  ipcMain.handle('accessibility:open-settings', async () => {
+    const result = await openMacPrivacySettings([
+      'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+      'x-apple.systempreferences:com.apple.preference.security',
+    ], {
+      platform,
+      shell,
+    });
+    // Accessibility also unlocks fn shortcuts; watch so they start working once allowed.
+    if (inputMonitoringMonitor) void inputMonitoringMonitor.watch();
+    return result;
+  });
   ipcMain.handle('fn-listener:get-access-status', async () => getFnListenerAccessStatus({
     platform,
     runNativeFnKeyHelperAvailabilityProbe,
@@ -308,13 +314,27 @@ function registerPermissionsIpc({
     platform,
     runNativeFnKeyHelperPermissionCommand,
   }));
-  ipcMain.handle('input-monitoring:open-settings', async () => openMacPrivacySettings([
-    'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent',
-    'x-apple.systempreferences:com.apple.preference.security',
-  ], {
-    platform,
-    shell,
-  }));
+  ipcMain.handle('input-monitoring:open-settings', async () => {
+    const result = await openMacPrivacySettings([
+      'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent',
+      'x-apple.systempreferences:com.apple.preference.security',
+    ], {
+      platform,
+      shell,
+    });
+    // Watch while the user is in System Settings so fn starts working as soon as they allow it.
+    if (inputMonitoringMonitor) void inputMonitoringMonitor.watch();
+    return result;
+  });
+  ipcMain.handle('input-monitoring:get-state', async () => (
+    inputMonitoringMonitor ? inputMonitoringMonitor.getState() : { status: 'unknown' }
+  ));
+  ipcMain.handle('permissions:get-host-app', async () => (
+    inputMonitoringMonitor ? inputMonitoringMonitor.getHost() : { hostApp: 'Escribolt', isDevelopment: false }
+  ));
+  ipcMain.handle('input-monitoring:recheck', async () => (
+    inputMonitoringMonitor ? inputMonitoringMonitor.check() : { status: 'unknown' }
+  ));
   ipcMain.handle('microphone:open-settings', async () => openMacPrivacySettings([
     'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
     'x-apple.systempreferences:com.apple.preference.security',

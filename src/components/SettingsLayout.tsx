@@ -8,7 +8,10 @@ type SettingsPageProps = {
 };
 
 type SettingsSectionProps = {
-    title: string;
+    /** Omit on a page with a single section: the page title already says what it is. */
+    title?: string;
+    /** Optional control shown at the right of the section title, such as an "Add" button. */
+    action?: React.ReactNode;
     children: React.ReactNode;
 };
 
@@ -17,6 +20,8 @@ type SettingsRowProps = {
     description?: React.ReactNode;
     children?: React.ReactNode;
     align?: 'center' | 'start';
+    /** 'wide' gives the control column more room, for table-like rows with several controls. */
+    controlWidth?: 'default' | 'wide';
 };
 
 type SettingsSwitchProps = {
@@ -45,19 +50,23 @@ export function SettingsPage({ title, description, headerAction, children }: Set
     );
 }
 
-export function SettingsSection({ title, children }: SettingsSectionProps) {
+export function SettingsSection({ title, action, children }: SettingsSectionProps) {
     return (
         <section>
-            <h2 className="text-lg font-semibold tracking-tight es-general-text">{title}</h2>
-            <div className="mt-3 border-t es-global-separator" />
-            <div className="mt-3 space-y-1">
+            {title ? (
+                <div className="flex items-center justify-between gap-4">
+                    <h2 className="text-base font-semibold tracking-tight es-general-text">{title}</h2>
+                    {action ? <div className="shrink-0">{action}</div> : null}
+                </div>
+            ) : null}
+            <div className={title ? 'mt-1 space-y-1' : 'space-y-1'}>
                 {children}
             </div>
         </section>
     );
 }
 
-export function SettingsRow({ title, description, children, align = 'center' }: SettingsRowProps) {
+export function SettingsRow({ title, description, children, align = 'center', controlWidth = 'default' }: SettingsRowProps) {
     const alignmentClass = align === 'start' ? 'lg:items-start' : 'lg:items-center';
 
     return (
@@ -69,7 +78,7 @@ export function SettingsRow({ title, description, children, align = 'center' }: 
                 ) : null}
             </div>
             {children ? (
-                <div className="shrink-0 lg:max-w-[420px]">
+                <div className={`shrink-0 ${controlWidth === 'wide' ? 'lg:max-w-[520px]' : 'lg:max-w-[420px]'}`}>
                     {children}
                 </div>
             ) : null}

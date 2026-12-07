@@ -2,171 +2,157 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
   MeetingPromptStateMachine,
-  detectMeetingFromSnapshot,
+  classifyMicProcess,
+  detectMeetingFromMicState,
 } = require('./meetingDetection');
 
-test('detects Google Meet code URLs', () => {
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'Google Chrome',
-    title: 'Team sync - Google Meet',
-    url: 'https://meet.google.com/abc-defg-hij',
-  });
+function micState(...processes) {
+  return { active: processes.length > 0, processes };
+}
 
-  assert.equal(meeting.provider, 'google-meet');
-  assert.equal(meeting.key, 'google-meet:abc-defg-hij');
+const ZOOM = { pid: 10, bundleId: 'us.zoom.xos', appPid: 10, appName: 'zoom.us', appBundleId: 'us.zoom.xos' };
+const CHROME = {
+  pid: 21,
+  bundleId: 'com.google.Chrome.helper',
+  appPid: 20,
+  appName: 'Google Chrome',
+  appBundleId: 'com.google.Chrome',
+};
+
+test('classifies dedicated call apps by bundle id', () => {
+  assert.deepEqual(classifyMicProcess(ZOOM), {
+    kind: 'app',
+    provider: 'zoom',
+    providerLabel: 'Zoom',
+    bundleId: 'us.zoom.xos',
+  });
+  assert.equal(classifyMicProcess({ appBundleId: 'com.microsoft.teams2' }).provider, 'teams');
+  assert.equal(classifyMicProcess({ appBundleId: 'com.tinyspeck.slackmacgap' }).providerLabel, 'Slack');
 });
 
-test('detects Google Meet browser titles when URL access is unavailable', () => {
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'Google Chrome',
-    title: 'Meet - abc-defg-hij',
-    url: '',
-  });
-
-  assert.equal(meeting.provider, 'google-meet');
-  assert.equal(meeting.key, 'google-meet:abc-defg-hij');
-  assert.equal(meeting.source, 'window-title');
+test('classifies browsers and names the browser app', () => {
+  const match = classifyMicProcess(CHROME);
+  assert.equal(match.kind, 'browser');
+  assert.equal(match.provider, 'browser');
+  assert.equal(match.providerLabel, 'Google Chrome');
 });
 
-test('detects Microsoft Teams meetup join URLs', () => {
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'Microsoft Edge',
-    title: 'Weekly planning | Microsoft Teams',
-    url: 'https://teams.microsoft.com/l/meetup-join/19%3ameeting_NmQx/0?context=%7b%7d',
-  });
-
-  assert.equal(meeting.provider, 'teams');
-  assert.match(meeting.key, /^teams:/);
+test('falls back to the helper process bundle id when the owning app is unknown', () => {
+  const match = classifyMicProcess({ pid: 5, bundleId: 'com.google.Chrome.helper', appBundleId: '', appName: '' });
+  assert.equal(match.kind, 'browser');
+  assert.equal(match.providerLabel, 'Google Chrome');
 });
 
-test('ignores Microsoft Teams desktop meeting windows', () => {
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'Microsoft Teams',
-    title: 'Design review Meeting | Microsoft Teams',
-    url: '',
-  });
-
-  assert.equal(meeting, null);
+test('ignores apps that are not call apps or browsers', () => {
+  assert.equal(classifyMicProcess({ appBundleId: 'com.apple.VoiceMemos' }), null);
+  assert.equal(classifyMicProcess({ appBundleId: 'com.microsoft.teamsfoo' }), null);
+  assert.equal(classifyMicProcess({}), null);
 });
 
-test('detects Zoom meeting URLs', () => {
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'Google Chrome',
-    title: 'Launch Meeting - Zoom',
-    url: 'https://us02web.zoom.us/j/12345678901?pwd=secret',
-  });
+test('detects no meeting when the microphone is idle or used by other apps', () => {
+  assert.equal(detectMeetingFromMicState(micState()), null);
+  assert.equal(detectMeetingFromMicState(micState({ appBundleId: 'com.apple.VoiceMemos' })), null);
+  assert.equal(detectMeetingFromMicState(undefined), null);
+});
 
+test('prefers a call app over a browser and builds a stable key', () => {
+  const meeting = detectMeetingFromMicState(micState(CHROME, ZOOM));
   assert.equal(meeting.provider, 'zoom');
-  assert.equal(meeting.key, 'zoom:12345678901');
-  assert.equal(meeting.source, 'url');
+  assert.equal(meeting.key, 'zoom:us-zoom-xos');
+  assert.equal(meeting.source, 'microphone');
+
+  const browserMeeting = detectMeetingFromMicState(micState(CHROME));
+  assert.equal(browserMeeting.key, 'browser:com-google-chrome');
+  assert.equal(browserMeeting.providerLabel, 'Google Chrome');
 });
 
-test('detects Zoom web client join URLs', () => {
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'Safari',
-    title: 'Zoom Meeting',
-    url: 'https://app.zoom.us/wc/join/9876543210',
-  });
+function createMachine() {
+  return new MeetingPromptStateMachine({ stabilityMs: 5000, vanishMs: 6000, rearmMs: 60000 });
+}
 
-  assert.equal(meeting.provider, 'zoom');
-  assert.equal(meeting.key, 'zoom:9876543210');
+const MEETING = { key: 'zoom:us-zoom-xos', provider: 'zoom', providerLabel: 'Zoom' };
+
+test('shows the prompt only after the meeting is stable', () => {
+  const machine = createMachine();
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 0 }).visible, false);
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 4000 }).visible, false);
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 5000 }).visible, true);
 });
 
-test('detects Zoom browser titles when URL access is unavailable', () => {
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'Microsoft Edge',
-    title: 'Zoom Meeting - 123 456 7890',
-    url: '',
-  });
-
-  assert.equal(meeting.provider, 'zoom');
-  assert.equal(meeting.key, 'zoom:1234567890');
-  assert.equal(meeting.source, 'window-title');
+test('short microphone use never prompts', () => {
+  const machine = createMachine();
+  machine.update({ meeting: MEETING, nowMs: 0 });
+  machine.update({ meeting: null, nowMs: 3000 });
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 4000 }).visible, false);
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 8000 }).visible, false);
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 9000 }).visible, true);
 });
 
-test('ignores Zoom desktop meeting windows', () => {
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'zoom.us',
-    title: 'Design review Zoom Meeting',
-    url: '',
-  });
-
-  assert.equal(meeting, null);
+test('hides the prompt once the meeting has been gone for the vanish window', () => {
+  const machine = createMachine();
+  machine.update({ meeting: MEETING, nowMs: 0 });
+  machine.update({ meeting: MEETING, nowMs: 5000 });
+  assert.equal(machine.update({ meeting: null, nowMs: 8000 }).visible, true);
+  assert.equal(machine.update({ meeting: null, nowMs: 11000 }).visible, false);
 });
 
-test('ignores unrelated Teams and browser windows', () => {
-  assert.equal(detectMeetingFromSnapshot({
-    appName: 'Microsoft Teams',
-    title: 'General | Engineering | Microsoft Teams',
-    url: '',
-  }), null);
-
-  assert.equal(detectMeetingFromSnapshot({
-    appName: 'Google Chrome',
-    title: 'Google Meet help',
-    url: 'https://meet.google.com/',
-  }), null);
-
-  assert.equal(detectMeetingFromSnapshot({
-    appName: 'zoom.us',
-    title: 'Zoom Workplace',
-    url: '',
-  }), null);
-
-  assert.equal(detectMeetingFromSnapshot({
-    appName: 'Google Chrome',
-    title: 'Zoom pricing',
-    url: 'https://zoom.us/pricing',
-  }), null);
+test('a dismissed meeting stays quiet for the rest of the call', () => {
+  const machine = createMachine();
+  machine.update({ meeting: MEETING, nowMs: 0 });
+  machine.update({ meeting: MEETING, nowMs: 5000 });
+  assert.equal(machine.dismiss(MEETING.key, 6000).visible, false);
+  for (let now = 7000; now <= 200000; now += 1000) {
+    assert.equal(machine.update({ meeting: MEETING, nowMs: now }).visible, false);
+  }
 });
 
-test('requires stable detection before showing a prompt', () => {
-  const machine = new MeetingPromptStateMachine({ stabilityMs: 5000, vanishMs: 6000 });
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'Google Chrome',
-    title: 'Team sync - Google Meet',
-    url: 'https://meet.google.com/abc-defg-hij',
-  });
+test('a dismissed meeting can prompt again after the app was off the microphone long enough', () => {
+  const machine = createMachine();
+  machine.update({ meeting: MEETING, nowMs: 0 });
+  machine.update({ meeting: MEETING, nowMs: 5000 });
+  machine.dismiss(MEETING.key, 6000);
+  machine.update({ meeting: MEETING, nowMs: 10000 });
 
-  assert.equal(machine.update({ meeting, nowMs: 0 }).visible, false);
-  assert.equal(machine.update({ meeting, nowMs: 4000 }).visible, false);
-  assert.equal(machine.update({ meeting, nowMs: 6000 }).visible, true);
+  // Back after 30 seconds: still the same call.
+  machine.update({ meeting: null, nowMs: 11000 });
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 40000 }).visible, false);
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 46000 }).visible, false);
+
+  // Back after more than a minute: a new call.
+  machine.update({ meeting: null, nowMs: 47000 });
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 110000 }).visible, false);
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 115000 }).visible, true);
 });
 
-test('dismisses the same meeting for the current session', () => {
-  const machine = new MeetingPromptStateMachine({ stabilityMs: 0, vanishMs: 6000 });
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'Microsoft Edge',
-    title: 'Weekly planning | Microsoft Teams',
-    url: 'https://teams.microsoft.com/l/meetup-join/19%3ameeting_NmQx/0?context=%7b%7d',
-  });
-
-  assert.equal(machine.update({ meeting, nowMs: 0 }).visible, true);
-  machine.dismiss(meeting.key);
-  assert.equal(machine.update({ meeting, nowMs: 1000 }).visible, false);
+test('busy hides the prompt without dismissing the meeting', () => {
+  const machine = createMachine();
+  machine.update({ meeting: MEETING, nowMs: 0 });
+  machine.update({ meeting: MEETING, nowMs: 5000 });
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 6000, busy: true }).visible, false);
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 7000 }).visible, false);
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 12000 }).visible, true);
 });
 
-test('hides visible prompt after the meeting disappears', () => {
-  const machine = new MeetingPromptStateMachine({ stabilityMs: 0, vanishMs: 6000 });
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'Google Chrome',
-    title: 'Team sync - Google Meet',
-    url: 'https://meet.google.com/abc-defg-hij',
-  });
-
-  assert.equal(machine.update({ meeting, nowMs: 0 }).visible, true);
-  assert.equal(machine.update({ meeting: null, nowMs: 5000 }).visible, true);
-  assert.equal(machine.update({ meeting: null, nowMs: 6000 }).visible, false);
+test('a call that was being recorded does not prompt when recording stops', () => {
+  const machine = createMachine();
+  machine.update({ meeting: MEETING, nowMs: 0, busy: true, recording: true });
+  machine.update({ meeting: MEETING, nowMs: 30000, busy: true, recording: true });
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 31000 }).visible, false);
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 40000 }).visible, false);
 });
 
-test('suppresses prompts while recording or dictation is busy', () => {
-  const machine = new MeetingPromptStateMachine({ stabilityMs: 0, vanishMs: 6000 });
-  const meeting = detectMeetingFromSnapshot({
-    appName: 'Google Chrome',
-    title: 'Team sync - Google Meet',
-    url: 'https://meet.google.com/abc-defg-hij',
-  });
+test('disabling hides the prompt', () => {
+  const machine = createMachine();
+  machine.update({ meeting: MEETING, nowMs: 0 });
+  machine.update({ meeting: MEETING, nowMs: 5000 });
+  assert.equal(machine.update({ meeting: MEETING, nowMs: 6000, enabled: false }).visible, false);
+});
 
-  assert.equal(machine.update({ meeting, nowMs: 0, busy: true }).visible, false);
-  assert.equal(machine.update({ meeting, nowMs: 1000, busy: false }).visible, true);
+test('suppress without a key is a no-op and hide clears the prompt', () => {
+  const machine = createMachine();
+  machine.update({ meeting: MEETING, nowMs: 0 });
+  machine.update({ meeting: MEETING, nowMs: 5000 });
+  assert.equal(machine.suppress('').visible, true);
+  machine.hide();
+  assert.equal(machine.snapshot().visible, false);
 });

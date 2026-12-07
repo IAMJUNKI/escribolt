@@ -1,12 +1,14 @@
+import fnmatch
 import gc
 import importlib
 import json
 import os
+import re
 import tempfile
 import time
 import wave
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from types import ModuleType
 from typing import Callable, Optional
 
@@ -29,6 +31,70 @@ LOCAL_STT_MIN_TRIM_SECONDS = 0.05
 LOCAL_STT_MIN_RAW_EDGE_SILENCE_SECONDS = 0.75
 LOCAL_STT_TRIM_MIN_DURATION_SECONDS = 4.0
 
+# Whisper sometimes gets stuck in a decoding loop and emits the same word or
+# phrase hundreds of times ("bueno, bueno, bueno, ..."). A run this long is never
+# real speech, so it is collapsed to a single occurrence.
+# The files mlx_audio's loader downloads for a Hugging Face model. Kept in sync with
+# mlx_audio.stt.utils.get_model_path so a pre-download leaves nothing for it to fetch.
+MODEL_DOWNLOAD_PATTERNS = (
+    "*.json",
+    "*.safetensors",
+    "*.py",
+    "*.model",
+    "*.tiktoken",
+    "*.txt",
+    "*.jsonl",
+    "*.yaml",
+)
+MODEL_DOWNLOAD_PROGRESS_INTERVAL_SECONDS = 0.5
+
+REPETITION_MAX_PHRASE_WORDS = 8
+REPETITION_MIN_REPEATS_SINGLE_WORD = 5
+REPETITION_MIN_REPEATS_PHRASE = 4
+_REPETITION_NORMALIZE_RE = re.compile(r"[^\w]+", re.UNICODE)
+
+
+def _normalize_repetition_token(token):
+    return _REPETITION_NORMALIZE_RE.sub("", token).casefold()
+
+
+def collapse_repetition_loops(text):
+    """Collapse runaway repeats of a word/short phrase into a single occurrence."""
+    if not isinstance(text, str) or not text:
+        return text
+    tokens = text.split()
+    if len(tokens) < REPETITION_MIN_REPEATS_SINGLE_WORD:
+        return text
+    keys = [_normalize_repetition_token(token) for token in tokens]
+    out = []
+    i = 0
+    changed = False
+    total = len(tokens)
+    while i < total:
+        collapsed = False
+        for size in range(1, REPETITION_MAX_PHRASE_WORDS + 1):
+            if i + size * 2 > total:
+                break
+            phrase = keys[i:i + size]
+            if not any(phrase):
+                continue
+            repeats = 1
+            while keys[i + repeats * size:i + (repeats + 1) * size] == phrase:
+                repeats += 1
+            min_repeats = REPETITION_MIN_REPEATS_SINGLE_WORD if size == 1 else REPETITION_MIN_REPEATS_PHRASE
+            if repeats >= min_repeats:
+                out.extend(tokens[i:i + size])
+                i += repeats * size
+                changed = True
+                collapsed = True
+                break
+        if not collapsed:
+            out.append(tokens[i])
+            i += 1
+    if not changed:
+        return text
+    return " ".join(out)
+
 
 class Transcriber:
     engine = "mlx-audio-plus"
@@ -43,10 +109,14 @@ class Transcriber:
         self._warmup_ran = False
         self._lock = Lock()
 
-    def _emit_status(self, on_status: Optional[Callable[[str, str], None]], stage: str, message: str):
-        print(f"[transcriber] {stage}: {message}")
+    def _emit_status(self, on_status: Optional[Callable[..., None]], stage: str, message: str, progress: Optional[dict] = None):
+        if progress is None:
+            print(f"[transcriber] {stage}: {message}")
         if callable(on_status):
-            on_status(stage, message)
+            if progress is None:
+                on_status(stage, message)
+            else:
+                on_status(stage, message, progress)
 
     def _configure_ssl_certificates(self):
         try:
@@ -117,26 +187,58 @@ class Transcriber:
     def _use_direct_cached_whisper_loader(self):
         return os.environ.get("ESCRIBOLT_USE_DIRECT_WHISPER_CACHE", "0") == "1"
 
-    def _install_whisper_timing_placeholder(self):
-        if os.environ.get("ESCRIBOLT_OPTIMIZE_WHISPER_IMPORTS", "1") == "0":
-            return
+    def _install_whisper_timing(self):
+        """Use Escribolt's numpy copy of mlx_audio's Whisper word-timing module.
 
+        Upstream's version needs numba (+ llvmlite) and scipy, ~150 MB that the
+        packaged backend no longer ships. Word timestamps are used for You/Them
+        labels on local meeting transcripts, so the module must stay working.
+        Set ESCRIBOLT_UPSTREAM_WHISPER_TIMING=1 to use the upstream module
+        (only works where numba and scipy are installed, e.g. the dev venv).
+        """
+        if os.environ.get("ESCRIBOLT_UPSTREAM_WHISPER_TIMING", "0") == "1":
+            return
         import sys
-        import types
 
-        module_name = "mlx_audio.stt.models.whisper.timing"
-        if module_name in sys.modules:
+        if "mlx_audio.stt.models.whisper.timing" in sys.modules:
+            return
+        try:
+            from . import whisper_timing
+        except ImportError:
+            import whisper_timing  # backend/ on sys.path instead of the package
+        whisper_timing.install_whisper_timing()
+
+    @staticmethod
+    def _install_resample_fallback(stt_utils):
+        """mlx_audio resamples non-16 kHz input with scipy, which is not bundled.
+
+        The app always hands the backend 16 kHz audio, so this is only a
+        safety net: fall back to linear interpolation when scipy is missing.
+        """
+        original = getattr(stt_utils, "resample_audio", None)
+        if not callable(original) or getattr(original, "_escribolt_fallback", False):
             return
 
-        timing_module = types.ModuleType(module_name)
+        def resample_audio(audio, orig_sr, target_sr):
+            try:
+                return original(audio, orig_sr, target_sr)
+            except ImportError:
+                import numpy as np
 
-        def add_word_timestamps(*args, **kwargs):
-            raise TranscriberRuntimeError(
-                "Word-level timestamps are unavailable in the optimized local speech loader."
-            )
+                audio = np.asarray(audio)
+                if orig_sr == target_sr or audio.shape[0] == 0:
+                    return audio
+                length = max(1, int(round(audio.shape[0] * target_sr / float(orig_sr))))
+                src = np.arange(audio.shape[0], dtype=np.float64)
+                dst = np.linspace(0, audio.shape[0] - 1, length)
+                if audio.ndim == 1:
+                    return np.interp(dst, src, audio).astype(audio.dtype)
+                return np.stack(
+                    [np.interp(dst, src, audio[:, c]) for c in range(audio.shape[1])], axis=1
+                ).astype(audio.dtype)
 
-        timing_module.add_word_timestamps = add_word_timestamps
-        sys.modules[module_name] = timing_module
+        resample_audio._escribolt_fallback = True
+        stt_utils.resample_audio = resample_audio
 
     def _load_cached_whisper_model(self, model_path):
         timings = {}
@@ -145,7 +247,7 @@ class Transcriber:
             timings[name] = round((time.monotonic() - started_at) * 1000.0, 2)
 
         model_dir = Path(model_path)
-        self._install_whisper_timing_placeholder()
+        self._install_whisper_timing()
         started = time.monotonic()
         whisper_module = importlib.import_module("mlx_audio.stt.models.whisper.whisper")
         mx = importlib.import_module("mlx.core")
@@ -207,7 +309,9 @@ class Transcriber:
                     "importing-runtime",
                     "Importing mlx-audio-plus speech runtime.",
                 )
+                self._install_whisper_timing()
                 self._mlx_audio_stt_utils = importlib.import_module("mlx_audio.stt.utils")
+                self._install_resample_fallback(self._mlx_audio_stt_utils)
                 self._runtime_failure = None
             except Exception as error:
                 self._mark_runtime_failure(error)
@@ -223,6 +327,10 @@ class Transcriber:
             raise TranscriberRuntimeError("mlx_audio.stt.utils.load_model is unavailable")
         started = time.monotonic()
         load_path, cached = self._resolve_model_load_path()
+        if not cached:
+            downloaded_path = self._download_model_with_progress(on_status=on_status)
+            if downloaded_path is not None:
+                load_path, cached = downloaded_path, True
         action = "Loading cached" if cached else "Downloading and loading"
         setup_note = (
             "This app session still needs a warm-up pass."
@@ -248,6 +356,101 @@ class Transcriber:
             f"Local speech model loaded in {duration_ms} ms.",
         )
         return self._model
+
+    def _model_download_total_bytes(self, hub):
+        """Total size of the files the loader will download, or None when the Hub can't say."""
+        try:
+            info = hub.HfApi().model_info(self.model_path, files_metadata=True)
+        except Exception as error:
+            print(f"[transcriber] model size lookup failed: {type(error).__name__}: {error}")
+            return None
+        total = 0
+        for sibling in getattr(info, "siblings", None) or []:
+            name = getattr(sibling, "rfilename", "") or ""
+            size = getattr(sibling, "size", None)
+            if isinstance(size, int) and any(fnmatch.fnmatch(name, pattern) for pattern in MODEL_DOWNLOAD_PATTERNS):
+                total += size
+        return total or None
+
+    def _model_cache_blobs_dir(self, hub):
+        constants = getattr(hub, "constants", None)
+        cache_root = getattr(constants, "HF_HUB_CACHE", None)
+        if not cache_root:
+            return None
+        repo_folder = "models--" + str(self.model_path).replace("/", "--")
+        return Path(cache_root) / repo_folder / "blobs"
+
+    @staticmethod
+    def _directory_size_bytes(directory):
+        if directory is None or not directory.exists():
+            return 0
+        total = 0
+        for entry in directory.iterdir():
+            try:
+                if entry.is_file():
+                    total += entry.stat().st_size
+            except OSError:
+                continue
+        return total
+
+    def _download_model_with_progress(self, on_status=None):
+        """Download the model before loading it, reporting bytes as they arrive.
+
+        Returns the local snapshot path, or None when huggingface_hub is unavailable
+        (the loader then downloads the model itself, without progress).
+        """
+        try:
+            hub = importlib.import_module("huggingface_hub")
+        except ImportError:
+            return None
+        snapshot_download = getattr(hub, "snapshot_download", None)
+        if not callable(snapshot_download):
+            return None
+
+        total_bytes = self._model_download_total_bytes(hub)
+        blobs_dir = self._model_cache_blobs_dir(hub)
+        baseline_bytes = self._directory_size_bytes(blobs_dir)
+        outcome = {}
+
+        def run_download():
+            try:
+                outcome["path"] = snapshot_download(
+                    self.model_path,
+                    allow_patterns=list(MODEL_DOWNLOAD_PATTERNS),
+                )
+            except BaseException as error:  # re-raised on the calling thread
+                outcome["error"] = error
+
+        def report(downloaded_bytes):
+            if total_bytes:
+                downloaded_bytes = min(downloaded_bytes, total_bytes)
+            self._emit_status(
+                on_status,
+                "downloading-model",
+                f"Downloading the speech model {self.model_path}. This happens once.",
+                progress={"downloadedBytes": int(downloaded_bytes), "totalBytes": total_bytes},
+            )
+
+        self._emit_status(on_status, "downloading-model", f"Downloading the speech model {self.model_path}. This happens once.")
+        report(0)
+        worker = Thread(target=run_download, name="escribolt-model-download", daemon=True)
+        worker.start()
+        last_reported = -1
+        while worker.is_alive():
+            worker.join(MODEL_DOWNLOAD_PROGRESS_INTERVAL_SECONDS)
+            cache_bytes = self._directory_size_bytes(blobs_dir)
+            # With a known total, files kept from an interrupted download count as done;
+            # without one, only what this run fetched is shown.
+            downloaded = cache_bytes if total_bytes else max(0, cache_bytes - baseline_bytes)
+            if downloaded != last_reported:
+                report(downloaded)
+                last_reported = downloaded
+
+        if "error" in outcome:
+            raise outcome["error"]
+        if total_bytes:
+            report(total_bytes)
+        return Path(outcome["path"]) if outcome.get("path") else None
 
     def _mark_runtime_failure(self, error):
         self._mlx_audio_stt_utils = None
@@ -276,7 +479,16 @@ class Transcriber:
             text = result
         else:
             text = getattr(result, "text", "")
-        return text.strip() if isinstance(text, str) else None
+        return collapse_repetition_loops(text.strip()) if isinstance(text, str) else None
+
+    @staticmethod
+    def _extract_language(result):
+        """The language Whisper used: the one requested, or the one it detected."""
+        if isinstance(result, dict):
+            language = result.get("language")
+        else:
+            language = getattr(result, "language", None)
+        return language.strip().lower() if isinstance(language, str) and language.strip() else None
 
     def _preprocess_audio_for_whisper(self, audio_path, warmup=False):
         if warmup or not self._env_flag_enabled("ESCRIBOLT_PREPROCESS_LOCAL_STT_AUDIO"):
@@ -394,15 +606,48 @@ class Transcriber:
         )
         return processed_path, processed_path
 
-    def _transcribe_audio(self, audio_path, language=None, warmup=False, on_status=None):
+    @staticmethod
+    def _plain_segments(result):
+        """Timed segments as plain JSON: [{start, end, text, words: [{word, start, end}]}]."""
+        raw = result.get("segments") if isinstance(result, dict) else getattr(result, "segments", None)
+        segments = []
+        for segment in raw or []:
+            if not isinstance(segment, dict):
+                continue
+            words = []
+            for word in segment.get("words") or []:
+                if not isinstance(word, dict):
+                    continue
+                words.append({
+                    "word": str(word.get("word", "")),
+                    "start": float(word.get("start", 0.0)),
+                    "end": float(word.get("end", 0.0)),
+                })
+            segments.append({
+                "start": float(segment.get("start", 0.0)),
+                "end": float(segment.get("end", 0.0)),
+                "text": collapse_repetition_loops(str(segment.get("text", "")).strip()),
+                "words": words,
+            })
+        return segments
+
+    def _transcribe_audio(self, audio_path, language=None, warmup=False, on_status=None, initial_prompt=None, with_segments=False, include_language=False):
         model = self._ensure_model(on_status=on_status)
         generate = getattr(model, "generate", None)
         if not callable(generate):
             raise TranscriberRuntimeError("mlx_audio STT model.generate is unavailable")
 
         kwargs = {"verbose": False}
+        if not warmup:
+            # Feeding the previous window's text back in as the prompt is the main
+            # trigger for Whisper's repetition loops on long recordings.
+            kwargs["condition_on_previous_text"] = False
+        if with_segments and not warmup:
+            kwargs["word_timestamps"] = True
         if language:
             kwargs["language"] = language
+        if initial_prompt and not warmup:
+            kwargs["initial_prompt"] = initial_prompt
         if warmup:
             self._emit_status(
                 on_status,
@@ -427,6 +672,12 @@ class Transcriber:
                 "warmup-complete",
                 "Silent warm-up transcription completed.",
             )
+        if with_segments and include_language:
+            return self._extract_text(result), self._plain_segments(result), self._extract_language(result)
+        if with_segments:
+            return self._extract_text(result), self._plain_segments(result)
+        if include_language:
+            return self._extract_text(result), self._extract_language(result)
         return self._extract_text(result)
 
     def is_runtime_imported(self):
@@ -469,7 +720,8 @@ class Transcriber:
                 "engine": self.engine,
             }
 
-    def transcribe(self, audio_path, language=None):
+    def transcribe(self, audio_path, language=None, initial_prompt=None, include_language=False):
+        """Transcribe a file. With include_language, returns (text, language code)."""
         if not os.path.exists(audio_path):
             raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
@@ -478,7 +730,27 @@ class Transcriber:
                 self._ensure_runtime()
                 lang_info = f" (lang={language})" if language else " (auto-detect)"
                 print(f"Transcribing {audio_path} with {self.model_path}{lang_info}...")
-                return self._transcribe_audio(audio_path, language=language)
+                return self._transcribe_audio(
+                    audio_path, language=language, initial_prompt=initial_prompt, include_language=include_language,
+                )
+            except TranscriberRuntimeError:
+                raise
+            except Exception as error:
+                self._mark_runtime_failure(error)
+                raise TranscriberRuntimeError(self._runtime_failure) from error
+
+    def transcribe_with_segments(self, audio_path, language=None, initial_prompt=None, include_language=False):
+        """Like transcribe(), plus timed segments with word times (for meeting speaker labels)."""
+        if not os.path.exists(audio_path):
+            raise FileNotFoundError(f"Audio file not found: {audio_path}")
+
+        with self._lock:
+            try:
+                self._ensure_runtime()
+                return self._transcribe_audio(
+                    audio_path, language=language, initial_prompt=initial_prompt, with_segments=True,
+                    include_language=include_language,
+                )
             except TranscriberRuntimeError:
                 raise
             except Exception as error:

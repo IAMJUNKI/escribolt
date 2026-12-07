@@ -470,7 +470,7 @@ function buildGlobalAskRecordingSection(
   recording = {},
   { transcriptLimit = GLOBAL_ASK_RECORDING_EXCERPT_LIMIT } = {}
 ) {
-  const title = String(recording.title || '').trim() || 'Untitled recording';
+  const title = String(recording.title || '').trim() || 'Untitled meeting';
   const summary = clampAskText(String(recording.summary || '').trim(), 1100);
   const transcriptExcerpt = truncateAskTurnText(String(recording.transcript || '').trim(), {
     maxChars: transcriptLimit,
@@ -501,7 +501,7 @@ function buildGlobalAskNoteSection(
     .map((recordingId) => recordingsById.get(recordingId))
     .filter(Boolean)
     .slice(0, 4)
-    .map((recording) => String(recording.title || '').trim() || 'Untitled recording');
+    .map((recording) => String(recording.title || '').trim() || 'Untitled meeting');
   const sourceLine = sourceRecordingTitles.length
     ? sourceRecordingTitles.join(', ')
     : 'None linked';
@@ -547,7 +547,7 @@ function buildGlobalAskContextBundle({
   if (normalizedSelection.kind === 'recording' && normalizedSelection.id) {
     const target = recordingsById.get(normalizedSelection.id);
     if (target) {
-      scopeLabel = `Recording: ${String(target.title || '').trim() || 'Untitled recording'}`;
+      scopeLabel = `Meeting: ${String(target.title || '').trim() || 'Untitled meeting'}`;
       sections = [buildGlobalAskRecordingSection(target, { transcriptLimit: recordingExcerptLimit })];
     }
   } else if (normalizedSelection.kind === 'note' && normalizedSelection.id) {

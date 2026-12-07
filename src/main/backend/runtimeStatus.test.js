@@ -4,8 +4,11 @@ const test = require('node:test');
 const {
   LOCAL_STT_PREPARING_MESSAGE,
   createRuntimeStatusController,
+  getLocalSpeechRuntimePayload,
   getLocalSttUnavailableMessage,
+  normalizeLocalSttRuntimeStatus,
   prewarmLocalSttForStartup,
+  updateLocalSttRuntimeStatus,
 } = require('./runtimeStatus');
 
 function createLocalSttPlan() {
@@ -23,6 +26,31 @@ test('local STT fallback copy describes session warmup', () => {
   assert.equal(message, LOCAL_STT_PREPARING_MESSAGE);
   assert.match(message, /10-40 seconds/);
   assert.doesNotMatch(message, /several minutes/i);
+});
+
+test('local STT download progress reaches the renderer payload and speeds up polling', () => {
+  const status = normalizeLocalSttRuntimeStatus({
+    status: 'warming',
+    stage: 'downloading-model',
+    progress: { downloadedBytes: 1200, totalBytes: 4800 },
+  });
+  assert.deepEqual(status.progress, { downloadedBytes: 1200, totalBytes: 4800 });
+  assert.deepEqual(
+    getLocalSpeechRuntimePayload(status, { isLocalRoute: true }).progress,
+    { downloadedBytes: 1200, totalBytes: 4800 },
+  );
+
+  const delays = [];
+  updateLocalSttRuntimeStatus(
+    { status: 'warming', stage: 'downloading-model', progress: { downloadedBytes: 1, totalBytes: null } },
+    { scheduleLocalSttStatusPoll: (delay) => delays.push(delay), pollMs: 5000 },
+  );
+  updateLocalSttRuntimeStatus(
+    { status: 'warming', stage: 'loading-model' },
+    { scheduleLocalSttStatusPoll: (delay) => delays.push(delay), pollMs: 5000 },
+  );
+  assert.deepEqual(delays, [1000, 5000]);
+  assert.equal(normalizeLocalSttRuntimeStatus({ status: 'warming', progress: { downloadedBytes: 'x' } }).progress, null);
 });
 
 test('local STT warming copy preserves backend stage detail', () => {

@@ -13,13 +13,11 @@ function handleMeetingPromptStartRecording(payload = {}, {
 function registerMeetingPromptIpc({
   ipcMain,
   requestMeetingPromptPermissions,
-  openMeetingPromptPermissionSettings,
   syncMeetingPromptWidget,
   dismissMeetingPrompt,
   startRecordingFromMeetingPrompt,
 } = {}) {
   ipcMain.handle('meeting-prompt:request-permissions', async () => requestMeetingPromptPermissions());
-  ipcMain.handle('meeting-prompt:open-permission-settings', async () => openMeetingPromptPermissionSettings());
   ipcMain.on('meeting-prompt:ready', () => {
     syncMeetingPromptWidget(true);
   });

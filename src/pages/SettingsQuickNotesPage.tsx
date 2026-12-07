@@ -29,12 +29,12 @@ export default function SettingsQuickNotesPage({
         <div data-tour-id="quick-notes-settings">
             <SettingsPage
                 title="Quick Notes"
-                description="Control sticky popups and default behavior for new quick notes."
+                description="How new quick notes appear on screen."
             >
-                <SettingsSection title="Sticky Notes">
+                <SettingsSection>
                     <SettingsRow
                         title="Show quick note popup"
-                        description="When enabled, quick notes appear as floating popups until you close them. When disabled, you'll get a macOS notification instead."
+                        description="New quick notes float on screen until you close them. When off, you get a macOS notification instead."
                     >
                         <SettingsSwitch
                             checked={settings.quickNotePopupEnabled !== false}
@@ -44,17 +44,17 @@ export default function SettingsQuickNotesPage({
                     </SettingsRow>
                     <SettingsRow
                         title="Default popup position"
-                        description="Used for the first sticky note, or after the app restarts before a sticky note has been moved."
+                        description="Where the first sticky note appears."
                         align="start"
                     >
-                        <div className="grid grid-cols-2 gap-1 rounded-md border es-global-outline p-0.5">
+                        <div className="grid grid-cols-2 gap-1 rounded-2xl es-surface p-1">
                             {STICKY_PLACEMENT_OPTIONS.map((option) => {
                                 const selected = settings.stickyNoteDefaultPlacement === option.key;
                                 return (
                                     <button
                                         key={`sticky-placement-${option.key}`}
                                         type="button"
-                                        className={`h-8 min-w-[112px] rounded px-3 text-sm font-medium transition-colors ${selected ? 'es-general-selected-item' : 'es-general-item-hover es-general-text'}`}
+                                        className={`h-8 min-w-[112px] rounded-xl px-3 text-sm font-medium transition-colors ${selected ? 'es-general-background es-general-text shadow-sm' : 'es-general-item-hover es-general-text'}`}
                                         onClick={() => updateSettings({ stickyNoteDefaultPlacement: option.key })}
                                     >
                                         {option.label}
@@ -65,17 +65,17 @@ export default function SettingsQuickNotesPage({
                     </SettingsRow>
                     <SettingsRow
                         title="Default sticky color"
-                        description="Used for new sticky notes. Existing notes keep their saved color."
+                        description="Existing notes keep their color."
                         align="start"
                     >
-                        <div className="grid grid-cols-2 gap-1 rounded-md border es-global-outline p-0.5">
+                        <div className="grid grid-cols-2 gap-1 rounded-2xl es-surface p-1">
                             {STICKY_COLOR_OPTIONS.map((option) => {
                                 const selected = settings.stickyNoteDefaultColorId === option.key;
                                 return (
                                     <button
                                         key={`sticky-color-${option.key}`}
                                         type="button"
-                                        className={`h-8 min-w-[112px] rounded px-2.5 text-sm font-medium transition-colors inline-flex items-center justify-start gap-2 ${selected ? 'es-general-selected-item' : 'es-general-item-hover es-general-text'}`}
+                                        className={`h-8 min-w-[112px] rounded-xl px-2.5 text-sm font-medium transition-colors inline-flex items-center justify-start gap-2 ${selected ? 'es-general-background es-general-text shadow-sm' : 'es-general-item-hover es-general-text'}`}
                                         onClick={() => updateSettings({ stickyNoteDefaultColorId: option.key })}
                                     >
                                         <span

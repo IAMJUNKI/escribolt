@@ -1,17 +1,28 @@
 # Escribolt
 
-Local-first voice notes, dictation, meeting capture, and AI-assisted writing for macOS.
+Open-source, local-first voice dictation, bot-free meeting recording, and AI note intelligence for macOS.
 
-Escribolt is a desktop app built with Electron, React, and a local Python backend. The app is designed around fast capture, private local workflows, and optional cloud-connected features for accounts and paid services.
+[Website](https://escribolt.com) · [Documentation](https://docs.escribolt.com) · [Pricing](https://escribolt.com/pricing) · [Blog & Guides](https://escribolt.com/blog)
+
+Escribolt is a desktop app built with Electron, React, and a local Python backend. Run 100% offline on Apple Silicon with on-device Whisper and local Qwen, bring your own API keys (BYOK with 0% markup), or opt into managed cloud sync and transcription.
 
 ## Features
 
-- Dictation and quick note capture.
-- Meeting-aware recording workflows.
-- Local notes, recordings, transcripts, and chat context.
-- AI writing and Q&A tools with local, BYOK, and managed modes.
-- Companion CLI for local assistant integrations.
-- Native macOS helpers for keyboard and audio workflows.
+- **[Background Dictation](https://escribolt.com/dictation):** Hold `fn` (or press `fn + space` hands-free) to type at your active cursor in any Mac app, with custom Dictionary words, automatic text replacements, and Dictation History.
+- **[Bot-Free Meeting Recording](https://escribolt.com/recording):** Capture microphone and macOS system audio across Zoom, Google Meet, Microsoft Teams, or Slack Huddles without adding a meeting bot, plus offline audio/video file import.
+- **[Ask & Cited Chats](https://escribolt.com/chats):** Query your notes, recordings, and folders with `@` mentions and get answers with numbered, clickable citations.
+- **Three Privacy Modes:** Free [Local Mode](https://docs.escribolt.com/privacy/local-mode) (offline on-device), free [BYOK Mode](https://docs.escribolt.com/privacy/byok-mode) (OpenAI, Anthropic, Gemini, Groq, Deepgram, xAI, or custom OpenAI-compatible servers), and optional [PRO Mode](https://docs.escribolt.com/privacy/pro-mode).
+- **Quick Notes & Exports:** Capture fleeting thoughts with `Command+Control+N` and export clean Markdown to Obsidian, Apple Notes, HTML, or PDF.
+- **Companion CLI & Native macOS Helpers:** Swift helpers for global `fn` key handling and macOS system audio loopback.
+
+## Documentation & Guides
+
+- [Quick Start & macOS Permissions](https://docs.escribolt.com/getting-started/quick-start)
+- [Where Your Data Goes (Privacy & Data Flow)](https://docs.escribolt.com/privacy/data-flow)
+- [Voice Coding on Mac (Cursor, Claude Code & Terminal)](https://escribolt.com/blog/voice-coding-mac-cursor-claude-code-terminal)
+- [Open-Source Mac Dictation with Whisper and BYOK](https://escribolt.com/blog/open-source-mac-dictation-whisper-byok)
+- [Bot-Free Meeting Recording on Mac](https://escribolt.com/blog/bot-free-meeting-recording-zoom-meet-teams-mac)
+- [Offline Voice AI on Apple Silicon](https://escribolt.com/blog/offline-voice-ai-apple-silicon-whisper-local-llm)
 
 ## Requirements
 

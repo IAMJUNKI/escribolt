@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { queueCloudDeleteMutation } = require('../data/cloudMutationService');
 
 const CLOUD_ENTITY_TYPES = new Set(['folders', 'recordings', 'notes', 'chats']);
 
@@ -219,6 +220,90 @@ function duplicateToCurrentAccountHandler(payload = {}, dependencies = {}) {
   return { status: 'success', item: duplicate, remoteDisposition: 'upload_queued' };
 }
 
+function deleteRemoteCopyHandler(payload = {}, dependencies = {}) {
+  const entityType = String(payload.entityType || '');
+  const localId = String(payload.localId || '');
+  if (!CLOUD_ENTITY_TYPES.has(entityType) || !localId) {
+    return { status: 'failed', message: 'A valid entityType and localId are required.' };
+  }
+  const access = getEntityAccess(entityType, dependencies);
+  const index = access && Array.isArray(access.collection)
+    ? access.collection.findIndex((entry) => entry.id === localId)
+    : -1;
+  if (!access || index < 0 || typeof access.normalize !== 'function') {
+    return { status: 'failed', message: 'Local item not found.' };
+  }
+  const current = access.normalize(access.collection[index]);
+  const expected = Number.parseInt(payload.expectedLocalRevision, 10);
+  if (Number.isFinite(expected) && expected > 0 && expected !== Number(current.localRevision || 1)) {
+    return { status: 'conflict', message: 'The item changed while this action was open.', item: current };
+  }
+  const activeAccountId = String(dependencies.getActiveAccountId?.() || '').trim();
+  if (!activeAccountId) return { status: 'auth_required', message: 'Sign in before deleting a remote copy.' };
+  const currentBinding = dependencies.cloudSyncStore
+    && dependencies.cloudSyncStore.getBindingForLocal(entityType, current.id);
+  if (currentBinding && currentBinding.accountId !== activeAccountId) {
+    return { status: 'failed', code: 'ACCOUNT_MISMATCH', message: 'This item is not owned by the active account.' };
+  }
+  // The binding is the authoritative ownership record once an item has entered
+  // the sync layer. Fall back to the item's denormalized account metadata for
+  // older/local records that have not been rebound yet.
+  const owningAccountId = String(current.syncAccountId || currentBinding?.accountId || '').trim();
+  if (!owningAccountId || owningAccountId !== activeAccountId) {
+    return { status: 'failed', code: 'ACCOUNT_MISMATCH', message: 'This item is not owned by the active account.' };
+  }
+  if (!currentBinding && !current.cloudRemoteId) {
+    return { status: 'failed', code: 'REMOTE_COPY_NOT_FOUND', message: 'No remote copy exists for this item.' };
+  }
+  const timestamp = Date.now();
+  const next = access.normalize({
+    ...current,
+    isCloudSynced: true,
+    cloudPolicy: 'enabled',
+    cloudState: 'deletion-pending',
+    syncStatus: 'deletion-pending',
+    updatedAt: timestamp,
+    ...(entityType === 'notes' ? { lastModified: timestamp } : {}),
+    localRevision: Number(current.localRevision || 1) + 1,
+    version: Number(current.version || 1) + 1,
+  });
+  let queued = null;
+  const commit = () => {
+    queued = queueCloudDeleteMutation({
+      cloudSyncStore: dependencies.cloudSyncStore,
+      accountId: activeAccountId,
+      entityType,
+      item: {
+        ...current,
+        syncAccountId: owningAccountId,
+        cloudRemoteId: current.cloudRemoteId || currentBinding?.remoteId || '',
+      },
+      deletedAt: timestamp,
+      allowPaused: true,
+    });
+    if (!queued) throw new Error('No remote copy was found for this item.');
+    access.collection[index] = next;
+    if (typeof access.persist === 'function') access.persist({ triggerSync: false });
+  };
+  try {
+    if (typeof dependencies.runLocalStateTransaction === 'function') {
+      dependencies.runLocalStateTransaction(commit);
+    } else {
+      commit();
+    }
+  } catch (error) {
+    access.collection[index] = current;
+    return { status: 'failed', message: error.message || 'Unable to queue remote deletion.' };
+  }
+  if (typeof dependencies.scheduleSyncRun === 'function') dependencies.scheduleSyncRun(0);
+  return {
+    status: 'success',
+    item: next,
+    remoteDisposition: 'delete_queued',
+    message: 'Remote deletion queued. The local copy remains available until you delete it separately.',
+  };
+}
+
 function reviewLegacySyncHandler(payload = {}, dependencies = {}) {
   const action = String(payload.action || '').trim();
   if (action !== 'acknowledge') {
@@ -331,6 +416,9 @@ function registerSyncIpc({
   ipcMain.handle('sync:v2:duplicate-to-current-account', (_event, payload = {}) => (
     duplicateToCurrentAccountHandler(payload, cloudDependencies)
   ));
+  ipcMain.handle('sync:delete-remote-copy', (_event, payload = {}) => (
+    deleteRemoteCopyHandler(payload, { ...cloudDependencies, scheduleSyncRun })
+  ));
 }
 
 module.exports = {
@@ -338,5 +426,6 @@ module.exports = {
   reviewLegacySyncHandler,
   resolveSyncConflictHandler,
   setCloudPolicyHandler,
+  deleteRemoteCopyHandler,
   duplicateToCurrentAccountHandler,
 };

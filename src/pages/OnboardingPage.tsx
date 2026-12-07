@@ -1,22 +1,31 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { 
-    Mic, 
-    Accessibility, 
-    CheckCircle2, 
-    ChevronRight, 
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import {
     ArrowLeft,
-    Monitor,
     Check,
+    CheckCircle2,
+    ChevronRight,
     Cloud,
-    Lock,
-    Volume2
+    HardDrive,
+    Keyboard,
+    Mic,
+    Sparkles,
+    Volume2,
 } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 import type { UiSettings, AuthState, Note, RecordingItem, RecordModeStatus } from '../types';
 import OnboardingTutorial from './OnboardingTutorial';
-import OnboardingStepLayout from './OnboardingStepLayout';
 import { ipcRenderer, openExternal } from '../electronBridge';
-
-const PERMISSION_ILLUSTRATION_BASE_URL = `${process.env.PUBLIC_URL || ''}/onboarding-permissions`;
+import { useLocalSpeechStatus } from '../components/LocalSpeechStatus';
+import ModelStatusPanel from '../components/onboarding/ModelStatusPanel';
+import {
+    AccountScene,
+    MicrophoneScene,
+    SceneFrame,
+    ShortcutsScene,
+    SystemAudioScene,
+    WelcomeScene,
+} from '../components/onboarding/OnboardingScenes';
+import '../components/onboarding/onboarding.css';
 
 export interface OnboardingPageProps {
     settings: UiSettings;
@@ -26,10 +35,21 @@ export interface OnboardingPageProps {
     notes: Note[];
     recordings: RecordingItem[];
     recordModeStatus: RecordModeStatus;
+    /** Why the last recording failed, when it did. */
+    recordModeError?: string;
 }
 
 type OnboardingStep = 'welcome' | 'permissions' | 'account' | 'tutorial';
-type PermissionSubStep = 'mic' | 'accessibility' | 'screen' | 'keychain' | 'meetings';
+type PermissionSubStep = 'mic' | 'accessibility' | 'screen' | 'keychain';
+type PermissionProgress = 'unknown' | 'pending' | 'granted';
+
+/** How long a just-allowed permission's illustration stays up before moving on. */
+const ALLOWED_STATE_PAUSE_MS = 2000;
+
+function permissionProgress(status: string): PermissionProgress {
+    if (status === 'granted') return 'granted';
+    return status === 'unknown' ? 'unknown' : 'pending';
+}
 
 export default function OnboardingPage({
     settings,
@@ -39,6 +59,7 @@ export default function OnboardingPage({
     notes,
     recordings,
     recordModeStatus,
+    recordModeError = '',
 }: OnboardingPageProps) {
     const [step, setStep] = useState<OnboardingStep>('welcome');
     const [activeSubStep, setActiveSubStep] = useState<PermissionSubStep>('mic');
@@ -76,6 +97,9 @@ export default function OnboardingPage({
 
     // General submission state
     const [isSubmitting, setIsSubmitting] = useState(false);
+
+    // The on-device speech model starts preparing when the app first opens.
+    const { localSttStatus, isLocalSttRefreshing, refreshLocalSttStatus } = useLocalSpeechStatus(true);
 
     const applyFnListenerResult = useCallback((result: any) => {
         const status = String(result?.status || 'unknown').toLowerCase();
@@ -214,20 +238,44 @@ export default function OnboardingPage({
         };
     }, [step, refreshFnListenerAccess, fnListenerStatus]);
 
-    // Auto-advance sub-steps as they get completed
+    // Move to the first permission still needed whenever one changes. It runs
+    // only on a status change, so clicking an earlier, allowed row to see its
+    // illustration stays put. When the user has just allowed one, its "allowed"
+    // illustration stays up for a moment first; permissions that were already
+    // allowed when the screen loaded move on at once.
+    const previousPermissionStates = useRef<Record<'mic' | 'accessibility' | 'screen', PermissionProgress> | null>(null);
     useEffect(() => {
-        if (step === 'permissions') {
-            if (micStatus === 'granted' && activeSubStep === 'mic') {
-                setActiveSubStep('accessibility');
-            } else if (micStatus === 'granted' && accessibilityStatus === 'granted' && fnListenerStatus === 'granted' && activeSubStep === 'accessibility') {
-                setActiveSubStep('screen');
-            } else if (micStatus === 'granted' && accessibilityStatus === 'granted' && fnListenerStatus === 'granted' && screenStatus === 'granted' && activeSubStep === 'screen') {
-                setActiveSubStep('keychain');
-            } else if (micStatus === 'granted' && accessibilityStatus === 'granted' && fnListenerStatus === 'granted' && screenStatus === 'granted' && keychainStatus === 'primed' && activeSubStep === 'keychain') {
-                setActiveSubStep('meetings');
-            }
+        if (step !== 'permissions') {
+            previousPermissionStates.current = null;
+            return undefined;
         }
-    }, [step, micStatus, accessibilityStatus, fnListenerStatus, screenStatus, keychainStatus, activeSubStep]);
+        const current = {
+            mic: permissionProgress(micStatus),
+            accessibility: accessibilityStatus === 'granted' && fnListenerStatus === 'granted'
+                ? 'granted' as const
+                : accessibilityStatus === 'unknown' || fnListenerStatus === 'unknown' ? 'unknown' as const : 'pending' as const,
+            screen: permissionProgress(screenStatus),
+        };
+        const previous = previousPermissionStates.current;
+        previousPermissionStates.current = current;
+
+        const next: PermissionSubStep = current.mic !== 'granted'
+            ? 'mic'
+            : current.accessibility !== 'granted'
+                ? 'accessibility'
+                : current.screen !== 'granted'
+                    ? 'screen'
+                    : 'keychain';
+        const justAllowed = previous !== null && (['mic', 'accessibility', 'screen'] as const).some(
+            (key) => previous[key] === 'pending' && current[key] === 'granted',
+        );
+        if (!justAllowed) {
+            setActiveSubStep(next);
+            return undefined;
+        }
+        const timer = window.setTimeout(() => setActiveSubStep(next), ALLOWED_STATE_PAUSE_MS);
+        return () => window.clearTimeout(timer);
+    }, [step, micStatus, accessibilityStatus, fnListenerStatus, screenStatus]);
 
     // Request mic access
     const requestMicAccess = async () => {
@@ -331,11 +379,17 @@ export default function OnboardingPage({
     }, []);
 
     useEffect(() => {
-        if (step !== 'permissions' || activeSubStep !== 'keychain' || keychainStatus !== 'unknown' || keychainLoading) return;
+        // Once the three macOS permissions are in, check the Keychain on its own,
+        // whichever row is selected.
+        const macPermissionsAllowed = micStatus === 'granted'
+            && accessibilityStatus === 'granted'
+            && fnListenerStatus === 'granted'
+            && screenStatus === 'granted';
+        if (step !== 'permissions' || !macPermissionsAllowed || keychainStatus !== 'unknown' || keychainLoading) return;
         void primeKeychain();
-    }, [activeSubStep, keychainLoading, keychainStatus, primeKeychain, step]);
+    }, [accessibilityStatus, fnListenerStatus, keychainLoading, keychainStatus, micStatus, primeKeychain, screenStatus, step]);
 
-    // Request Meeting prompt (Automation) permissions
+    // Check that meeting detection can run (it needs no macOS permission)
     const requestMeetingsAccess = async () => {
         setMeetingsLoading(true);
         try {
@@ -350,13 +404,11 @@ export default function OnboardingPage({
             } else {
                 setMeetingsStatus('denied');
                 setEnableMeetings(false);
-                await ipcRenderer.invoke('meeting-prompt:open-permission-settings');
             }
         } catch (error) {
-            console.error('Failed to request meeting permissions:', error);
+            console.error('Failed to enable meeting detection:', error);
             setMeetingsStatus('denied');
             setEnableMeetings(false);
-            await ipcRenderer.invoke('meeting-prompt:open-permission-settings');
         } finally {
             setMeetingsLoading(false);
         }
@@ -431,328 +483,125 @@ export default function OnboardingPage({
     const shortcutsReady = accessibilityStatus === 'granted' && fnListenerStatus === 'granted';
     const permissionsBeforeSystemAudioReady = micStatus === 'granted' && shortcutsReady;
     const permissionsBeforeKeychainReady = permissionsBeforeSystemAudioReady && screenStatus === 'granted';
+    const requiredPermissionsReady = permissionsBeforeKeychainReady && keychainStatus === 'primed';
+    const stepIndex = ONBOARDING_STEPS.findIndex((item) => item.id === step);
 
-    // Helper to determine the active permission illustration on the right panel
-    const renderActiveIllustration = () => {
-        if (activeSubStep === 'mic') {
-            return (
-                <PermissionIllustrationImage
-                    src={`${PERMISSION_ILLUSTRATION_BASE_URL}/1.png`}
-                    alt="Microphone access"
-                    fallback={<MicrophoneSVG status={micStatus} />}
-                />
-            );
+    const toggleMeetings = (checked: boolean) => {
+        setEnableMeetings(checked);
+        if (checked) {
+            if (meetingsStatus !== 'granted') {
+                void requestMeetingsAccess();
+            } else {
+                void updateSettings({
+                    meetingPromptEnabled: true,
+                    meetingPromptConsentGranted: true,
+                });
+            }
+        } else {
+            void updateSettings({
+                meetingPromptEnabled: false,
+                meetingPromptConsentGranted: false,
+            });
         }
-        if (activeSubStep === 'accessibility') {
-            return (
-                <PermissionIllustrationImage
-                    src={`${PERMISSION_ILLUSTRATION_BASE_URL}/2.png`}
-                    alt="Shortcuts and pasting access"
-                    fallback={<ShortcutsSVG status={accessibilityStatus} />}
-                />
-            );
-        }
-        if (activeSubStep === 'screen') {
-            return (
-                <PermissionIllustrationImage
-                    src={`${PERMISSION_ILLUSTRATION_BASE_URL}/3.png`}
-                    alt="System audio recording access"
-                    fallback={<SystemAudioSVG status={screenStatus} />}
-                />
-            );
-        }
-        if (activeSubStep === 'keychain') {
-            return (
-                <PermissionIllustrationImage
-                    src={`${PERMISSION_ILLUSTRATION_BASE_URL}/4.png`}
-                    alt="Secure keychain storage"
-                    fallback={<KeychainSVG status={keychainStatus} />}
-                />
-            );
-        }
-        return (
-            <PermissionIllustrationImage
-                src={`${PERMISSION_ILLUSTRATION_BASE_URL}/5.png`}
-                alt="Meeting detection"
-                fallback={<MeetingsSVG enabled={enableMeetings} />}
-            />
-        );
     };
 
+    const renderPermissionScene = () => {
+        // One tone for every permission: the illustrations show what macOS will display.
+        if (activeSubStep === 'mic') {
+            return { tone: 'green' as const, label: 'The macOS prompt asking to let Escribolt use the microphone, with Allow to click', node: <MicrophoneScene granted={micStatus === 'granted'} /> };
+        }
+        if (activeSubStep === 'accessibility') {
+            return { tone: 'green' as const, label: 'System Settings, Privacy and Security, Accessibility, with the Escribolt switch to turn on', node: <ShortcutsScene granted={shortcutsReady} /> };
+        }
+        return { tone: 'green' as const, label: 'System Settings, Screen and System Audio Recording, System Audio Recording Only, with the Escribolt switch to turn on', node: <SystemAudioScene granted={screenStatus === 'granted'} /> };
+    };
+
+    const scene = step === 'welcome'
+        ? { tone: 'green' as const, label: 'Holding fn and speaking writes text into any app', node: <WelcomeScene /> }
+        : step === 'account'
+            ? { tone: 'green' as const, label: 'Speech runs on your Mac or in Escribolt Cloud', node: <AccountScene choice={accountChoice} /> }
+            : renderPermissionScene();
+    const sceneKey = step === 'permissions' ? `permissions-${activeSubStep}` : step;
+
     return (
-        <div className="h-full w-full flex flex-col es-general-background overflow-hidden relative">
-            {/* Peaceful ambient background shapes across all onboarding wizard steps */}
-            <div className="absolute inset-0 pointer-events-none overflow-hidden z-0">
-                <div className="absolute -top-40 -left-40 w-[500px] h-[500px] bg-amber-100/20 dark:bg-amber-950/10 rounded-full blur-3xl" />
-                <div className="absolute -bottom-40 -right-40 w-[500px] h-[500px] bg-indigo-100/20 dark:bg-indigo-950/10 rounded-full blur-3xl" />
-                <svg className="w-full h-full opacity-15 dark:opacity-10" viewBox="0 0 1200 800" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M-100 280 C 300 180, 600 380, 900 200 C 1100 120, 1250 240, 1350 220" stroke="currentColor" className="text-gray-400 dark:text-gray-600" strokeWidth="32" strokeLinecap="round" />
-                    <path d="M-100 580 C 250 480, 550 680, 850 500 C 1050 420, 1200 540, 1350 520" stroke="currentColor" className="text-gray-400 dark:text-gray-600" strokeWidth="40" strokeLinecap="round" opacity="0.6" />
-                </svg>
-            </div>
-
-            <style>{`
-                @keyframes esFloat {
-                    0%, 100% { transform: translateY(0px); }
-                    50% { transform: translateY(-8px); }
-                }
-                .animate-float {
-                    animation: esFloat 3s ease-in-out infinite;
-                }
-                @keyframes esPulseGlow {
-                    0%, 100% { opacity: 0.15; }
-                    50% { opacity: 0.35; }
-                }
-                .animate-pulse-glow {
-                    animation: esPulseGlow 2.5s infinite ease-in-out;
-                }
-            `}</style>
-
-            {/* Topbar Navigation (visible across all onboarding steps) */}
-            <div className="h-10 border-b es-global-separator flex items-center justify-between px-6 es-onboarding-topbar draggable select-none shrink-0 z-10">
-                {/* Traffic lights spacer */}
-                <div className="w-20 shrink-0" />
-
-                {/* Steps indicator */}
-                <div className="flex items-center gap-1.5 md:gap-3 text-[10px] md:text-xs font-bold tracking-wider uppercase no-drag">
-                    <StepIndicator label="Welcome" active={step === 'welcome'} completed={step !== 'welcome'} />
-                    <ChevronRight size={10} className="es-general-secondary-text" />
-                    <StepIndicator label="Permissions" active={step === 'permissions'} completed={step === 'account' || step === 'tutorial'} />
-                    <ChevronRight size={10} className="es-general-secondary-text" />
-                    <StepIndicator label="Account" active={step === 'account'} completed={step === 'tutorial'} />
-                    <ChevronRight size={10} className="es-general-secondary-text" />
-                    <StepIndicator label="Tutorial" active={step === 'tutorial'} completed={false} />
+        <div className="es-ob h-full w-full flex flex-col es-general-background overflow-hidden">
+            {/* Title bar: draggable, with the setup progress in the middle */}
+            <div className="h-11 es-ob-topbar flex items-center justify-center px-6 draggable select-none shrink-0">
+                {/* The segments stay centered; the label hangs off to their right so its length never moves them. */}
+                <div className="relative flex items-center no-drag">
+                    <ol className="flex items-center gap-1.5" aria-label="Setup progress">
+                        {ONBOARDING_STEPS.map((item, index) => (
+                            <li
+                                key={item.id}
+                                className="es-ob-stepbar-segment"
+                                data-state={index < stepIndex ? 'done' : index === stepIndex ? 'current' : 'todo'}
+                                aria-current={index === stepIndex ? 'step' : undefined}
+                            >
+                                <span className="sr-only">{item.label}</span>
+                            </li>
+                        ))}
+                    </ol>
+                    <span className="absolute left-full ml-3 whitespace-nowrap text-xs font-medium es-ob-muted">
+                        Step {stepIndex + 1} of {ONBOARDING_STEPS.length} · {ONBOARDING_STEPS[stepIndex].label}
+                    </span>
                 </div>
-
-                {/* Right spacer (balance) */}
-                <div className="w-20 shrink-0" />
             </div>
 
             {/* Hidden progress element for test suite */}
             <div className="sr-only es-onboarding-progress-fill" style={{ width: `${stepProgress}%` }} />
 
-            {/* Content Layout */}
             {step === 'tutorial' ? (
                 <OnboardingTutorial
                     notes={notes}
                     recordings={recordings}
                     recordModeStatus={recordModeStatus}
+                    recordModeError={recordModeError}
                     onBack={() => setStep('account')}
                     onComplete={() => void finishOnboarding()}
                     onProgressChange={setTutorialProgress}
+                    meetingDetection={{
+                        enabled: enableMeetings,
+                        busy: meetingsLoading,
+                        unavailable: meetingsStatus === 'denied',
+                        onChange: toggleMeetings,
+                    }}
                 />
-            ) : step === 'welcome' ? (
-                /* Welcome: Centered single-panel layout */
-                <div className="flex-1 flex items-center justify-center overflow-y-auto p-8 relative z-10">
-                    <div className="w-full max-w-lg">
-                        <div className="flex flex-col items-center text-center space-y-8">
-                            <div className="space-y-3">
-                                <h1 className="text-2xl md:text-3xl font-extrabold es-general-text tracking-tight">
-                                    Welcome to Escribolt
-                                </h1>
-                                <p className="text-xs md:text-sm es-general-secondary-text leading-relaxed max-w-md mx-auto">
-                                    Escribolt turns your voice into structured writing instantly. Dictate notes, capture meetings, and write faster — all from your Mac.
-                                </p>
-                            </div>
-
-                            <div className="space-y-2 w-full">
-                                <button
-                                    type="button"
-                                    onClick={() => setStep('permissions')}
-                                    className="w-full px-5 py-2.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white flex items-center justify-center gap-1.5 shadow"
-                                >
-                                    Get Started <ChevronRight size={14} />
-                                </button>
-                            </div>
-
-                            <a
-                                href="https://escribolt.app"
-                                rel="noreferrer"
-                                onClick={(event) => {
-                                    event.preventDefault();
-                                    event.stopPropagation();
-                                    void openExternal('https://escribolt.app/');
-                                }}
-                                className="text-[11px] es-general-secondary-text hover:es-general-text underline transition-colors"
-                            >
-                                Learn more about Escribolt
-                            </a>
-                        </div>
-                    </div>
-                </div>
-            ) : step === 'account' ? (
-                <OnboardingStepLayout
-                    onBack={() => setStep('permissions')}
-                    footer={<div className="pointer-events-none" />}
-                >
-                    <div className="w-full max-w-lg">
-                        <div className="space-y-6">
-                            <div>
-                                <h2 className="text-2xl md:text-3xl font-extrabold es-general-text tracking-tight">
-                                    Account & Storage
-                                </h2>
-                                <p className="text-xs md:text-sm es-general-secondary-text mt-2 leading-relaxed">
-                                    Choose how you want to use Escribolt. You can sign in for cloud features or store everything locally on your Mac.
-                                </p>
-                            </div>
-
-                                <div className="space-y-4">
-                                    {/* Cloud Choice */}
-                                    <button
-                                        type="button"
-                                        onClick={() => setAccountChoice('login')}
-                                        className={`w-full p-4 rounded-xl border text-left transition-all flex items-start gap-3.5 ${
-                                            accountChoice === 'login'
-                                                ? 'border-emerald-500 bg-emerald-500/5 ring-1 ring-emerald-500'
-                                                : 'es-global-outline es-general-background es-onboarding-hover'
-                                        }`}
-                                    >
-                                        <div className={`p-2.5 rounded-lg shrink-0 ${accountChoice === 'login' ? 'bg-emerald-500 text-white' : 'border es-global-outline es-general-secondary-text'}`}>
-                                            <Cloud size={20} />
-                                        </div>
-                                        <div className="flex-1">
-                                            <div className="flex items-center justify-between">
-                                                <span className="text-sm font-bold es-general-text">Cloud — Starter access</span>
-                                                {accountChoice === 'login' && <Check size={16} className="text-emerald-500" />}
-                                            </div>
-                                            <p className="text-xs es-general-secondary-text mt-1 leading-relaxed">
-                                                Sign in to start limited cloud credits with no card required. Includes faster transcription, AI summaries and queries, and sync across devices; upgrade later when you choose.
-                                            </p>
-                                        </div>
-                                    </button>
-
-                                    {/* Local Choice */}
-                                    <button
-                                        type="button"
-                                        onClick={() => setAccountChoice('local')}
-                                        className={`w-full p-4 rounded-xl border text-left transition-all flex items-start gap-3.5 ${
-                                            accountChoice === 'local'
-                                                ? 'border-emerald-500 bg-emerald-500/5 ring-1 ring-emerald-500'
-                                                : 'es-global-outline es-general-background es-onboarding-hover'
-                                        }`}
-                                    >
-                                        <div className={`p-2.5 rounded-lg shrink-0 ${accountChoice === 'local' ? 'bg-emerald-500 text-white' : 'border es-global-outline es-general-secondary-text'}`}>
-                                            <Lock size={20} />
-                                        </div>
-                                        <div className="flex-1">
-                                            <div className="flex items-center justify-between">
-                                                <span className="text-sm font-bold es-general-text">Local / BYOK</span>
-                                                {accountChoice === 'local' && <Check size={16} className="text-emerald-500" />}
-                                            </div>
-                                            <p className="text-xs es-general-secondary-text mt-1 leading-relaxed">
-                                                Store data 100% locally. Use your own API keys for AI processing.
-                                            </p>
-                                        </div>
-                                    </button>
-
-                                    {/* Authorization status / instructions */}
-                                    {accountChoice === 'login' && !localAuthState.isLoggedIn && (
-                                        <div className="p-3 rounded-xl border es-global-outline bg-gray-500/5">
-                                            <div className="text-xs font-bold es-general-text">Sign in to continue with Cloud</div>
-                                            <p className="text-[11px] es-general-secondary-text mt-1">Your browser will open for secure authorization. No password is entered in the app.</p>
-                                        </div>
-                                    )}
-
-                                </div>
-
-                                <div className="flex items-center justify-between w-full pt-4 border-t es-global-separator">
-                                    {accountChoice === 'login' && localAuthState.isLoggedIn ? (
-                                        <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-3 py-1.5 rounded-full border border-emerald-200/80 dark:border-emerald-800/80">
-                                            <CheckCircle2 size={14} />
-                                            Signed in
-                                        </div>
-                                    ) : null}
-
-                                    <button
-                                        type="button"
-                                        disabled={isSubmitting || !accountChoice}
-                                        onClick={() => {
-                                            if (accountChoice === 'login' && !localAuthState.isLoggedIn) {
-                                                openBrowserAuth();
-                                                return;
-                                            }
-                                            void saveSetupAndStartTutorial();
-                                        }}
-                                        className="px-5 py-2 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white flex items-center gap-1.5 shadow disabled:opacity-50 ml-auto"
-                                    >
-                                        {isSubmitting
-                                            ? 'Preparing...'
-                                            : accountChoice === 'login' && !localAuthState.isLoggedIn
-                                                ? 'Sign in'
-                                                : 'Continue'} <ChevronRight size={14} />
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                </OnboardingStepLayout>
             ) : (
-                <div className="flex-1 flex flex-row overflow-hidden relative z-10">
-                    {/* Left Panel: Configuration Form */}
-                    <div className="w-[45%] flex flex-col justify-between p-8 md:p-12 overflow-y-auto border-r es-global-separator bg-transparent z-10">
-                        
-                        {/* Permissions step (containing sequence of all permissions) */}
-                        {step === 'permissions' && (
-                            <div className="flex-1 flex flex-col justify-between">
-                                <div className="space-y-6">
-                                    <div>
-                                        <h2 className="text-2xl md:text-3xl font-extrabold es-general-text tracking-tight">
-                                            Application Permissions
-                                        </h2>
-                                        <p className="text-xs md:text-sm es-general-secondary-text mt-2 leading-relaxed">
-                                            Please configure application permissions to enable Escribolt's voice capabilities on your Mac.
+                <div className="flex-1 min-h-0 flex">
+                    {/* Left: what to do */}
+                    <div className="flex-1 min-w-0 overflow-y-auto">
+                        <div className="mx-auto flex min-h-full w-full max-w-[500px] flex-col px-10 py-10">
+                            <div className="flex-1">
+                                {step === 'welcome' ? (
+                                    <WelcomeContent onStart={() => setStep('permissions')} />
+                                ) : step === 'permissions' ? (
+                                    <>
+                                        <h1 className="es-ob-title">Allow access</h1>
+                                        <p className="es-ob-lead mt-3">
+                                            Escribolt needs three macOS permissions to hear you and type for you. You can change them later in System Settings.
                                         </p>
-                                    </div>
 
-                                    {/* Permissions stack */}
-                                    <div className="space-y-4">
-                                        
-                                        {/* 1. Microphone Access (Mandatory) */}
-                                        <div 
-                                            onClick={() => {
-                                                // Allow manually selecting if it's already active or completed
-                                                setActiveSubStep('mic');
-                                            }}
-                                            className={`p-4 rounded-xl border transition-all cursor-pointer ${
-                                                activeSubStep === 'mic' 
-                                                    ? 'border-emerald-500 bg-emerald-500/5 shadow-sm' 
-                                                    : 'es-global-outline'
-                                            }`}
-                                        >
-                                            <div className="flex items-center justify-between">
-                                                <div className="flex items-center gap-3">
-                                                    <div className={`h-8 w-8 rounded-full flex items-center justify-center shrink-0 ${
-                                                        micStatus === 'granted' ? 'es-onboarding-status-success' : 'es-onboarding-status-neutral'
-                                                    }`}>
-                                                        {micStatus === 'granted' ? <Check size={14} strokeWidth={3} /> : <Mic size={14} />}
-                                                    </div>
-                                                    <div>
-                                                        <div className="text-xs font-bold es-general-text">1. Microphone Access</div>
-                                                        <div className="text-[10px] es-general-secondary-text">Required to record dictations</div>
-                                                    </div>
-                                                </div>
-                                                {micStatus === 'granted' ? (
-                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-success font-bold uppercase">Allowed</span>
-                                                ) : (
-                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-danger font-bold uppercase">Required</span>
-                                                )}
-                                            </div>
-
-                                            {activeSubStep === 'mic' && micStatus !== 'granted' && (
-                                                <div className="mt-3 pt-3 border-t es-global-separator space-y-2.5">
-                                                    <p className="text-[11px] es-general-secondary-text leading-snug">
-                                                        {micStatus === 'denied' 
-                                                            ? "macOS blocked microphone access. Click 'Open System Settings' and allow Escribolt."
-                                                            : "Escribolt needs access to your mic to record and transcribe audio."}
-                                                    </p>
-                                                    <div className="flex gap-2">
+                                        <div className="mt-8">
+                                            <PermissionRow
+                                                icon={Mic}
+                                                title="Microphone"
+                                                description="Hears you only while you hold the shortcut or record."
+                                                state={micStatus === 'granted' ? 'done' : 'current'}
+                                                selected={activeSubStep === 'mic'}
+                                                onSelect={() => setActiveSubStep('mic')}
+                                            >
+                                                {micStatus !== 'granted' ? (
+                                                    <>
+                                                        {micStatus === 'denied' ? (
+                                                            <PermissionNote tone="danger">
+                                                                macOS blocked microphone access. Open System Settings and turn on Escribolt under Microphone.
+                                                            </PermissionNote>
+                                                        ) : null}
                                                         {micStatus === 'denied' ? (
                                                             <button
                                                                 type="button"
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation();
-                                                                    ipcRenderer.invoke('microphone:open-settings');
-                                                                }}
-                                                                className="px-3 py-1.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white shadow"
+                                                                onClick={() => ipcRenderer.invoke('microphone:open-settings')}
+                                                                className="es-ob-button es-ob-button-primary es-ob-button-sm"
                                                             >
                                                                 Open System Settings
                                                             </button>
@@ -760,645 +609,401 @@ export default function OnboardingPage({
                                                             <button
                                                                 type="button"
                                                                 disabled={micLoading}
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation();
-                                                                    requestMicAccess();
-                                                                }}
-                                                                className="px-3 py-1.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white shadow"
+                                                                onClick={() => void requestMicAccess()}
+                                                                className="es-ob-button es-ob-button-primary es-ob-button-sm"
                                                             >
-                                                                {micLoading ? 'Requesting...' : 'Allow'}
+                                                                {micLoading ? 'Asking macOS…' : 'Allow'}
                                                             </button>
                                                         )}
-                                                    </div>
-                                                </div>
-                                            )}
-                                        </div>
+                                                    </>
+                                                ) : null}
+                                            </PermissionRow>
 
-                                        {/* 2. Accessibility (Mandatory) */}
-                                        <div 
-                                            onClick={() => {
-                                                if (micStatus === 'granted') {
-                                                    setActiveSubStep('accessibility');
-                                                }
-                                            }}
-                                            className={`p-4 rounded-xl border transition-all ${
-                                                micStatus !== 'granted' ? 'opacity-40 pointer-events-none' : 'cursor-pointer'
-                                            } ${
-                                                activeSubStep === 'accessibility' 
-                                                    ? 'border-emerald-500 bg-emerald-500/5 shadow-sm' 
-                                                    : 'es-global-outline'
-                                            }`}
-                                        >
-                                            <div className="flex items-center justify-between">
-                                                <div className="flex items-center gap-3">
-                                                    <div className={`h-8 w-8 rounded-full flex items-center justify-center shrink-0 ${
-                                                        shortcutsReady ? 'es-onboarding-status-success' : 'es-onboarding-status-neutral'
-                                                    }`}>
-                                                        {shortcutsReady ? <Check size={14} strokeWidth={3} /> : <Accessibility size={14} />}
-                                                    </div>
-                                                    <div>
-                                                        <div className="text-xs font-bold es-general-text">2. Shortcuts & Pasting</div>
-                                                        <div className="text-[10px] es-general-secondary-text">Requires Accessibility</div>
-                                                    </div>
-                                                </div>
-                                                {shortcutsReady ? (
-                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-success font-bold uppercase">Allowed</span>
-                                                ) : (
-                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-danger font-bold uppercase">Required</span>
-                                                )}
-                                            </div>
-
-                                            {activeSubStep === 'accessibility' && !shortcutsReady && (
-                                                <div className="mt-3 pt-3 border-t es-global-separator space-y-2.5">
-                                                    <p className="text-[11px] es-general-secondary-text leading-snug">
-                                                        Accessibility lets Escribolt paste dictations and listen for the global <strong>Fn / Globe key</strong> in the background.
-                                                    </p>
-                                                    {accessibilityStatus === 'granted' && fnListenerStatus !== 'granted' && (
-                                                        <p className="text-[10px] es-general-secondary-text leading-snug">
-                                                            Fn / Globe listening is still unavailable on this Mac. Some macOS setups require Input Monitoring too.
-                                                            {fnListenerMessage ? ` ${fnListenerMessage}` : ''}
-                                                        </p>
-                                                    )}
-                                                    <div className="flex flex-wrap gap-2">
-                                                        {accessibilityStatus !== 'granted' && (
+                                            <PermissionRow
+                                                icon={Keyboard}
+                                                title="Shortcuts and pasting"
+                                                description="Lets fn start dictation in any app and pastes the text where you type. Uses Accessibility."
+                                                state={shortcutsReady ? 'done' : micStatus === 'granted' ? 'current' : 'locked'}
+                                                selected={activeSubStep === 'accessibility'}
+                                                onSelect={() => setActiveSubStep('accessibility')}
+                                            >
+                                                {!shortcutsReady ? (
+                                                    <>
+                                                        {accessibilityStatus === 'granted' && fnListenerStatus !== 'granted' ? (
+                                                            <PermissionNote>
+                                                                The fn key isn't reaching Escribolt yet. Some Macs also need Input Monitoring.
+                                                                {fnListenerMessage ? ` ${fnListenerMessage}` : ''}
+                                                            </PermissionNote>
+                                                        ) : null}
+                                                        {accessibilityStatus !== 'granted' ? (
                                                             <button
                                                                 type="button"
                                                                 disabled={accessibilityLoading}
-                                                                onClick={(e) => {
-                                                                     e.stopPropagation();
-                                                                     requestAccessibilityAccess();
-                                                                }}
-                                                                className="px-3 py-1.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white shadow"
+                                                                onClick={() => void requestAccessibilityAccess()}
+                                                                className="es-ob-button es-ob-button-primary es-ob-button-sm"
                                                             >
-                                                                {accessibilityLoading ? 'Requesting...' : 'Allow Accessibility'}
+                                                                {accessibilityLoading ? 'Asking macOS…' : 'Allow Accessibility'}
                                                             </button>
-                                                        )}
-                                                        {accessibilityStatus === 'denied' && accessibilityAccessRequested && (
+                                                        ) : null}
+                                                        {accessibilityStatus === 'denied' && accessibilityAccessRequested ? (
                                                             <button
                                                                 type="button"
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation();
-                                                                    ipcRenderer.invoke('accessibility:open-settings');
-                                                                }}
-                                                                className="px-3 py-1.5 text-xs font-bold rounded-lg es-global-outline es-general-text"
+                                                                onClick={() => ipcRenderer.invoke('accessibility:open-settings')}
+                                                                className="es-ob-button es-ob-button-secondary es-ob-button-sm"
                                                             >
                                                                 Open System Settings
                                                             </button>
-                                                        )}
-                                                        {accessibilityStatus === 'granted' && fnListenerStatus !== 'granted' && (
-                                                            <button
-                                                                type="button"
-                                                                disabled={fnListenerLoading}
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation();
-                                                                    refreshFnListenerAccess(true);
-                                                                }}
-                                                                className="px-3 py-1.5 text-xs font-bold rounded-lg es-global-outline es-general-text disabled:opacity-50"
-                                                            >
-                                                                {fnListenerLoading ? 'Checking...' : 'Check Again'}
-                                                            </button>
-                                                        )}
-                                                        {accessibilityStatus === 'granted' && fnListenerStatus === 'denied' && (
+                                                        ) : null}
+                                                        {accessibilityStatus === 'granted' && fnListenerStatus === 'denied' ? (
                                                             <button
                                                                 type="button"
                                                                 disabled={inputMonitoringLoading}
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation();
-                                                                    requestInputMonitoringAccess();
-                                                                }}
-                                                                className="px-3 py-1.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white shadow"
+                                                                onClick={() => void requestInputMonitoringAccess()}
+                                                                className="es-ob-button es-ob-button-primary es-ob-button-sm"
                                                             >
-                                                                {inputMonitoringLoading ? 'Requesting...' : 'Allow Input Monitoring'}
+                                                                {inputMonitoringLoading ? 'Asking macOS…' : 'Allow Input Monitoring'}
                                                             </button>
-                                                        )}
-                                                        {accessibilityStatus === 'granted' && fnListenerStatus === 'denied' && inputMonitoringAccessRequested && (
+                                                        ) : null}
+                                                        {accessibilityStatus === 'granted' && fnListenerStatus !== 'granted' ? (
                                                             <button
                                                                 type="button"
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation();
-                                                                    ipcRenderer.invoke('input-monitoring:open-settings');
-                                                                }}
-                                                                className="px-3 py-1.5 text-xs font-bold rounded-lg es-global-outline es-general-text"
+                                                                disabled={fnListenerLoading}
+                                                                onClick={() => void refreshFnListenerAccess(true)}
+                                                                className="es-ob-button es-ob-button-secondary es-ob-button-sm"
+                                                            >
+                                                                {fnListenerLoading ? 'Checking…' : 'Check again'}
+                                                            </button>
+                                                        ) : null}
+                                                        {accessibilityStatus === 'granted' && fnListenerStatus === 'denied' && inputMonitoringAccessRequested ? (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => ipcRenderer.invoke('input-monitoring:open-settings')}
+                                                                className="es-ob-button es-ob-button-secondary es-ob-button-sm"
                                                             >
                                                                 Open System Settings
                                                             </button>
-                                                        )}
-                                                    </div>
-                                                </div>
-                                            )}
-                                        </div>
+                                                        ) : null}
+                                                    </>
+                                                ) : null}
+                                            </PermissionRow>
 
-                                        {/* 3. System Audio Recording (Mandatory) */}
-                                        <div 
-                                            onClick={() => {
-                                                if (permissionsBeforeSystemAudioReady) {
-                                                    setActiveSubStep('screen');
-                                                }
-                                            }}
-                                            className={`p-4 rounded-xl border transition-all ${
-                                                !permissionsBeforeSystemAudioReady ? 'opacity-40 pointer-events-none' : 'cursor-pointer'
-                                            } ${
-                                                activeSubStep === 'screen' 
-                                                    ? 'border-emerald-500 bg-emerald-500/5 shadow-sm' 
-                                                    : 'es-global-outline'
-                                            }`}
-                                        >
-                                            <div className="flex items-center justify-between">
-                                                <div className="flex items-center gap-3">
-                                                    <div className={`h-8 w-8 rounded-full flex items-center justify-center shrink-0 ${
-                                                        screenStatus === 'granted' ? 'es-onboarding-status-success' : 'es-onboarding-status-neutral'
-                                                    }`}>
-                                                        {screenStatus === 'granted' ? <Check size={14} strokeWidth={3} /> : <Volume2 size={14} />}
-                                                    </div>
-                                                    <div>
-                                                        <div className="text-xs font-bold es-general-text">3. System Audio Recording</div>
-                                                        <div className="text-[10px] es-general-secondary-text">Required to capture meeting audio</div>
-                                                    </div>
-                                                </div>
-                                                {screenStatus === 'granted' ? (
-                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-success font-bold uppercase">Allowed</span>
-                                                ) : (
-                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-danger font-bold uppercase">Required</span>
-                                                )}
-                                            </div>
-
-                                            {activeSubStep === 'screen' && screenStatus !== 'granted' && (
-                                                <div className="mt-3 pt-3 border-t es-global-separator space-y-2.5">
-                                                    <p className="text-[11px] es-general-secondary-text leading-snug">
-                                                        Escribolt needs to capture <strong>system audio only</strong> to record meeting sound from apps like Google Meet, Zoom, and Teams. <strong>No video or screen content is recorded or transmitted.</strong>
-                                                    </p>
-                                                    <p className="text-[10px] es-general-secondary-text leading-snug italic">
-                                                        In macOS System Settings, enable Escribolt under System Audio Recording Only. On some macOS versions, Apple shows this under Screen & System Audio Recording.
-                                                    </p>
-                                                    <div className="flex gap-2">
-                                                        {screenStatus === 'denied' ? (
-                                                            <>
-                                                                <button
-                                                                    type="button"
-                                                                    disabled={screenLoading}
-                                                                    onClick={(e) => {
-                                                                        e.stopPropagation();
-                                                                        requestScreenAccess();
-                                                                    }}
-                                                                    className="px-3 py-1.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white shadow"
-                                                                >
-                                                                    {screenLoading ? 'Requesting...' : 'Request Access'}
-                                                                </button>
-                                                                {screenAccessRequested && (
-                                                                    <button
-                                                                        type="button"
-                                                                        onClick={(e) => {
-                                                                            e.stopPropagation();
-                                                                            ipcRenderer.invoke('screen:open-settings');
-                                                                        }}
-                                                                        className="px-3 py-1.5 text-xs font-bold rounded-lg es-global-outline es-general-text"
-                                                                    >
-                                                                        Open System Settings
-                                                                    </button>
-                                                                )}
-                                                            </>
-                                                        ) : (
-                                                            <button
-                                                                type="button"
-                                                                disabled={screenLoading}
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation();
-                                                                    requestScreenAccess();
-                                                                }}
-                                                                className="px-3 py-1.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white shadow"
-                                                            >
-                                                                {screenLoading ? 'Requesting...' : 'Allow'}
-                                                            </button>
-                                                        )}
-                                                    </div>
-                                                </div>
-                                            )}
-                                        </div>
-
-                                        {/* 4. Automatic secure storage readiness */}
-                                        <div 
-                                            onClick={() => {
-                                                if (permissionsBeforeKeychainReady) {
-                                                    setActiveSubStep('keychain');
-                                                }
-                                            }}
-                                            className={`p-4 rounded-xl border transition-all ${
-                                                !permissionsBeforeKeychainReady ? 'opacity-40 pointer-events-none' : 'cursor-pointer'
-                                            } ${
-                                                activeSubStep === 'keychain' 
-                                                    ? 'border-emerald-500 bg-emerald-500/5 shadow-sm' 
-                                                    : 'es-global-outline'
-                                            }`}
-                                        >
-                                            <div className="flex items-center justify-between">
-                                                <div className="flex items-center gap-3">
-                                                    <div className={`h-8 w-8 rounded-full flex items-center justify-center shrink-0 ${
-                                                        keychainStatus === 'primed' ? 'es-onboarding-status-success' : 'es-onboarding-status-neutral'
-                                                    }`}>
-                                                        {keychainStatus === 'primed' ? <Check size={14} strokeWidth={3} /> : <Lock size={14} />}
-                                                    </div>
-                                                    <div>
-                                                        <div className="text-xs font-bold es-general-text">4. Secure Storage Check</div>
-                                                        <div className="text-[10px] es-general-secondary-text">Automatically verifies encrypted credential storage</div>
-                                                    </div>
-                                                </div>
-                                                {keychainStatus === 'primed' ? (
-                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-success font-bold uppercase">Ready</span>
-                                                ) : (
-                                                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${keychainStatus === 'denied' ? 'es-onboarding-status-danger' : 'es-onboarding-status-neutral'}`}>
-                                                        {keychainLoading ? 'Checking' : keychainStatus === 'denied' ? 'Retry needed' : 'Waiting'}
-                                                    </span>
-                                                )}
-                                            </div>
-
-                                            {activeSubStep === 'keychain' && keychainStatus !== 'primed' && (
-                                                <div className="mt-3 pt-3 border-t es-global-separator space-y-2.5">
-                                                    <p className="text-[11px] es-general-secondary-text leading-snug">
-                                                        Escribolt is checking that login tokens and API keys can be encrypted before they are saved. This is an automatic security check, not a macOS privacy permission.
-                                                    </p>
-                                                    {keychainStatus === 'denied' && (
+                                            <PermissionRow
+                                                icon={Volume2}
+                                                title="System audio"
+                                                description="Captures the other side of your calls. Audio only, never your screen."
+                                                state={screenStatus === 'granted' ? 'done' : permissionsBeforeSystemAudioReady ? 'current' : 'locked'}
+                                                selected={activeSubStep === 'screen'}
+                                                onSelect={() => setActiveSubStep('screen')}
+                                            >
+                                                {screenStatus !== 'granted' ? (
+                                                    <>
+                                                        <PermissionNote>
+                                                            In System Settings, turn on Escribolt under System Audio Recording Only. Some macOS versions call it Screen and System Audio Recording.
+                                                        </PermissionNote>
                                                         <button
                                                             type="button"
-                                                            disabled={keychainLoading}
-                                                            onClick={(e) => {
-                                                                e.stopPropagation();
-                                                                void primeKeychain();
-                                                            }}
-                                                            className="px-3 py-1.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white shadow"
+                                                            disabled={screenLoading}
+                                                            onClick={() => void requestScreenAccess()}
+                                                            className="es-ob-button es-ob-button-primary es-ob-button-sm"
                                                         >
-                                                            {keychainLoading ? 'Checking...' : 'Retry security check'}
+                                                            {screenLoading ? 'Asking macOS…' : screenStatus === 'denied' ? 'Request access' : 'Allow'}
                                                         </button>
-                                                    )}
-                                                    {keychainStatus === 'denied' && (
-                                                        <p className="rounded-lg border es-onboarding-status-danger p-2 text-[10px] leading-snug">
-                                                            Secure storage could not be verified. Retry the check to continue setup.
-                                                        </p>
-                                                    )}
-                                                </div>
-                                            )}
+                                                        {screenStatus === 'denied' && screenAccessRequested ? (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => ipcRenderer.invoke('screen:open-settings')}
+                                                                className="es-ob-button es-ob-button-secondary es-ob-button-sm"
+                                                            >
+                                                                Open System Settings
+                                                            </button>
+                                                        ) : null}
+                                                    </>
+                                                ) : null}
+                                            </PermissionRow>
                                         </div>
 
-                                        {/* 5. Meeting Detection (Optional) */}
-                                        <div 
-                                            onClick={() => {
-                                                if (micStatus === 'granted' && accessibilityStatus === 'granted' && screenStatus === 'granted' && keychainStatus === 'primed') {
-                                                    setActiveSubStep('meetings');
-                                                }
-                                            }}
-                                            className={`p-4 rounded-xl border transition-all ${
-                                                (micStatus !== 'granted' || accessibilityStatus !== 'granted' || screenStatus !== 'granted' || keychainStatus !== 'primed') ? 'opacity-40 pointer-events-none' : 'cursor-pointer'
-                                            } ${
-                                                activeSubStep === 'meetings' 
-                                                    ? 'border-emerald-500 bg-emerald-500/5 shadow-sm' 
-                                                    : 'es-global-outline'
-                                            }`}
-                                        >
-                                            <div className="flex items-center justify-between">
-                                                <div className="flex items-center gap-3">
-                                                    <div className={`h-8 w-8 rounded-full flex items-center justify-center shrink-0 ${
-                                                        meetingsStatus === 'granted' && enableMeetings ? 'es-onboarding-status-success' : 'es-onboarding-status-neutral'
-                                                    }`}>
-                                                        {meetingsStatus === 'granted' && enableMeetings ? <Check size={14} strokeWidth={3} /> : <Monitor size={14} />}
-                                                    </div>
-                                                    <div>
-                                                        <div className="text-xs font-bold es-general-text">5. Meeting Detection</div>
-                                                        <div className="text-[10px] es-general-secondary-text">Prompts to record Google Meet, Teams, Zoom</div>
-                                                    </div>
-                                                </div>
-                                                {enableMeetings && meetingsStatus === 'granted' ? (
-                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-success font-bold uppercase">Enabled</span>
+                                        {/* The Keychain check runs on its own and passes silently; it only shows if it fails. */}
+                                        {permissionsBeforeKeychainReady && keychainStatus === 'denied' ? (
+                                            <div className="mt-4 es-ob-card px-4 py-3" role="alert">
+                                                <p className="text-xs es-ob-danger-text leading-relaxed">
+                                                    Escribolt couldn't confirm it can store your sign-in and API keys securely in the Keychain.
+                                                </p>
+                                                <button
+                                                    type="button"
+                                                    disabled={keychainLoading}
+                                                    onClick={() => void primeKeychain()}
+                                                    className="es-ob-button es-ob-button-secondary es-ob-button-sm mt-2"
+                                                >
+                                                    {keychainLoading ? 'Checking…' : 'Retry security check'}
+                                                </button>
+                                            </div>
+                                        ) : null}
+                                    </>
+                                ) : (
+                                    <>
+                                        <h1 className="es-ob-title">Choose where Escribolt runs</h1>
+                                        <p className="es-ob-lead mt-3">
+                                            Speech and AI can run on this Mac with your own keys, or in Escribolt Cloud. You can switch later in Settings.
+                                        </p>
+
+                                        <div className="mt-8 space-y-3" role="radiogroup" aria-label="Where Escribolt runs">
+                                            <AccountOption
+                                                icon={Cloud}
+                                                title="Use Escribolt Cloud"
+                                                badge="Free starter credits"
+                                                description="Faster transcription, AI summaries and questions, and sync across devices. No card needed; upgrade when you choose."
+                                                checked={accountChoice === 'login'}
+                                                onSelect={() => setAccountChoice('login')}
+                                            />
+                                            <AccountOption
+                                                icon={HardDrive}
+                                                title="Keep it on this Mac"
+                                                badge="Local and BYOK"
+                                                description="Everything is stored on your Mac. Dictation runs offline; AI uses your own API keys."
+                                                checked={accountChoice === 'local'}
+                                                onSelect={() => setAccountChoice('local')}
+                                            />
+                                        </div>
+
+                                        {accountChoice === 'login' ? (
+                                            <div className="mt-4" aria-live="polite">
+                                                {localAuthState.isLoggedIn ? (
+                                                    <span className="es-ob-chip es-ob-chip-success">
+                                                        <CheckCircle2 size={13} /> Signed in
+                                                    </span>
                                                 ) : (
-                                                    <span className="rounded-full px-2 py-0.5 text-[10px] es-onboarding-status-neutral font-bold uppercase">Optional</span>
+                                                    <p className="text-xs es-ob-muted leading-relaxed">
+                                                        Sign in opens your browser. You never type a password into the app.
+                                                    </p>
                                                 )}
                                             </div>
-
-                                            {activeSubStep === 'meetings' && (
-                                                <div className="mt-3 pt-3 border-t es-global-separator space-y-2.5">
-                                                    <p className="text-[11px] es-general-secondary-text leading-snug">
-                                                        Automatically scans browser tabs to offer meeting records. Requires Automation permission.
-                                                    </p>
-                                                    <div className="flex items-center justify-between py-1 es-onboarding-muted-surface px-2 rounded-lg border es-global-outline">
-                                                        <span className="text-xs font-semibold es-general-text">Enable feature</span>
-                                                        <input
-                                                            type="checkbox"
-                                                            className="h-4 w-4 cursor-pointer accent-emerald-500"
-                                                            checked={enableMeetings}
-                                                            onClick={(e) => e.stopPropagation()}
-                                                            disabled={meetingsLoading}
-                                                            onChange={(e) => {
-                                                                const checked = e.target.checked;
-                                                                setEnableMeetings(checked);
-                                                                if (checked) {
-                                                                    if (meetingsStatus !== 'granted') {
-                                                                        void requestMeetingsAccess();
-                                                                    } else {
-                                                                        void updateSettings({
-                                                                            meetingPromptEnabled: true,
-                                                                            meetingPromptConsentGranted: true,
-                                                                        });
-                                                                    }
-                                                                } else {
-                                                                    void updateSettings({
-                                                                        meetingPromptEnabled: false,
-                                                                        meetingPromptConsentGranted: false,
-                                                                    });
-                                                                }
-                                                            }}
-                                                        />
-                                                    </div>
-                                                </div>
-                                            )}
-                                        </div>
-
-                                    </div>
-                                </div>
-
-                                <div className="flex justify-end pt-6 border-t es-global-separator">
-                                    <button
-                                        type="button"
-                                        disabled={micStatus !== 'granted' || accessibilityStatus !== 'granted' || screenStatus !== 'granted' || keychainStatus !== 'primed'}
-                                        onClick={() => setStep('account')}
-                                        className="px-5 py-2 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 shadow ml-auto"
-                                    >
-                                        Continue <ChevronRight size={14} />
-                                    </button>
-                                </div>
+                                        ) : null}
+                                    </>
+                                )}
                             </div>
-                        )}
-                    </div>
 
-                    {/* Right Panel: Adaptive Graphic Illustration */}
-                    <div className="flex-1 es-onboarding-illustration-panel flex items-center justify-center p-8 relative overflow-hidden select-none">
-                        <div className="absolute inset-0 es-onboarding-illustration-scrim pointer-events-none" />
-                        
-                        <div className="z-10 flex flex-col items-center">
-                            {renderActiveIllustration()}
+                            {/* Footer: the step's actions */}
+                            <div className="mt-10">
+                                {step === 'permissions' ? (
+                                    <StepActions
+                                        onBack={() => setStep('welcome')}
+                                        primary={(
+                                            <button
+                                                type="button"
+                                                disabled={!requiredPermissionsReady}
+                                                onClick={() => setStep('account')}
+                                                className="es-ob-button es-ob-button-primary"
+                                            >
+                                                Continue <ChevronRight size={15} />
+                                            </button>
+                                        )}
+                                    />
+                                ) : step === 'account' ? (
+                                    <StepActions
+                                        onBack={() => setStep('permissions')}
+                                        primary={(
+                                            <button
+                                                type="button"
+                                                disabled={isSubmitting || !accountChoice}
+                                                onClick={() => {
+                                                    if (accountChoice === 'login' && !localAuthState.isLoggedIn) {
+                                                        openBrowserAuth();
+                                                        return;
+                                                    }
+                                                    void saveSetupAndStartTutorial();
+                                                }}
+                                                className="es-ob-button es-ob-button-primary"
+                                            >
+                                                {isSubmitting
+                                                    ? 'Saving…'
+                                                    : accountChoice === 'login' && !localAuthState.isLoggedIn
+                                                        ? 'Sign in'
+                                                        : 'Continue'} <ChevronRight size={15} />
+                                            </button>
+                                        )}
+                                    />
+                                ) : null}
+                            </div>
                         </div>
                     </div>
+
+                    {/* Right: an illustration of what this step enables */}
+                    <SceneFrame
+                        tone={scene.tone}
+                        label={scene.label}
+                        sceneKey={sceneKey}
+                        className="hidden md:flex w-[46%] max-w-[640px] shrink-0 p-8 border-l es-global-separator"
+                    >
+                        {scene.node}
+                    </SceneFrame>
                 </div>
             )}
+
+            {/* The speech model downloads in the background from the first open; its progress floats in the corner. */}
+            <ModelStatusPanel
+                status={localSttStatus}
+                retrying={isLocalSttRefreshing}
+                onRetry={() => void refreshLocalSttStatus(true)}
+            />
         </div>
     );
 }
 
-interface StepIndicatorProps {
-    label: string;
-    active: boolean;
-    completed: boolean;
-}
+const ONBOARDING_STEPS: Array<{ id: OnboardingStep; label: string }> = [
+    { id: 'welcome', label: 'Welcome' },
+    { id: 'permissions', label: 'Permissions' },
+    { id: 'account', label: 'Account' },
+    { id: 'tutorial', label: 'Try it' },
+];
 
-interface PermissionIllustrationImageProps {
-    src: string;
-    alt: string;
-    fallback: React.ReactNode;
-}
-
-function PermissionIllustrationImage({ src, alt, fallback }: PermissionIllustrationImageProps) {
-    const [failed, setFailed] = useState(false);
-
-    useEffect(() => {
-        setFailed(false);
-    }, [src]);
-
-    if (failed) {
-        return <>{fallback}</>;
-    }
-
+function WelcomeContent({ onStart }: { onStart: () => void }) {
+    const items = [
+        { icon: Mic, title: 'Allow access', text: 'Microphone, shortcuts, and system audio.' },
+        { icon: Cloud, title: 'Choose where it runs', text: 'On this Mac or in Escribolt Cloud.' },
+        { icon: Sparkles, title: 'Try it', text: 'Dictate, record, and take a note in three short tasks.' },
+    ];
     return (
-        <img
-            src={src}
-            alt={alt}
-            draggable={false}
-            onError={() => setFailed(true)}
-            className="max-h-[420px] w-full max-w-[440px] object-contain drop-shadow-2xl transition-transform duration-300 ease-out"
-        />
-    );
-}
+        <>
+            <h1 className="es-ob-title">Welcome to Escribolt</h1>
+            <p className="es-ob-lead mt-3">
+                Hold a key, speak, and Escribolt writes it into any app. It also records meetings and keeps quick notes, all from your Mac.
+            </p>
 
-function StepIndicator({ label, active, completed }: StepIndicatorProps) {
-    return (
-        <div className="flex items-center gap-2">
-            <div className={`h-5 w-5 rounded-full flex items-center justify-center text-[9px] font-bold transition-all border ${
-                active 
-                    ? 'bg-emerald-500 text-white border-emerald-500 shadow-md' 
-                    : (completed ? 'es-onboarding-status-success' : 'es-onboarding-status-neutral')
-            }`}>
-                {completed ? <Check size={8} strokeWidth={4} /> : null}
-                {!completed && active ? <div className="h-1.5 w-1.5 rounded-full bg-white" /> : null}
+            <div className="mt-8">
+                <div className="es-ob-kicker">Setup takes about three minutes</div>
+                <ol className="mt-3">
+                    {items.map((item, index) => (
+                        <li key={item.title} className="es-ob-row flex items-start gap-3 py-3.5">
+                            <div className="es-ob-status-dot" aria-hidden="true">
+                                <span className="text-xs font-semibold">{index + 1}</span>
+                            </div>
+                            <div className="min-w-0">
+                                <div className="text-sm font-semibold es-ob-text">{item.title}</div>
+                                <div className="mt-0.5 text-xs leading-relaxed es-ob-muted">{item.text}</div>
+                            </div>
+                        </li>
+                    ))}
+                </ol>
             </div>
-            <span className={`text-[10px] md:text-xs font-bold transition-colors ${active ? 'es-general-text' : (completed ? 'es-onboarding-success-text' : 'es-general-secondary-text')}`}>
-                {label}
-            </span>
+
+            <div className="mt-8 flex items-center gap-4">
+                <button type="button" onClick={onStart} className="es-ob-button es-ob-button-primary">
+                    Get started <ChevronRight size={15} />
+                </button>
+                <a
+                    href="https://docs.escribolt.com"
+                    rel="noreferrer"
+                    onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        void openExternal('https://docs.escribolt.com/');
+                    }}
+                    className="es-ob-focus text-sm es-ob-muted underline underline-offset-2 hover:opacity-80"
+                >
+                    Learn more about Escribolt
+                </a>
+            </div>
+        </>
+    );
+}
+
+function StepActions({ onBack, primary }: { onBack: () => void; primary: React.ReactNode }) {
+    return (
+        <div className="flex items-center justify-between border-t es-global-separator pt-5">
+            <button type="button" onClick={onBack} className="es-ob-button es-ob-button-ghost">
+                <ArrowLeft size={15} /> Back
+            </button>
+            {primary}
         </div>
     );
 }
 
-/* --- Inline SVGs definitions --- */
+type PermissionRowState = 'done' | 'current' | 'locked';
 
-function KeychainSVG({ status }: { status: string }) {
-    const isPrimed = status === 'primed';
+interface PermissionRowProps {
+    icon: LucideIcon;
+    title: string;
+    description: string;
+    state: PermissionRowState;
+    /** The row whose illustration is showing. */
+    selected: boolean;
+    onSelect: () => void;
+    /** Actions and guidance, shown while the permission is still needed. */
+    children?: React.ReactNode;
+}
+
+function PermissionRow({ icon: IconComponent, title, description, state, selected, onSelect, children }: PermissionRowProps) {
+    const locked = state === 'locked';
+    const chip = state === 'done'
+        ? <span className="es-ob-chip es-ob-chip-success"><Check size={12} strokeWidth={3} /> Allowed</span>
+        : state === 'locked'
+            ? <span className="es-ob-chip es-ob-chip-neutral">Up next</span>
+            : <span className="es-ob-chip es-ob-chip-warning">Required</span>;
+    const showDetails = state === 'current' && React.Children.toArray(children).some(Boolean);
+
     return (
-        <svg viewBox="0 0 400 400" className="w-64 h-64 md:w-80 md:h-80" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="200" cy="200" r="140" fill={isPrimed ? "#10B981" : "#8B5CF6"} opacity="0.04" />
-            <circle cx="200" cy="200" r="100" fill={isPrimed ? "#10B981" : "#8B5CF6"} opacity="0.08" />
-            
-            <g transform="translate(150, 100)">
-                <rect x="10" y="50" width="80" height="70" rx="10" fill={isPrimed ? "#10B981" : "#8B5CF6"} opacity="0.15" stroke={isPrimed ? "#10B981" : "#8B5CF6"} strokeWidth="3" />
-                <circle cx="50" cy="30" r="28" fill="none" stroke={isPrimed ? "#10B981" : "#8B5CF6"} strokeWidth="4" />
-                <circle cx="50" cy="30" r="10" fill={isPrimed ? "#10B981" : "#8B5CF6"} opacity="0.3" />
-                <rect x="35" y="80" width="30" height="20" rx="3" fill={isPrimed ? "#10B981" : "#8B5CF6"} opacity="0.4" />
-            </g>
-            
-            {isPrimed && (
-                <g transform="translate(185, 270)">
-                    <circle cx="15" cy="15" r="18" fill="#10B981" />
-                    <path d="M9 15 L 13 19 L 21 11" stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-                </g>
-            )}
-            
-            {!isPrimed && (
-                <g transform="translate(185, 270)">
-                    <circle cx="15" cy="15" r="18" fill="#8B5CF6" />
-                    <path d="M15 9 L15 21" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
-                    <path d="M9 15 L21 15" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
-                </g>
-            )}
-        </svg>
+        <div className={`es-ob-row py-4 transition-opacity ${locked ? 'opacity-45' : ''}`}>
+            <div className="flex items-center gap-3">
+                <button
+                    type="button"
+                    disabled={locked}
+                    onClick={onSelect}
+                    aria-pressed={selected}
+                    className="es-ob-focus flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left disabled:cursor-default"
+                >
+                    <span className="es-ob-status-dot" data-state={state === 'done' ? 'done' : selected && !locked ? 'current' : undefined} aria-hidden="true">
+                        {state === 'done' ? <Check size={15} strokeWidth={3} /> : <IconComponent size={15} />}
+                    </span>
+                    <span className="min-w-0">
+                        <span className="block text-sm font-semibold es-ob-text">{title}</span>
+                        <span className="mt-0.5 block text-xs leading-relaxed es-ob-muted">{description}</span>
+                    </span>
+                </button>
+                <div className="shrink-0">{chip}</div>
+            </div>
+            {showDetails ? (
+                <div className="mt-3 ml-11 flex flex-wrap items-center gap-2">{children}</div>
+            ) : null}
+        </div>
     );
 }
 
-function MicrophoneSVG({ status }: { status: string }) {
-    const isGranted = status === 'granted';
+function PermissionNote({ children, tone = 'neutral' }: { children: React.ReactNode; tone?: 'neutral' | 'danger' }) {
     return (
-        <svg viewBox="0 0 400 400" className="w-64 h-64 md:w-80 md:h-80" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="200" cy="200" r="140" fill={isGranted ? "#10B981" : "#8B5CF6"} opacity="0.04" />
-            <circle cx="200" cy="200" r="100" fill={isGranted ? "#10B981" : "#8B5CF6"} opacity="0.08" />
-            
-            <g transform="translate(165, 120)" stroke={isGranted ? "#10B981" : "#8B5CF6"} strokeWidth="7" strokeLinecap="round" strokeLinejoin="round" className="animate-float">
-                <rect x="18" y="0" width="34" height="65" rx="17" fill={isGranted ? "rgba(16, 185, 129, 0.15)" : "rgba(139, 92, 246, 0.08)"} strokeWidth="5" />
-                <line x1="26" y1="18" x2="44" y2="18" strokeWidth="2" opacity="0.4" />
-                <line x1="26" y1="32" x2="44" y2="32" strokeWidth="2" opacity="0.4" />
-                <line x1="26" y1="46" x2="44" y2="46" strokeWidth="2" opacity="0.4" />
-                
-                <path d="M5 40 C 5 65, 65 65, 65 40" strokeWidth="5" />
-                <line x1="35" y1="70" x2="35" y2="105" strokeWidth="7" />
-                <line x1="15" y1="105" x2="55" y2="105" strokeWidth="7" />
-            </g>
-            
-            {isGranted ? (
-                <g stroke="#10B981" strokeWidth="4" strokeLinecap="round" opacity="0.7">
-                    <path d="M120 180 A 80 80 0 0 0 120 220" />
-                    <path d="M100 160 A 110 110 0 0 0 100 240" strokeWidth="2.5" opacity="0.4" />
-                    <path d="M280 180 A 80 80 0 0 1 280 220" />
-                    <path d="M300 160 A 110 110 0 0 1 300 240" strokeWidth="2.5" opacity="0.4" />
-                </g>
-            ) : (
-                <g stroke="#8B5CF6" strokeWidth="3" strokeLinecap="round" opacity="0.5">
-                    <path d="M135 190 A 60 60 0 0 0 135 210" />
-                    <path d="M265 190 A 60 60 0 0 1 265 210" />
-                </g>
-            )}
-            
-            <g transform="translate(185, 270)">
-                <circle cx="15" cy="15" r="18" fill={isGranted ? "#10B981" : "#EF4444"} />
-                {isGranted ? (
-                    <path d="M9 15 L 13 19 L 21 11" stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-                ) : (
-                    <path d="M10 10 L 20 20 M 20 10 L 10 20" stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-                )}
-            </g>
-        </svg>
+        <p className={`w-full text-xs leading-relaxed ${tone === 'danger' ? 'es-ob-danger-text' : 'es-ob-muted'}`}>
+            {children}
+        </p>
     );
 }
 
-function ShortcutsSVG({ status }: { status: string }) {
-    const isGranted = status === 'granted';
-    return (
-        <svg viewBox="0 0 400 400" className="w-64 h-64 md:w-80 md:h-80" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="200" cy="200" r="140" fill={isGranted ? "#10B981" : "#8B5CF6"} opacity="0.04" />
-            
-            <g transform="translate(80, 150)">
-                <rect width="240" height="110" rx="10" fill="#262629" stroke="#4B4B50" strokeWidth="3.5" />
-                
-                <rect x="70" y="80" width="100" height="18" rx="3.5" fill="#151516" />
-                
-                <rect x="15" y="80" width="22" height="18" rx="3.5" fill={isGranted ? "#10B981" : "#A855F7"} stroke={isGranted ? "#10B981" : "#C084FC"} strokeWidth="1" className={isGranted ? "" : "animate-pulse-glow"} />
-                <circle cx="26" cy="89" r="4.5" stroke="white" strokeWidth="0.8" />
-                <line x1="26" y1="84.5" x2="26" y2="93.5" stroke="white" strokeWidth="0.8" />
-                <line x1="21.5" y1="89" x2="30.5" y2="89" stroke="white" strokeWidth="0.8" />
-                
-                <rect x="42" y="80" width="22" height="18" rx="3.5" fill="#151516" />
-                <rect x="176" y="80" width="22" height="18" rx="3.5" fill="#151516" />
-                <rect x="203" y="80" width="22" height="18" rx="3.5" fill="#151516" />
-                
-                <g fill="#151516">
-                    <rect x="15" y="15" width="20" height="14" rx="2.5" />
-                    <rect x="40" y="15" width="20" height="14" rx="2.5" />
-                    <rect x="65" y="15" width="20" height="14" rx="2.5" />
-                    <rect x="90" y="15" width="20" height="14" rx="2.5" />
-                    <rect x="115" y="15" width="20" height="14" rx="2.5" />
-                    <rect x="140" y="15" width="20" height="14" rx="2.5" />
-                    <rect x="165" y="15" width="20" height="14" rx="2.5" />
-                    <rect x="190" y="15" width="35" height="14" rx="2.5" fill="#3E3E42" />
-                    
-                    <rect x="15" y="36" width="30" height="14" rx="2.5" fill="#3E3E42" />
-                    <rect x="50" y="36" width="20" height="14" rx="2.5" />
-                    <rect x="75" y="36" width="20" height="14" rx="2.5" />
-                    <rect x="100" y="36" width="20" height="14" rx="2.5" />
-                    <rect x="125" y="36" width="20" height="14" rx="2.5" />
-                    <rect x="150" y="36" width="20" height="14" rx="2.5" />
-                    <rect x="175" y="36" width="50" height="14" rx="2.5" fill="#3E3E42" />
-                    
-                    <rect x="15" y="58" width="36" height="14" rx="2.5" fill="#3E3E42" />
-                    <rect x="56" y="58" width="20" height="14" rx="2.5" />
-                    <rect x="81" y="58" width="20" height="14" rx="2.5" />
-                    <rect x="106" y="58" width="20" height="14" rx="2.5" />
-                    <rect x="131" y="58" width="20" height="14" rx="2.5" />
-                    <rect x="156" y="58" width="20" height="14" rx="2.5" />
-                    <rect x="181" y="58" width="44" height="14" rx="2.5" fill="#3E3E42" />
-                </g>
-            </g>
-            
-            <g transform="translate(170, 50)" className="animate-float">
-                <rect width="60" height="75" rx="8" fill="white" stroke={isGranted ? "#10B981" : "#8B5CF6"} strokeWidth="2.5" className="shadow-lg" />
-                <line x1="12" y1="18" x2="48" y2="18" stroke={isGranted ? "#10B981" : "#8B5CF6"} strokeWidth="2.5" strokeLinecap="round" />
-                <line x1="12" y1="30" x2="40" y2="30" stroke="#8E8E93" strokeWidth="2.5" strokeLinecap="round" />
-                <line x1="12" y1="42" x2="44" y2="42" stroke="#8E8E93" strokeWidth="2.5" strokeLinecap="round" />
-                <line x1="12" y1="54" x2="30" y2="54" stroke="#8E8E93" strokeWidth="2.5" strokeLinecap="round" />
-                <rect x="22" y="-3" width="16" height="6" rx="1.5" fill="#8E8E93" />
-            </g>
-            
-            <path d="M225 110 L 225 132 M 225 132 L 221 127 M 225 132 L 229 127" stroke={isGranted ? "#10B981" : "#8B5CF6"} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-    );
+interface AccountOptionProps {
+    icon: LucideIcon;
+    title: string;
+    badge: string;
+    description: string;
+    checked: boolean;
+    onSelect: () => void;
 }
 
-function MeetingsSVG({ enabled }: { enabled: boolean }) {
+function AccountOption({ icon: IconComponent, title, badge, description, checked, onSelect }: AccountOptionProps) {
     return (
-        <svg viewBox="0 0 400 400" className="w-64 h-64 md:w-80 md:h-80" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="200" cy="200" r="140" fill={enabled ? "#10B981" : "#8B5CF6"} opacity="0.04" />
-            
-            <g transform="translate(60, 110)">
-                <rect width="280" height="180" rx="8" fill="#1C1C1E" stroke="#3A3A3C" strokeWidth="3" className="shadow-2xl" />
-                <path d="M0 8 C0 3.58 3.58 0 8 0 L 272 0 C 276.42 0 280 3.58 280 8 L 280 25 L 0 25 Z" fill="#2C2C2E" />
-                <circle cx="12" cy="12" r="3" fill="#FF5F56" />
-                <circle cx="22" cy="12" r="3" fill="#FFBD2E" />
-                <circle cx="32" cy="12" r="3" fill="#27C93F" />
-                <rect x="60" y="5" width="160" height="14" rx="7" fill="#1C1C1E" />
-                <circle cx="68" cy="12" r="2.5" fill="#10B981" />
-                
-                <rect x="15" y="40" width="115" height="70" rx="4" fill="#2C2C2E" />
-                <circle cx="72" cy="70" r="12" fill="#48484A" />
-                <path d="M 57 95 C 57 85, 87 85, 87 95" fill="#48484A" />
-                
-                <rect x="150" y="40" width="115" height="70" rx="4" fill="#2C2C2E" />
-                <circle cx="207" cy="70" r="12" fill="#48484A" />
-                <path d="M 192 95 C 192 85, 222 85, 222 95" fill="#48484A" />
-                
-                {enabled && (
-                    <g transform="translate(35, 95)" className="animate-float">
-                        <rect width="210" height="65" rx="6" fill="#10B981" className="shadow-xl" />
-                        <text x="15" y="25" fill="white" fontSize="10" fontWeight="bold" fontFamily="-apple-system, sans-serif">Google Meet Detected</text>
-                        <text x="15" y="42" fill="rgba(255, 255, 255, 0.8)" fontSize="8.5" fontFamily="-apple-system, sans-serif">Click to record and summarize meeting...</text>
-                        <circle cx="190" cy="32" r="9" fill="rgba(255, 255, 255, 0.2)" />
-                        <path d="M 187 32 L 193 32" stroke="white" strokeWidth="1.2" />
-                    </g>
-                )}
-            </g>
-        </svg>
-    );
-}
-
-function SystemAudioSVG({ status }: { status: string }) {
-    const isGranted = status === 'granted';
-    return (
-        <svg viewBox="0 0 400 400" className="w-64 h-64 md:w-80 md:h-80" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="200" cy="200" r="140" fill={isGranted ? "#10B981" : "#8B5CF6"} opacity="0.04" />
-            <circle cx="200" cy="200" r="100" fill={isGranted ? "#10B981" : "#8B5CF6"} opacity="0.08" />
-            
-            <g transform="translate(155, 130)" className="animate-float">
-                <path d="M45 0 L45 140" stroke={isGranted ? "#10B981" : "#8B5CF6"} strokeWidth="4" strokeLinecap="round" />
-                <path d="M25 30 L25 110" stroke={isGranted ? "#10B981" : "#8B5CF6"} strokeWidth="4" strokeLinecap="round" opacity="0.7" />
-                <path d="M5 50 L5 90" stroke={isGranted ? "#10B981" : "#8B5CF6"} strokeWidth="4" strokeLinecap="round" opacity="0.5" />
-                <path d="M65 30 L65 110" stroke={isGranted ? "#10B981" : "#8B5CF6"} strokeWidth="4" strokeLinecap="round" opacity="0.7" />
-                <path d="M85 50 L85 90" stroke={isGranted ? "#10B981" : "#8B5CF6"} strokeWidth="4" strokeLinecap="round" opacity="0.5" />
-            </g>
-            
-            <g transform="translate(160, 280)">
-                <rect width="80" height="50" rx="8" fill={isGranted ? "#10B981" : "#8B5CF6"} opacity="0.15" stroke={isGranted ? "#10B981" : "#8B5CF6"} strokeWidth="2" />
-                <circle cx="25" cy="25" r="8" fill={isGranted ? "#10B981" : "#8B5CF6"} />
-                <circle cx="55" cy="25" r="8" fill={isGranted ? "#10B981" : "#8B5CF6"} />
-                <path d="M20 40 L60 40" stroke={isGranted ? "#10B981" : "#8B5CF6"} strokeWidth="2" strokeLinecap="round" />
-            </g>
-            
-            <g transform="translate(185, 340)">
-                <circle cx="15" cy="15" r="18" fill={isGranted ? "#10B981" : "#EF4444"} />
-                {isGranted ? (
-                    <path d="M9 15 L 13 19 L 21 11" stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-                ) : (
-                    <path d="M10 10 L 20 20 M 20 10 L 10 20" stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-                )}
-            </g>
-        </svg>
+        <button
+            type="button"
+            role="radio"
+            aria-checked={checked}
+            onClick={onSelect}
+            className="es-ob-option es-ob-focus flex w-full items-start gap-3.5 p-4 text-left"
+        >
+            <span className="es-ob-status-dot" data-state={checked ? 'done' : undefined} aria-hidden="true">
+                <IconComponent size={15} />
+            </span>
+            <span className="min-w-0 flex-1">
+                <span className="flex items-center justify-between gap-3">
+                    <span className="text-sm font-semibold es-ob-text">{title}</span>
+                    <span className="es-ob-chip es-ob-chip-neutral">{badge}</span>
+                </span>
+                <span className="mt-1 block text-xs leading-relaxed es-ob-muted">{description}</span>
+            </span>
+        </button>
     );
 }

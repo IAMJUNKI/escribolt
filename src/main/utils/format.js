@@ -46,7 +46,7 @@ function parseProBrandedLlmModels(rawValue, defaultAlias = '') {
     fallback.unshift({
       id: normalizedDefaultAlias,
       label: formatModelAliasLabel(normalizedDefaultAlias),
-      helperText: 'Managed alias',
+      helperText: '',
       contextWindowTokens: null,
     });
   }
@@ -79,7 +79,7 @@ function parseProBrandedLlmModels(rawValue, defaultAlias = '') {
         return {
           id,
           label,
-          helperText: helperText || 'Managed alias',
+          helperText: helperText,
           contextWindowTokens,
         };
       })

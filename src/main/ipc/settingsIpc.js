@@ -1,3 +1,7 @@
+const {
+  deriveDictionaryVocabulary,
+  normalizeSpeechDictionary,
+} = require('../voice/speechDictionary');
 const { PRO_LLM_PROVIDER_ID } = require('../app/config');
 const { buildLoginUrl } = require('../app/protocol');
 const {
@@ -11,8 +15,10 @@ const {
   SHORTCUT_DEFAULTS,
   buildProcessingModePatch,
   normalizePinnedSidebarItems,
-  normalizeProLlmModelAlias,
+  applyAiEngineModeSelection,
   normalizeRecordingSummaryLanguageCode,
+  normalizeRecordingSummaryInstructions,
+  normalizeRecordingSummaryStyle,
   normalizeShortcutSettings,
   resolveEffectiveTheme,
 } = require('../data/settingsStore');
@@ -20,7 +26,9 @@ const {
   normalizeLegacyFluxLanguageHints,
   normalizeLocalSttLanguageMode,
   normalizeNova3LanguageCode,
+  normalizeMeetingLanguageMode,
   normalizeSttKeyterms,
+  normalizeSttLanguageHints,
   normalizeSttStreamingProfile,
 } = require('../voice/sttConfig');
 
@@ -52,7 +60,8 @@ async function setProcessingModeFeature({
     };
   }
 
-  if (location === 'cloud') {
+  // With your own keys, Cloud is saved even before this workflow's key is added; it runs on this Mac until then.
+  if (location === 'cloud' && settings.mode !== 'byok') {
     if (!hasCloudProcessingCredential(feature)) {
       shell.openExternal(buildLoginUrl(getDeviceIdHash()));
       warmLocalSttRuntimeIfNeeded('processing-mode-auth-required');
@@ -136,13 +145,8 @@ function updateUiSettings({
       };
     } else {
       settings.mode = patch.mode;
-      if (settings.mode === 'pro') {
-        settings.aiEngine.sttProvider = 'deepgram';
-        settings.aiEngine.llmProvider = PRO_LLM_PROVIDER_ID;
-        settings.aiEngine.summaryProvider = PRO_LLM_PROVIDER_ID;
-        settings.aiEngine.llmModel = normalizeProLlmModelAlias(settings.aiEngine.llmModel);
-        settings.aiEngine.summaryModel = normalizeProLlmModelAlias(settings.aiEngine.summaryModel);
-      }
+      // Remembers the own-key models when entering PRO and restores them when leaving it.
+      settings.aiEngine = applyAiEngineModeSelection(settings.aiEngine, settings.mode);
     }
   }
   if (Object.prototype.hasOwnProperty.call(patch, 'theme') && themes.some((theme) => theme.id === patch.theme)) {
@@ -173,6 +177,9 @@ function updateUiSettings({
       applyMeetingPromptWatcherState();
     }
   }
+  if (Object.prototype.hasOwnProperty.call(patch, 'recordingConsentGranted')) {
+    settings.recordingConsentGranted = !!patch.recordingConsentGranted;
+  }
   if (Object.prototype.hasOwnProperty.call(patch, 'stickyNoteDefaultPlacement')
     && stickyNoteDefaultPlacementSet.has(patch.stickyNoteDefaultPlacement)) {
     settings.stickyNoteDefaultPlacement = patch.stickyNoteDefaultPlacement;
@@ -199,8 +206,21 @@ function updateUiSettings({
   if (Object.prototype.hasOwnProperty.call(patch, 'recordingCaptureMode') && ['system-only', 'all-audio'].includes(patch.recordingCaptureMode)) {
     settings.recordingCaptureMode = patch.recordingCaptureMode;
   }
+  if (Object.prototype.hasOwnProperty.call(patch, 'meetingLiveTranscript')) {
+    settings.meetingLiveTranscript = patch.meetingLiveTranscript === true;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'meetingSpeakerLabels')
+    && ['me-them', 'speakers'].includes(patch.meetingSpeakerLabels)) {
+    settings.meetingSpeakerLabels = patch.meetingSpeakerLabels;
+  }
   if (Object.prototype.hasOwnProperty.call(patch, 'recordingSummaryLanguage')) {
     settings.recordingSummaryLanguage = normalizeRecordingSummaryLanguageCode(patch.recordingSummaryLanguage);
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'recordingSummaryStyle')) {
+    settings.recordingSummaryStyle = normalizeRecordingSummaryStyle(patch.recordingSummaryStyle);
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'recordingSummaryInstructions')) {
+    settings.recordingSummaryInstructions = normalizeRecordingSummaryInstructions(patch.recordingSummaryInstructions);
   }
   if (patch.processingModes && typeof patch.processingModes === 'object') {
     const nextProcessingModes = buildProcessingModePatch(
@@ -362,6 +382,30 @@ function updateUiSettings({
     }
     if (Object.prototype.hasOwnProperty.call(patch.aiEngine, 'sttFluxLanguageHints')) {
       nextAiEngine.sttFluxLanguageHints = normalizeLegacyFluxLanguageHints(patch.aiEngine.sttFluxLanguageHints);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch.aiEngine, 'sttLanguageHints')) {
+      nextAiEngine.sttLanguageHints = normalizeSttLanguageHints(patch.aiEngine.sttLanguageHints);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch.aiEngine, 'sttDictionary')) {
+      nextAiEngine.sttDictionary = normalizeSpeechDictionary(patch.aiEngine.sttDictionary);
+      nextAiEngine.sttKeyterms = deriveDictionaryVocabulary(nextAiEngine.sttDictionary);
+      nextAiEngine.sttFluxKeyterms = [];
+    } else if (Object.prototype.hasOwnProperty.call(patch.aiEngine, 'sttKeyterms')) {
+      // Legacy callers send a plain word list: keep replacements and the
+      // dates of words that are still present.
+      const existingEntries = normalizeSpeechDictionary(nextAiEngine.sttDictionary);
+      const existingWords = new Map(existingEntries
+        .filter((entry) => !entry.heardAs)
+        .map((entry) => [entry.term.toLowerCase(), entry]));
+      const now = Date.now();
+      nextAiEngine.sttDictionary = normalizeSpeechDictionary([
+        ...nextAiEngine.sttKeyterms.map((term) => existingWords.get(term.toLowerCase()) || { term, addedAt: now }),
+        ...existingEntries.filter((entry) => entry.heardAs),
+      ]);
+      nextAiEngine.sttKeyterms = deriveDictionaryVocabulary(nextAiEngine.sttDictionary);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch.aiEngine, 'meetingLanguageMode')) {
+      nextAiEngine.meetingLanguageMode = normalizeMeetingLanguageMode(patch.aiEngine.meetingLanguageMode);
     }
     if (settings.mode === 'pro') {
       nextAiEngine.sttProvider = 'deepgram';

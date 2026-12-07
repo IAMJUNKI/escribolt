@@ -19,6 +19,8 @@ const {
 } = require('../data/settingsStore');
 const { isCustomProviderId } = require('../../../public/llm/providerRegistry');
 
+const LIMITED_PRO_MODEL_ALIAS = 'hercules';
+
 function isSummaryIntent(intent = 'ask') {
   return intent === 'summary' || intent === 'memory_summary';
 }
@@ -52,6 +54,7 @@ function resolveProLlmModelAlias({ aiEngine = {}, intent = 'ask' } = {}) {
   return normalizeProLlmModelAlias(preferredModelAlias);
 }
 
+/** Where a workflow runs is only its Cloud / On this Mac choice; device-only storage does not affect it. */
 function getProcessingLocation({ feature = '', processingModes = PROCESSING_MODE_DEFAULTS } = {}) {
   const normalized = normalizeProcessingModes(processingModes, 'local');
   return normalized[feature] === 'cloud' ? 'cloud' : 'local';
@@ -77,17 +80,21 @@ function getEffectiveProcessingMode({
   processingModes = PROCESSING_MODE_DEFAULTS,
   aiEngine = {},
   mode = 'local',
+  syncSettings = {},
 } = {}) {
-  const location = getProcessingLocation({ feature, processingModes });
-  if (location === 'local') {
+  const location = getProcessingLocation({ feature, processingModes, syncSettings });
+  // 'local' means no cloud provider is chosen, so a workflow set to Cloud still runs on this Mac.
+  if (location === 'local' || mode === 'local') {
     return 'local';
   }
   if (mode === 'pro') return 'pro';
   const provider = getByokProviderForProcessingFeature({ feature, aiEngine });
+  if (mode !== 'byok') return 'pro';
   const keyMeta = normalizeByokMetaMap(
     aiEngine && aiEngine.apiKeys ? aiEngine.apiKeys : createEmptyByokKeyMeta()
   );
-  return mode === 'byok' && provider ? 'byok' : 'pro';
+  // Without this workflow's key it runs on this Mac (never through PRO), as Settings shows.
+  return provider && hasByokKeyPresent(keyMeta, provider) ? 'byok' : 'local';
 }
 
 function resolveFeatureRoute({
@@ -103,9 +110,10 @@ function resolveFeatureRoute({
   const location = getProcessingLocation({
     feature: processingFeature,
     processingModes: settings.processingModes,
+    syncSettings: settings.syncSettings,
   });
   const aiEngine = settings.aiEngine || {};
-  if (location === 'local') {
+  if (location === 'local' || settings.mode === 'local') {
     const modelId = feature === 'dictation' ? 'local-stt' : String(settings.model || 'qwen');
     return {
       mode: 'local',
@@ -118,13 +126,15 @@ function resolveFeatureRoute({
   }
 
   if (settings.mode === 'pro') {
+    const requestedModelAlias = explicitSelection && explicitSelection.mode === 'pro'
+      ? explicitSelection.modelAlias
+      : (feature === 'summary' ? aiEngine.summaryModel : aiEngine.llmModel);
+    const modelAlias = authState.plan === 'pro'
+      ? normalizeProLlmModelAlias(requestedModelAlias)
+      : LIMITED_PRO_MODEL_ALIAS;
     const modelId = feature === 'dictation'
       ? 'deepgram'
-      : normalizeProLlmModelAlias(
-        explicitSelection && explicitSelection.mode === 'pro'
-          ? explicitSelection.modelAlias
-          : (feature === 'summary' ? aiEngine.summaryModel : aiEngine.llmModel),
-      );
+      : modelAlias;
     return {
       mode: 'pro',
       provider: PRO_LLM_PROVIDER_ID,
@@ -185,6 +195,7 @@ function resolveGlobalAskRoute({
   processingMode = 'local',
   settingsModel = 'qwen',
   aiEngine = {},
+  authState = {},
 } = {}) {
   if (processingMode === 'local') {
     return {
@@ -195,9 +206,11 @@ function resolveGlobalAskRoute({
   }
 
   if (processingMode === 'pro') {
-    const selectedAlias = modelSelection && modelSelection.mode === 'pro'
-      ? normalizeProLlmModelAlias(modelSelection.modelAlias)
-      : resolveProLlmModelAlias({ aiEngine, intent: 'ask' });
+    const selectedAlias = authState.plan === 'pro'
+      ? modelSelection && modelSelection.mode === 'pro'
+          ? normalizeProLlmModelAlias(modelSelection.modelAlias)
+          : resolveProLlmModelAlias({ aiEngine, intent: 'ask' })
+      : LIMITED_PRO_MODEL_ALIAS;
     return {
       mode: 'pro',
       provider: PRO_LLM_PROVIDER_ID,
@@ -230,6 +243,7 @@ function resolveGlobalAskRoute({
 function createAiRoutingController({
   getSettings = () => ({}),
   getEffectiveProcessingMode = () => 'local',
+  getAuthState = () => ({}),
 } = {}) {
   function getAiEngine() {
     const settings = getSettings() || {};
@@ -257,6 +271,7 @@ function createAiRoutingController({
       processingMode: getEffectiveProcessingMode('aiActions'),
       settingsModel: settings && settings.model ? settings.model : 'qwen',
       aiEngine: getAiEngine(),
+      authState: getAuthState() || {},
     });
   }
 
@@ -299,6 +314,7 @@ function createMainRoutingController({
     return getProcessingLocation({
       feature,
       processingModes: getCurrentProcessingModes(),
+      syncSettings: getCurrentSettings().syncSettings,
     });
   }
 
@@ -306,6 +322,7 @@ function createMainRoutingController({
     return getEffectiveProcessingMode({
       feature,
       processingModes: getCurrentProcessingModes(),
+      syncSettings: getCurrentSettings().syncSettings,
       aiEngine: getCurrentAiEngine(),
       mode: getCurrentSettings().mode,
     });

@@ -39,11 +39,12 @@ const { SttRouter } = require('../../public/stt/SttRouter');
 const { LlmRouter } = require('../../public/llm/LlmRouter');
 const {
   MeetingPromptStateMachine,
-  detectMeetingFromSnapshot,
+  detectMeetingFromMicState,
 } = require('../../public/meetingDetection');
 const {
   createMeetingPromptController,
 } = require('./meeting/meetingPrompt');
+const { resolveMicActivityHelperPath } = require('./meeting/micActivityHelper');
 const {
   shouldAllowLocalSttFallback,
 } = require('../../public/sttFallbackPolicy');
@@ -180,8 +181,52 @@ const {
   waitMs,
 } = require('./utils/timing');
 const {
-  sanitizeVoiceActionTranscript,
+  sanitizeVoiceActionTranscript: sanitizeVoiceActionTranscriptFromModule,
 } = require('./voice/transcriptSanitizer');
+const { applyDictionaryReplacements, getDictionaryRemovals } = require('./voice/speechDictionary');
+const { removeFillerWords } = require('./voice/fillerWords');
+const { resolveSpeechPlanForSettings } = require('./voice/sttConfig');
+const {
+  createDictationHistoryRecorder,
+  createDictationHistoryStore,
+  createFrontmostAppReader,
+} = require('./voice/dictationHistory');
+const { registerDictationHistoryIpc } = require('./ipc/dictationHistoryIpc');
+const { createDictationRetryAudioStore } = require('./voice/dictationRetryAudio');
+
+// Dictionary replacements ("escrow bolt" -> "Escribolt") run on every
+// dictation and quick-note transcript before the usual clean-up.
+function applySpeechDictionary(text) {
+  return applyDictionaryReplacements(text, settings?.aiEngine?.sttDictionary || []);
+}
+
+// The languages the user speaks, so filler removal knows when "um" can be
+// a real word (Portuguese, German). Empty means auto-detect.
+function getConfiguredSpeechLanguages(intent = 'transcription') {
+  try {
+    const plan = resolveSpeechPlanForSettings(settings?.aiEngine || {}, {
+      intent,
+      defaultLanguage: resolveDefaultNova3Language(),
+    });
+    return plan.mode === 'single' ? [plan.cloudLanguage] : plan.languageHints;
+  } catch (_error) {
+    return [];
+  }
+}
+
+// Every finished transcript (dictation, quick notes, meetings): the user's
+// Dictionary replacements, then filler removal: the built-in fillers ("um",
+// "uh") and the user's own (replacements with nothing to write).
+function cleanFinishedTranscript(text, intent = 'transcription') {
+  return removeFillerWords(applySpeechDictionary(text), {
+    languages: getConfiguredSpeechLanguages(intent),
+    extraFillers: getDictionaryRemovals(settings?.aiEngine?.sttDictionary || []),
+  });
+}
+
+function sanitizeVoiceActionTranscript(text, options) {
+  return sanitizeVoiceActionTranscriptFromModule(cleanFinishedTranscript(text, 'transcription'), options);
+}
 const {
   createQuickNoteCompletionController,
 } = require('./voice/quickNoteCompletion');
@@ -227,12 +272,27 @@ const {
 const {
   createFnKeyHelperController,
 } = require('./shortcuts/fnKeyHelper');
+const { createLiveMeetingTranscriber: createLiveMeetingTranscriberFromModule } = require('./recordMode/liveMeetingTranscriber');
+const {
+  createLiveMeetingConnectionFactory,
+  normalizeLabelMode: normalizeMeetingSpeakerLabels,
+  resolveLiveMeetingPlan,
+} = require('./recordMode/liveMeetingConnection');
+const { createStreamUsageReporter: createLiveStreamUsageReporter } = require('./voice/streamUsageReporter');
+const { createLiveMeetingWindowController } = require('./windows/liveMeetingWindow');
+const { createMeetingIdlePrompt } = require('./recordMode/meetingIdlePrompt');
+const {
+  INPUT_MONITORING_STATUS_EVENT,
+  createInputMonitoringMonitor,
+  resolveResponsibleAppName,
+} = require('./permissions/inputMonitoringMonitor');
 const {
   createTrayController,
 } = require('./windows/tray');
 const {
   createWindow,
   createMainWidgetController,
+  getCenteredMainWidgetPosition,
 } = require('./windows/mainWidget');
 const {
   installApplicationMenu,
@@ -245,10 +305,27 @@ const {
 } = require('./windows/stickyWindows');
 const {
   deleteFileIfExists,
+  encodeAudioToOpus,
   getFileSizeIfExists,
   preprocessRecordModeAudio: preprocessRecordModeAudioFromModule,
   probeAudioDurationMs,
 } = require('./recordMode/audioProcessing');
+
+// Only worth an ffmpeg pass for uploads over ~1 minute of 16 kHz PCM; short
+// dictation fallbacks go up as WAV to avoid extra latency.
+const CLOUD_UPLOAD_OPUS_MIN_BYTES = 2 * 1024 * 1024;
+
+async function encodeAudioForCloudUpload(audioPath) {
+  if (!ffmpegBinaryPath) return null;
+  const sizeBytes = await getFileSizeIfExists(audioPath);
+  if (sizeBytes < CLOUD_UPLOAD_OPUS_MIN_BYTES) return null;
+  const outputPath = path.join(app.getPath('temp'), `escribolt-upload-${crypto.randomUUID()}.ogg`);
+  await encodeAudioToOpus(audioPath, outputPath, { ffmpegBinaryPath });
+  return {
+    path: outputPath,
+    cleanup: () => deleteFileIfExists(outputPath),
+  };
+}
 const {
   createProDeepgramCredentialController,
 } = require('./recordMode/deepgramCredential');
@@ -316,6 +393,8 @@ const {
   createSettingsStateController,
   createUserSettingsSchema,
   normalizeAiEngineRoutingSettings: normalizeAiEngineRoutingSettingsFromStore,
+  applyAiEngineModeSelection,
+  migrateLocalModeCloudWorkflows,
   normalizeProcessingModes,
   normalizeProLlmModelAlias,
   normalizeRecordingSummaryLanguageCode,
@@ -462,6 +541,95 @@ const recordModeSessionController = createRecordModeSessionController({
   getFfmpegBinaryPath: () => ffmpegBinaryPath,
   transcribeAudioPathWithRouting: (...args) => transcribeAudioPathWithRouting(...args),
   addRecordingEntry: (...args) => addRecordingEntry(...args),
+  applySpeechDictionary: (text) => cleanFinishedTranscript(text, 'record'),
+  getMeetingSpeakerLabels: () => normalizeMeetingSpeakerLabels(settings && settings.meetingSpeakerLabels),
+  addLiveRecordingEntry: (...args) => addLiveRecordingEntry(...args),
+  finishLiveRecordingEntry: (...args) => finishLiveRecordingEntry(...args),
+  getRecordingEntry: (...args) => getRecordingEntry(...args),
+  resumeRecordingEntry: (...args) => resumeRecordingEntry(...args),
+  finishResumedRecordingEntry: (...args) => finishResumedRecordingEntry(...args),
+  deleteRecording: (...args) => deleteRecording(...args),
+  getRetryAudioRoot: () => path.join(app.getPath('userData'), 'meeting-audio-retry'),
+  completeRecordingRetry: (...args) => completeRecordingRetry(...args),
+  onLiveMeetingStarted: (info) => {
+    liveMeetingWindow.start(info);
+    sendLiveMeetingAvailability(true);
+  },
+  onLiveMeetingEnded: (info) => {
+    meetingIdlePrompt.hide();
+    if (info && info.recordingId) liveCreditsIssues.delete(info.recordingId);
+    syncWidgetCreditsPrompt();
+    liveMeetingWindow.finish(info);
+    sendLiveMeetingAvailability(false);
+  },
+  onCaptureNotice: (notice) => {
+    if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+      dashboardWindow.webContents.send('record-mode:capture-notice', notice);
+    }
+  },
+  resolveLiveMeetingPlan: () => resolveLiveMeetingPlan({
+    settings,
+    routePreview: getSttRoutingPreview({ intent: 'record', preferBatch: true }),
+  }),
+  createLiveMeetingTranscriber: (plan, { expectMicrophone = false, recordingId = '', previousTranscript = '', getPreviousTranscript = null } = {}) => {
+    let lastSavedAt = 0;
+    const openConnectionForPlan = createLiveMeetingConnectionFactory({
+      getSettings: () => settings,
+      resolveDefaultNova3Language: (...args) => resolveDefaultNova3Language(...args),
+      sttRouter,
+      readAuthJwtWithAutoRefresh: (...args) => readAuthJwtWithAutoRefresh(...args),
+      getDeviceIdHash,
+      backendBaseUrl: BACKEND_BASE_URL,
+      getByokApiKey: (...args) => getByokApiKey(...args),
+      reportStreamUsage: createLiveStreamUsageReporter({
+        sttRouter,
+        readAuthJwtWithAutoRefresh: (...args) => readAuthJwtWithAutoRefresh(...args),
+        getDeviceIdHash,
+        backendBaseUrl: BACKEND_BASE_URL,
+        logger: console,
+      }),
+      logger: console,
+    });
+    let transcriber = null;
+    transcriber = createLiveMeetingTranscriberFromModule({
+      // "Still in a meeting?" after a long silence; stopped if nobody answers.
+      onLongSilence: ({ silentSeconds }) => meetingIdlePrompt.show({
+        recordingId,
+        silentSeconds,
+        onKeep: () => { if (transcriber) transcriber.resetSilence(); },
+      }),
+      onSoundResumed: () => meetingIdlePrompt.hide(),
+      openConnection: openConnectionForPlan(plan),
+      labelMode: plan.labelMode,
+      expectMicrophone,
+      applySpeechDictionary: (text) => cleanFinishedTranscript(text, 'record'),
+      onUpdate: (update) => {
+        // previousText: what a resumed meeting already said, shown above the new words.
+        const previousText = typeof getPreviousTranscript === 'function' ? getPreviousTranscript() : previousTranscript;
+        const payload = { ...update, recordingId, previousText, creditsChoice: liveCreditsChoices.get(recordingId) || '' };
+        lastLivePayloads.set(recordingId, payload);
+        if (update.state === 'unavailable' && /trial-exhausted|quota/.test(update.unavailableReason || '')) {
+          notifyLiveCreditsRanOut(recordingId, update.unavailableReason);
+        }
+        pushLiveTranscriptPayload(payload);
+        const fullText = [previousText, update.text].map((part) => String(part || '').trim()).filter(Boolean).join('\n\n');
+        if (recordingId && update.state !== 'finished') latestLiveTranscripts.set(recordingId, fullText);
+        else latestLiveTranscripts.delete(recordingId);
+        // Keep the saved meeting current (chat context, crash safety) every few seconds.
+        const now = Date.now();
+        if (recordingId && update.state !== 'finished' && now - lastSavedAt > 5000) {
+          lastSavedAt = now;
+          try {
+            updateLiveRecordingTranscript(recordingId, fullText);
+          } catch (error) {
+            console.warn('[live-meeting] Could not save the live transcript:', error.message);
+          }
+        }
+      },
+      logger: console,
+    });
+    return transcriber;
+  },
 });
 const {
   abortAllRecordModeSessions,
@@ -474,14 +642,200 @@ const {
   runNativeMacSystemAudioPermissionProbe,
   stopRecordModeSession,
   transcribeImportedAudioFile,
+  retryRecordingTranscription,
+  hasRecordingRetryAudio,
+  discardRecordingRetryAudio,
+  pruneRecordingRetryAudio,
 } = recordModeSessionController;
+// Compact window with the live meeting transcript (opens when a live meeting starts).
+// Newest live transcript per meeting; saved before a chat reads the meeting.
+const latestLiveTranscripts = new Map();
+// Credits ran out during a live meeting: what the user chose ('local' | 'upgrade').
+const liveCreditsChoices = new Map();
+const lastLivePayloads = new Map();
+
+function flushLiveMeetingTranscripts() {
+  latestLiveTranscripts.forEach((text, recordingId) => {
+    try {
+      updateLiveRecordingTranscript(recordingId, text);
+    } catch (error) {
+      console.warn('[live-meeting] Could not save the live transcript:', error.message);
+    }
+  });
+}
+
+function pushLiveTranscriptPayload(payload) {
+  if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+    dashboardWindow.webContents.send('record-mode:live-transcript', payload);
+  }
+  liveMeetingWindow.pushUpdate(payload);
+}
+
+// Meetings whose live transcript stopped because credits ran out: recordingId -> reason.
+const liveCreditsIssues = new Map();
+let lastWidgetCreditsPrompt = '';
+
+function notifyLiveCreditsRanOut(recordingId, reason) {
+  if (!recordingId || liveCreditsIssues.get(recordingId) === reason) return;
+  liveCreditsIssues.set(recordingId, reason);
+  syncWidgetCreditsPrompt();
+}
+
+/**
+ * Where the "credits ran out" choice is shown: under the transcript while the
+ * live window is open, otherwise above the recording widget (so it's not missed).
+ */
+function syncWidgetCreditsPrompt() {
+  let prompt = { visible: false };
+  liveCreditsIssues.forEach((reason, recordingId) => {
+    const choice = liveCreditsChoices.get(recordingId) || '';
+    if (prompt.visible || choice === 'local' || liveMeetingWindow.isOpen()) return;
+    prompt = { visible: true, recordingId, reason, choice };
+  });
+  const key = JSON.stringify(prompt);
+  if (key === lastWidgetCreditsPrompt) return;
+  lastWidgetCreditsPrompt = key;
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('record-mode:credits-prompt', prompt);
+}
+
+const liveMeetingWindow = createLiveMeetingWindowController({
+  BrowserWindow,
+  platform: process.platform,
+  isDev: !app.isPackaged,
+  buildIndexPath: () => BUILD_INDEX_PATH,
+  getCursorWorkArea: () => {
+    try {
+      return screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+    } catch (_error) {
+      return null;
+    }
+  },
+  getCursorDisplay: () => {
+    try {
+      return screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    } catch (_error) {
+      return null;
+    }
+  },
+  getDisplayForBounds: (bounds) => {
+    try {
+      return screen.getDisplayMatching(bounds);
+    } catch (_error) {
+      return null;
+    }
+  },
+  moveWidgetToDisplay: (display) => {
+    if (!display || !display.workArea || !mainWindow || mainWindow.isDestroyed()) return;
+    const position = getCenteredMainWidgetPosition(mainWindow.getBounds(), display.workArea);
+    mainWindow.setPosition(position.x, position.y);
+  },
+  onOpenChange: () => {
+    syncWidgetCreditsPrompt();
+    sendLiveMeetingAvailability();
+  },
+  getWidgetBounds: () => {
+    const widgetShowsMeeting = recordModeWidgetController
+      && recordModeWidgetController.getRecordModeWidgetVisible();
+    if (!widgetShowsMeeting || !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return null;
+    return mainWindow.getBounds();
+  },
+  logger: console,
+});
+/** Lets the recording widget show its "Show transcript" button only for live meetings. */
+// The widget's "Show live transcript" button: only during a live meeting, and only
+// while the transcript window is closed (it reopens it).
+let liveMeetingActiveForWidget = false;
+function sendLiveMeetingAvailability(active = liveMeetingActiveForWidget) {
+  liveMeetingActiveForWidget = active === true;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('live-meeting:availability', {
+      active: liveMeetingActiveForWidget,
+      windowOpen: liveMeetingWindow.isOpen(),
+    });
+  }
+}
+ipcMain.handle('live-meeting:get-state', () => liveMeetingWindow.getState());
+ipcMain.on('live-meeting:open-window', () => {
+  liveMeetingWindow.open({ focus: true });
+});
+/** Ask and Resume run in the dashboard (it owns chats and recording); make sure one exists. */
+function sendLiveMeetingCommandToDashboard(payload) {
+  if (!dashboardWindow || dashboardWindow.isDestroyed()) {
+    createDashboardWindow({ show: false, focus: false });
+  }
+  sendRecordModeCommandToDashboard(payload);
+}
+const meetingIdlePrompt = createMeetingIdlePrompt({
+  sendToWidget: (channel, payload) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
+  },
+  // Same as pressing Stop: the meeting is saved as usual.
+  stopMeeting: () => sendLiveMeetingCommandToDashboard({ action: 'stop' }),
+  logger: console,
+});
+ipcMain.on('record-widget:idle-keep', () => meetingIdlePrompt.keep());
+ipcMain.on('record-widget:idle-stop', () => {
+  meetingIdlePrompt.hide();
+  sendLiveMeetingCommandToDashboard({ action: 'stop' });
+});
+ipcMain.on('live-meeting:ask', (_event, payload = {}) => {
+  const state = liveMeetingWindow.getState();
+  const prompt = String((payload && payload.prompt) || '').trim().slice(0, 4000);
+  if (!state || !state.recordingId || !prompt) return;
+  sendLiveMeetingCommandToDashboard({ action: 'ask', recordingId: state.recordingId, prompt });
+});
+ipcMain.on('live-meeting:resume', () => {
+  const state = liveMeetingWindow.getState();
+  if (!state || !state.recordingId || state.phase === 'live') return;
+  sendLiveMeetingCommandToDashboard({ action: 'resume', recordingId: state.recordingId });
+});
+// Credits ran out mid-meeting and the user picked what to do (dashboard or meeting window).
+// handled: the dashboard already acted; otherwise it is asked to.
+ipcMain.on('live-meeting:credits-choice', (_event, payload = {}) => {
+  const recordingId = String(payload.recordingId || '');
+  const choice = payload.choice === 'local' ? 'local' : payload.choice === 'upgrade' ? 'upgrade' : '';
+  if (!recordingId || !choice) return;
+  liveCreditsChoices.set(recordingId, choice);
+  const last = lastLivePayloads.get(recordingId);
+  if (last) pushLiveTranscriptPayload({ ...last, creditsChoice: choice });
+  syncWidgetCreditsPrompt();
+  if (payload.handled === true) return;
+  if (choice === 'upgrade') {
+    if (!dashboardWindow || dashboardWindow.isDestroyed()) createDashboardWindow({ show: true, focus: true });
+    else { dashboardWindow.show(); dashboardWindow.focus(); }
+  }
+  sendLiveMeetingCommandToDashboard({ action: choice === 'local' ? 'credits-local' : 'credits-upgrade', recordingId });
+});
+// Rename a speaker while the meeting is transcribed live (dashboard or meeting window).
+ipcMain.on('live-meeting:rename-speaker', (_event, payload = {}) => {
+  try {
+    recordModeSessionController.renameLiveSpeaker({
+      recordingId: String(payload.recordingId || ''),
+      from: payload.from,
+      to: payload.to,
+    });
+  } catch (error) {
+    console.warn('[live-meeting] Could not rename the speaker:', error.message);
+  }
+});
+// The dashboard mirrors the meeting's chat thread so the window can show answers.
+ipcMain.on('live-meeting:chat-mirror', (_event, payload = {}) => {
+  liveMeetingWindow.pushChat(payload);
+});
+ipcMain.on('live-meeting:open-in-dashboard', () => {
+  const state = liveMeetingWindow.getState();
+  if (state && state.recordingId) {
+    openDashboardDestination({ type: 'recording', id: state.recordingId }, { focus: true });
+    // The meeting continues in the app; the widget's button can bring the window back.
+    liveMeetingWindow.close();
+  }
+});
 let recordModeWidgetController = null;
-const MEETING_PROMPT_POLL_MS = 2000;
-const MEETING_PROMPT_STABILITY_MS = 5000;
+const MEETING_PROMPT_STABILITY_MS = 2500;
 const MEETING_PROMPT_VANISH_MS = 6000;
-const MEETING_PROMPT_DISPLAY_MS = 4000;
-const MEETING_PROMPT_APPLESCRIPT_TIMEOUT_MS = 1400;
-const MEETING_PROMPT_FIELD_SEPARATOR = '|||ESCRIBOLT|||';
+const MEETING_PROMPT_REARM_MS = 30000;
+const MEETING_PROMPT_DISPLAY_MS = 12000;
+const NATIVE_MAC_MIC_ACTIVITY_HELPER_PATH = String(process.env.ESCRIBOLT_NATIVE_MAC_MIC_ACTIVITY_HELPER_PATH || '').trim();
 const MEETING_PROMPT_DEBUG = process.env.ESCRIBOLT_MEETING_PROMPT_DEBUG === '1'
   || process.argv.includes('--debug-meeting-prompt');
 const meetingPromptController = createMeetingPromptController({
@@ -489,21 +843,25 @@ const meetingPromptController = createMeetingPromptController({
   getSettings: () => settings,
   getMainWindow: () => mainWindow,
   hideMainWidgetWindowIfUnused: () => hideMainWidgetWindowIfUnused(),
+  moveMainWidgetToActiveDisplay: () => mainWidgetController.moveMainWidgetToActiveDisplay(),
   isRecordModeBusy: () => isRecordModeBusy(),
   isDictationBusy: () => isDictationBusy(),
-  execFile,
-  escapeAppleScriptString,
-  shell,
-  detectMeetingFromSnapshot,
+  detectMeetingFromMicState,
   meetingPromptState: new MeetingPromptStateMachine({
     stabilityMs: MEETING_PROMPT_STABILITY_MS,
     vanishMs: MEETING_PROMPT_VANISH_MS,
+    rearmMs: MEETING_PROMPT_REARM_MS,
   }),
   startRecordModeFromTray: () => startRecordModeFromTray(),
-  pollMs: MEETING_PROMPT_POLL_MS,
+  micActivityHelperOptions: {
+    spawn,
+    resolveHelperPath: () => resolveMicActivityHelperPath({
+      explicitPath: NATIVE_MAC_MIC_ACTIVITY_HELPER_PATH,
+      appDir: PUBLIC_DIR,
+      resourcesPath: process.resourcesPath,
+    }),
+  },
   displayMs: MEETING_PROMPT_DISPLAY_MS,
-  appleScriptTimeoutMs: MEETING_PROMPT_APPLESCRIPT_TIMEOUT_MS,
-  fieldSeparator: MEETING_PROMPT_FIELD_SEPARATOR,
   debugEnabled: MEETING_PROMPT_DEBUG,
 });
 const {
@@ -512,7 +870,6 @@ const {
   getActiveMeetingPrompt,
   getMeetingPromptState,
   getMeetingPromptVisible,
-  openMeetingPromptPermissionSettings,
   requestMeetingPromptPermissions,
   setMeetingPromptDetectionDisabled,
   setMeetingPromptVisible,
@@ -575,6 +932,10 @@ const voiceActionStatusController = createVoiceActionStatusController({
   getDictationLifecycleState: () => dictationLifecycleState,
   setDictationLifecycleStateValue: (nextState) => {
     dictationLifecycleState = nextState;
+    // Releasing the key ends the recording part of a history entry.
+    if (nextState === DICTATION_LIFECYCLE_STATES.STOPPING || nextState === DICTATION_LIFECYCLE_STATES.PROCESSING) {
+      dictationHistoryRecorder.markProcessing(activeSessionId);
+    }
   },
   dictationLifecycleStateSet: DICTATION_LIFECYCLE_STATE_SET,
   dictationLifecycleStates: DICTATION_LIFECYCLE_STATES,
@@ -640,6 +1001,7 @@ const dictationLifecycleController = createDictationLifecycleController({
   disarmDictationCapture: (...args) => disarmDictationCapture(...args),
   hideMainWidgetWindowIfUnused: (...args) => hideMainWidgetWindowIfUnused(...args),
   postToBackendVoid: (...args) => postToBackendVoid(...args),
+  onVoiceActionStarted: (context) => dictationHistoryRecorder.begin(context),
   logger: console,
 });
 const {
@@ -663,7 +1025,11 @@ const voiceShortcutsController = createVoiceShortcutsController({
   resetFnShortcutState,
   pasteLastTranscriptionAccelerator: PASTE_LAST_TRANSCRIPTION_ACCELERATOR,
   pasteLastDictationTranscript: (...args) => pasteLastDictationTranscript(...args),
-  startFnKeyHelper: (...args) => startFnKeyHelper(...args),
+  startFnKeyHelper: (...args) => {
+    const result = startFnKeyHelper(...args);
+    if (result && result.ok) void inputMonitoringMonitor.check();
+    return result;
+  },
   startRecordModeFromTray: (...args) => startRecordModeFromTray(...args),
   catalog: {
     dictationHold: DICTATION_HOLD_SHORTCUT_PRESETS,
@@ -685,6 +1051,7 @@ const voiceShortcutsController = createVoiceShortcutsController({
   syncSettingsState: (...args) => syncSettingsState(...args),
   getFnKeyHelperAvailable: (...args) => getFnKeyHelperAvailable(...args),
   getFnKeyHelperLastError: (...args) => getFnKeyHelperLastError(...args),
+  getInputMonitoringState: () => inputMonitoringMonitor.getState(),
   buildLocalSpeechRuntimePayloadForCurrentRoute: (...args) => buildLocalSpeechRuntimePayloadForCurrentRoute(...args),
   fnShortcutState,
   clearFnHoldTimer,
@@ -752,6 +1119,34 @@ const {
   startFnKeyHelper,
   stopFnKeyHelper,
 } = fnKeyHelperController;
+function isFnShortcutInUse() {
+  const shortcuts = normalizeShortcutSettings(settings && settings.shortcuts ? settings.shortcuts : {});
+  return shortcuts.dictationHoldPreset === 'fn_hold'
+    || shortcuts.dictationHandsFreePreset === 'fn_space_toggle'
+    || shortcuts.quickNotePreset === 'fn_n_toggle'
+    || shortcuts.recordModePreset === 'fn_r_toggle';
+}
+const inputMonitoringMonitor = createInputMonitoringMonitor({
+  platform: process.platform,
+  isPackaged: app.isPackaged,
+  appName: 'Escribolt',
+  isAccessibilityTrusted: () => systemPreferences.isTrustedAccessibilityClient(false),
+  runPreflight: () => runNativeFnKeyHelperPermissionCommand(['--preflight-input-monitoring']),
+  resolveHostApp: () => resolveResponsibleAppName({ execFileSync }),
+  onChange: (state) => {
+    if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+      dashboardWindow.webContents.send(INPUT_MONITORING_STATUS_EVENT, state);
+    }
+  },
+  onGranted: () => {
+    // The running helper's event tap was created without access; a new one picks it up.
+    if (isFnShortcutInUse()) {
+      setFnKeyHelperDisabledForSession(false);
+      startFnKeyHelper();
+    }
+  },
+  logger: console,
+});
 const mainWidgetController = createMainWidgetController({
   getMainWindow: () => mainWindow,
   getCursorScreenPoint: () => screen.getCursorScreenPoint(),
@@ -1154,6 +1549,20 @@ const sidebarPinsStore = createSqliteStateStore({
   },
 });
 
+// Dictation history lives only in this Mac's local database and is never
+// part of cloud sync, whatever the sync or privacy settings are.
+const dictationHistoryStore = createDictationHistoryStore({
+  store: createSqliteStateStore({
+    key: 'dictation-history',
+    defaults: { entries: [], retention: '30d' },
+  }),
+  onChange: () => {
+    if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+      dashboardWindow.webContents.send('dictation-history:updated');
+    }
+  },
+});
+
 const SYNC_INTERVAL_MIN_MS = 10000;
 const SYNC_INTERVAL_MAX_MS = 300000;
 const SYNC_PUSH_MAX_ITEMS = 50;
@@ -1349,6 +1758,7 @@ const authAndBillingController = createAuthAndBillingController({
   decodeJwtPayload,
   proLlmProviderId: PRO_LLM_PROVIDER_ID,
   normalizeProLlmModelAlias,
+  applyAiEngineModeSelection,
   createDashboardWindow,
   logger: console,
 });
@@ -1372,6 +1782,7 @@ refreshSubscriptionState = refreshSubscriptionStateController;
 const aiRoutingController = createAiRoutingController({
   getSettings: () => settings,
   getEffectiveProcessingMode,
+  getAuthState: (...args) => getAuthState(...args),
 });
 const {
   resolveByokLlmSelection,
@@ -1411,6 +1822,10 @@ if (settings.mode === 'pro') {
   settings.aiEngine.summaryModel = normalizeProLlmModelAlias(settings.aiEngine.summaryModel);
 
 }
+if (migrateLocalModeCloudWorkflows(settings, { isSignedIn: hasStoredAuthJwt() })) {
+  settings.aiEngine = normalizeAiEngineRoutingSettings(settings.aiEngine, settings.mode, settings.aiEngine.apiKeys);
+  userSettingsStore.set(settings);
+}
 if (settings.mode === 'pro' && !hasStoredAuthJwt()) {
   settings.mode = 'local';
   settings.processingModes = normalizeProcessingModes(PROCESSING_MODE_DEFAULTS, 'local');
@@ -1425,11 +1840,7 @@ if (settings.mode === 'pro' && !hasStoredAuthJwt()) {
 function applyVerifiedCloudAccount(accountId, reason = 'auth-v2') {
   switchAccountScope(accountId);
   settings.mode = 'pro';
-  settings.aiEngine.sttProvider = 'deepgram';
-  settings.aiEngine.llmProvider = PRO_LLM_PROVIDER_ID;
-  settings.aiEngine.summaryProvider = PRO_LLM_PROVIDER_ID;
-  settings.aiEngine.llmModel = normalizeProLlmModelAlias(settings.aiEngine.llmModel);
-  settings.aiEngine.summaryModel = normalizeProLlmModelAlias(settings.aiEngine.summaryModel);
+  settings.aiEngine = applyAiEngineModeSelection(settings.aiEngine, 'pro');
   persistSettings();
   broadcastAuthState();
   configureSyncInterval();
@@ -1547,6 +1958,7 @@ const sttRouter = new SttRouter({
 });
 const llmRouter = new LlmRouter({
   getSettings: () => settings,
+  getAuthState: (...args) => getAuthState(...args),
 });
 const byokController = createByokController({
   llmRouter,
@@ -1573,12 +1985,19 @@ const domainDataController = createDomainDataController({
   runLocalStateTransaction,
 });
 const {
+  addLiveRecordingEntry,
   addRecordingEntry,
+  completeRecordingRetry,
+  finishResumedRecordingEntry,
+  getRecordingEntry,
+  resumeRecordingEntry,
+  updateLiveRecordingTranscript,
   broadcastChatsUpdate,
   broadcastNotesUpdate,
   broadcastRecordingsUpdate,
   createLinkedNoteFromRecording,
   deleteRecording,
+  finishLiveRecordingEntry,
   getSortedRecordings,
   linkRecordingToNote,
   normalizeChatEntry,
@@ -1594,6 +2013,9 @@ const {
 const notesData = domainDataController.getNotesData();
 const chatsData = domainDataController.getChatsData();
 const recordingsData = domainDataController.getRecordingsData();
+// Kept audio of failed meetings: drop it for meetings that are gone or too old.
+pruneRecordingRetryAudio(new Set(recordingsData.recordings.map((recording) => recording.id)))
+  .catch((error) => console.warn('[record-mode] Could not prune kept meeting audio:', error.message));
 const quickNoteCompletionController = createQuickNoteCompletionController({
   sanitizeVoiceActionTranscript,
   showMainWidgetErrorBanner,
@@ -1777,6 +2199,24 @@ const {
   pasteLastDictationTranscript,
   reportDictationPasteFailure,
 } = dictationPasteController;
+// "Paste last transcription" keeps working after a restart.
+dictationPasteController.setLastDictationTranscript(
+  (dictationHistoryStore.getLatestDeliveredDictation() || {}).text || '',
+);
+const dictationRetryAudioStore = createDictationRetryAudioStore({
+  fs,
+  path,
+  getRoot: () => path.join(app.getPath('userData'), 'dictation-audio-retry'),
+  logger: console,
+});
+const dictationHistoryRecorder = createDictationHistoryRecorder({
+  historyStore: dictationHistoryStore,
+  keepFailedAudio: (entryId, audioPath) => dictationRetryAudioStore.keep(entryId, audioPath),
+  readTargetApp: createFrontmostAppReader({ platform: process.platform, execFile }),
+  finalizeTranscript: (text) => sanitizeVoiceActionTranscript(text, { context: 'history' }),
+  createId: () => crypto.randomUUID(),
+  logger: console,
+});
 
 const globalAskController = createGlobalAskController({
   resolveGlobalAskRoute,
@@ -1806,6 +2246,10 @@ const {
 
 const recordingSummaryController = createRecordingSummaryController({
   getSummaryLanguage: () => settings.recordingSummaryLanguage,
+  getSummaryPreferences: () => ({
+    style: settings.recordingSummaryStyle,
+    instructions: settings.recordingSummaryInstructions,
+  }),
   normalizeRecordingSummaryLanguageCode,
   resolveByokLlmSelection,
   getLlmRoutingPreview,
@@ -1921,6 +2365,10 @@ const voiceActionPipelineController = createVoiceActionPipelineController({
   emitVoiceActionStatus,
   teardownSpeculativeSession,
   disarmDictationCapture,
+  encodeAudioForCloudUpload,
+  onDictationOutcome: (outcome) => {
+    void dictationHistoryRecorder.record(outcome);
+  },
   logger: console,
 });
 const {
@@ -2062,12 +2510,29 @@ app.whenReady().then(async () => {
         console.warn('[runtime-prewarm] unexpected failure:', error.message);
       });
   }, 2000);
+  registerDictationHistoryIpc({
+    ipcMain,
+    historyStore: dictationHistoryStore,
+    retryAudioStore: dictationRetryAudioStore,
+    transcribeAudioPath: (audioPath) => transcribeAudioPathWithRouting(audioPath, {
+      logContext: 'dictation-retry',
+      includeRoute: true,
+    }),
+    finalizeTranscript: (text) => sanitizeVoiceActionTranscript(text, { context: 'history' }),
+    onEntryRemoved: (entry) => {
+      if (entry.text && entry.text === dictationPasteController.getLastDictationTranscript()) {
+        dictationPasteController.setLastDictationTranscript('');
+      }
+    },
+    onCleared: () => dictationPasteController.setLastDictationTranscript(''),
+  });
   registerMainIpcHandlers({
     ipcMain,
     userSettingsStore,
     notesData,
     recordingsData,
     chatsData,
+    flushLiveMeetingTranscripts,
     compressChatHistory,
     localSearchSpace,
     getByokApiKey,
@@ -2098,6 +2563,7 @@ app.whenReady().then(async () => {
     shell,
     runNativeFnKeyHelperAvailabilityProbe,
     runNativeFnKeyHelperPermissionCommand,
+    inputMonitoringMonitor,
     resolveNativeMacLoopbackHelperPath,
     runNativeMacSystemAudioPermissionPreflight,
     runNativeMacSystemAudioPermissionProbe,
@@ -2106,7 +2572,6 @@ app.whenReady().then(async () => {
     getScreenCapturePermissionStatus,
     desktopCapturer,
     requestMeetingPromptPermissions,
-    openMeetingPromptPermissionSettings,
     syncMeetingPromptWidget,
     dismissMeetingPrompt,
     startRecordingFromMeetingPrompt,
@@ -2255,6 +2720,9 @@ app.whenReady().then(async () => {
     hasStoredAuthJwt,
     getActiveAccountId,
     transcribeImportedAudioFile,
+    retryRecordingTranscription,
+    hasRecordingRetryAudio,
+    discardRecordingRetryAudio,
     probeAudioDurationMs,
     getFfmpegBinaryPath: () => ffmpegBinaryPath,
     addRecordingEntry,
@@ -2347,12 +2815,18 @@ app.on('will-quit', () => {
   abortAllRecordModeSessions();
   cleanupCompanionCliServer();
   stopFnKeyHelper();
+  inputMonitoringMonitor.dispose();
   resetFnShortcutState();
   globalShortcut.unregisterAll();
 });
 
 app.on('activate', () => {
   revealDashboardWindow({ focus: true });
+});
+
+app.on('browser-window-focus', () => {
+  // Coming back from System Settings is the moment Input Monitoring usually changes.
+  void inputMonitoringMonitor.recheckIfMissing();
 });
 
 app.on('window-all-closed', () => {

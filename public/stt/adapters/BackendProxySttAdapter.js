@@ -1,7 +1,23 @@
 const BaseSttAdapter = require('./BaseSttAdapter');
 const { fetchWithTimeout } = require('./fetchWithTimeout');
 
-const PRO_STT_TRANSCRIBE_TIMEOUT_MS = 90000;
+// Long meetings: keep just under the server's nginx proxy timeout (300s).
+const PRO_STT_TRANSCRIBE_TIMEOUT_MS = 280000;
+
+function resolveAudioMimetype(audioPath = '') {
+  const lower = String(audioPath || '').toLowerCase();
+  if (lower.endsWith('.ogg') || lower.endsWith('.opus')) return 'audio/ogg';
+  if (lower.endsWith('.webm')) return 'audio/webm';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.m4a')) return 'audio/mp4';
+  return 'audio/wav';
+}
+
+function normalizeStringList(value) {
+  return Array.isArray(value)
+    ? value.map((entry) => String(entry || '').trim()).filter(Boolean)
+    : [];
+}
 const PRO_STT_CONTROL_TIMEOUT_MS = 20000;
 
 /**
@@ -80,6 +96,9 @@ class BackendProxySttAdapter extends BaseSttAdapter {
       model,
       serverUrl,
       deviceIdHash = '',
+      diarize = false,
+      keyterms = [],
+      languageHints = [],
     } = options;
     const baseUrl = serverUrl || this.serverUrl;
     const fs = require('fs');
@@ -100,13 +119,16 @@ class BackendProxySttAdapter extends BaseSttAdapter {
     const path = require('path');
     const createFormData = () => {
       const formData = new FormData();
-      formData.append('audio', new File([audioBuffer], path.basename(audioPath), { type: 'audio/wav' }));
+      formData.append('audio', new File([audioBuffer], path.basename(audioPath), { type: resolveAudioMimetype(audioPath) }));
       return formData;
     };
 
     const queryParams = new URLSearchParams();
     if (language) queryParams.set('language', language);
     if (model) queryParams.set('model', model);
+    if (diarize === true) queryParams.set('diarize', 'true');
+    normalizeStringList(keyterms).forEach((entry) => queryParams.append('keyterm', entry));
+    normalizeStringList(languageHints).forEach((entry) => queryParams.append('language_hint', entry));
 
     const url = `${baseUrl}/api/stt/transcribe${queryParams.toString() ? '?' + queryParams.toString() : ''}`;
 
@@ -177,9 +199,58 @@ class BackendProxySttAdapter extends BaseSttAdapter {
       confidence: data.confidence || 0,
       duration: data.duration || 0,
       detectedLanguage: data.detectedLanguage || null,
+      utterances: Array.isArray(data.utterances) ? data.utterances : [],
       model: data.model || model || null,
       language: data.language || language || null,
     };
+  }
+
+  /**
+   * Report a finished streaming dictation session so the server can meter it
+   * in seconds (cloud starter credits and the dictation fair-use pool).
+   * @param {object} options - { jwt, serverUrl, deviceIdHash, requestId, durationSeconds }
+   */
+  async reportStreamUsage(options = {}) {
+    const {
+      jwt,
+      serverUrl,
+      deviceIdHash = '',
+      requestId = '',
+      durationSeconds = 0,
+      purpose = '',
+      diarized = false,
+    } = options;
+    const baseUrl = serverUrl || this.serverUrl;
+    const normalizedDeviceIdHash = typeof deviceIdHash === 'string' ? deviceIdHash.trim() : '';
+    if (!jwt) {
+      throw new Error('No JWT token provided for PRO STT usage report');
+    }
+    if (!requestId) {
+      throw new Error('Missing Deepgram request id for PRO STT usage report');
+    }
+
+    const response = await fetchWithTimeout(`${baseUrl}/api/stt/stream-usage`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${jwt}`,
+        ...(normalizedDeviceIdHash ? { 'X-Device-Id-Hash': normalizedDeviceIdHash } : {}),
+      },
+      body: JSON.stringify({
+        requestId,
+        durationSeconds: Math.max(0, Number(durationSeconds) || 0),
+        ...(purpose === 'meeting' ? { purpose: 'meeting', diarized: diarized === true } : {}),
+      }),
+    }, {
+      timeoutMs: PRO_STT_CONTROL_TIMEOUT_MS,
+      label: 'PRO STT stream usage report',
+    });
+
+    if (!response.ok) {
+      const errBody = await response.text().catch(() => '');
+      throw new Error(`PRO STT usage report error ${response.status}: ${errBody}`);
+    }
+    return response.json();
   }
 
   /**
@@ -194,9 +265,12 @@ class BackendProxySttAdapter extends BaseSttAdapter {
       deviceIdHash = '',
       streamingProfile = 'nova3-multilingual',
       language = '',
+      // 'meeting' spends meeting hours (live transcripts) instead of dictation fair use.
+      purpose = '',
     } = options;
     const baseUrl = serverUrl || this.serverUrl;
     const normalizedDeviceIdHash = typeof deviceIdHash === 'string' ? deviceIdHash.trim() : '';
+    const meeting = purpose === 'meeting';
 
     if (!jwt) {
       throw new Error('No JWT token provided for PRO STT WebSocket');
@@ -205,6 +279,7 @@ class BackendProxySttAdapter extends BaseSttAdapter {
     const queryParams = new URLSearchParams();
     if (streamingProfile) queryParams.set('streamingProfile', streamingProfile);
     if (language) queryParams.set('language', language);
+    if (meeting) queryParams.set('purpose', 'meeting');
     const queryString = queryParams.toString() ? `?${queryParams.toString()}` : '';
 
     let response;
@@ -217,6 +292,7 @@ class BackendProxySttAdapter extends BaseSttAdapter {
         metadata: {
           streamingProfile,
           ...(language ? { language } : {}),
+          ...(meeting ? { purpose: 'meeting' } : {}),
         },
       });
 
@@ -259,6 +335,14 @@ class BackendProxySttAdapter extends BaseSttAdapter {
       language: data.language || (streamingProfile === 'nova3-monolingual' ? language : 'multi'),
       endpoint: data.endpoint || 'wss://api.deepgram.com/v1/listen',
       streamingProfile: data.streamingProfile || streamingProfile,
+      ...(meeting ? {
+        purpose: 'meeting',
+        liveSpeakerLabels: data.liveSpeakerLabels === true,
+        usageMultiplier: Number(data.usageMultiplier) || 1,
+        remainingSeconds: Number.isFinite(Number(data.remainingSeconds)) && data.remainingSeconds !== null
+          ? Number(data.remainingSeconds)
+          : null,
+      } : {}),
     };
   }
 
@@ -272,3 +356,4 @@ class BackendProxySttAdapter extends BaseSttAdapter {
 }
 
 module.exports = BackendProxySttAdapter;
+module.exports.resolveAudioMimetype = resolveAudioMimetype;

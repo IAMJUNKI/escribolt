@@ -58,6 +58,10 @@ async function importAudioFile({
         chunkCount: 1,
         totalBytes: Number(fileStats && fileStats.size ? fileStats.size : 0),
         durationMs,
+        // Best guess for when an uploaded recording started: file modified time minus its length.
+        startedAt: fileStats && fileStats.mtimeMs
+          ? Math.max(0, Math.round(fileStats.mtimeMs - (Number(durationMs) || 0)))
+          : null,
         source: 'file-upload',
         fileName: path.basename(audioPath),
       },
@@ -176,6 +180,7 @@ function unlinkRecordingFromNoteHandler(payload = {}, {
 
 function deleteRecordingHandler(payload = {}, {
   deleteRecording,
+  discardRecordingRetryAudio = async () => {},
 } = {}) {
   const recordingId = payload.id;
   if (!recordingId || typeof recordingId !== 'string') {
@@ -184,7 +189,30 @@ function deleteRecordingHandler(payload = {}, {
   if (!deleteRecording(recordingId)) {
     return { status: 'error', message: 'Recording not found' };
   }
+  // A deleted meeting's kept audio (from a failed transcription) goes too.
+  Promise.resolve(discardRecordingRetryAudio(recordingId)).catch(() => {});
   return { status: 'success' };
+}
+
+async function retryAudioStatusHandler(payload = {}, {
+  hasRecordingRetryAudio = async () => false,
+} = {}) {
+  const recordingId = typeof payload.id === 'string' ? payload.id : '';
+  if (!recordingId) return { status: 'error', message: 'Recording id is required' };
+  return { status: 'success', available: await hasRecordingRetryAudio(recordingId) };
+}
+
+async function retryTranscriptionHandler(payload = {}, {
+  retryRecordingTranscription,
+} = {}) {
+  const recordingId = typeof payload.id === 'string' ? payload.id : '';
+  if (!recordingId) return { status: 'error', message: 'Recording id is required' };
+  try {
+    const recording = await retryRecordingTranscription(recordingId);
+    return { status: 'success', recording };
+  } catch (error) {
+    return { status: 'error', message: error && error.message ? error.message : 'Could not transcribe the meeting again.' };
+  }
 }
 
 async function generateRecordingSummary(payload = {}, {
@@ -209,18 +237,25 @@ async function generateRecordingSummary(payload = {}, {
 
   try {
     let finalSummary = '';
+    let summaryRoute = null;
+    const executeOptions = {
+      transcript: recording.transcript,
+      onRoute: (route) => {
+        summaryRoute = route && typeof route === 'object' ? route : null;
+      },
+    };
     if (shouldStream) {
       finalSummary = await executeRecordingSummary({
-        transcript: recording.transcript,
+        ...executeOptions,
         onChunk: (chunk) => {
           sendSummaryChunk({ recordingId, chunk });
         },
       });
     } else {
-      finalSummary = await executeRecordingSummary({ transcript: recording.transcript });
+      finalSummary = await executeRecordingSummary(executeOptions);
     }
 
-    const updated = updateRecordingSummary(recordingId, finalSummary);
+    const updated = updateRecordingSummary(recordingId, finalSummary, summaryRoute);
     if (!updated) {
       return { status: 'error', message: 'Recording not found after summary generation' };
     }
@@ -245,6 +280,9 @@ function registerRecordingsIpc({
   hasStoredAuthJwt,
   getActiveAccountId = () => '',
   transcribeImportedAudioFile,
+  retryRecordingTranscription,
+  hasRecordingRetryAudio,
+  discardRecordingRetryAudio,
   probeAudioDurationMs,
   getFfmpegBinaryPath,
   addRecordingEntry,
@@ -299,6 +337,15 @@ function registerRecordingsIpc({
 
   ipcMain.handle('recordings:delete', (_event, payload = {}) => deleteRecordingHandler(payload, {
     deleteRecording,
+    discardRecordingRetryAudio,
+  }));
+
+  ipcMain.handle('recordings:retry-audio-status', (_event, payload = {}) => retryAudioStatusHandler(payload, {
+    hasRecordingRetryAudio,
+  }));
+
+  ipcMain.handle('recordings:retry-transcription', (_event, payload = {}) => retryTranscriptionHandler(payload, {
+    retryRecordingTranscription,
   }));
 
   ipcMain.handle('recordings:generate-summary', async (_event, payload = {}) => generateRecordingSummary(payload, {
@@ -317,6 +364,8 @@ module.exports = {
   importAudioFile,
   linkRecordingToNoteHandler,
   registerRecordingsIpc,
+  retryAudioStatusHandler,
+  retryTranscriptionHandler,
   unlinkRecordingFromNoteHandler,
   updateRecordingMetadataHandler,
   updateRecordingTranscriptHandler,

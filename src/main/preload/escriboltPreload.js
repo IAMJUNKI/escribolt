@@ -21,27 +21,29 @@ const dashboardPolicy = {
     'chats:update-metadata',
     'dashboard:consume-pending-menu-commands', 'dashboard:consume-pending-navigation',
     'dashboard:consume-pending-note-navigation', 'dashboard:get-window-state',
+    'dictation-history:clear', 'dictation-history:delete', 'dictation-history:get', 'dictation-history:retry', 'dictation-history:set-retention',
     'export-note-html', 'export-note-markdown', 'export-note-pdf',
     'fetch-pro-temp-deepgram-key', 'fetch-usage-summary', 'fn-listener:get-access-status',
     'get-auth-state', 'get-chats-data', 'get-llm-routing-preview', 'get-notes-data',
-    'get-stt-routing-preview', 'get-ui-settings', 'input-monitoring:open-settings',
-    'input-monitoring:request-access', 'logout', 'meeting-prompt:open-permission-settings',
+    'get-stt-routing-preview', 'get-ui-settings', 'input-monitoring:get-state', 'input-monitoring:open-settings',
+    'input-monitoring:recheck', 'input-monitoring:request-access', 'logout',
     'meeting-prompt:request-permissions', 'microphone:get-access-status',
-    'microphone:open-settings', 'microphone:request-access', 'pro:get-model-options',
+    'microphone:open-settings', 'microphone:request-access', 'permissions:get-host-app', 'pro:get-model-options',
     'record-mode:abort-session', 'record-mode:can-start', 'record-mode:consume-pending-command',
     'record-mode:get-capture-prereq', 'record-mode:start-session', 'record-mode:stop-session',
     'recordings:create-linked-note', 'recordings:delete', 'recordings:generate-summary',
+    'recordings:retry-audio-status', 'recordings:retry-transcription',
     'recordings:get-all', 'recordings:import-audio-file', 'recordings:link-note',
     'recordings:unlink-note', 'recordings:update-metadata', 'recordings:update-transcript',
     'routing:v2:resolve',
     'runtime:local-stt-status', 'runtime:warm-local-stt', 'screen:get-access-status',
     'screen:open-settings', 'screen:request-access', 'shortcuts:get-runtime',
     'sync:get-conflicts', 'sync:get-review', 'sync:review-legacy', 'sync:resolve-conflict', 'sync:run-now',
-    'sync:v2:duplicate-to-current-account', 'sync:v2:set-cloud-policy', 'update-ui-settings',
+    'sync:v2:duplicate-to-current-account', 'sync:v2:set-cloud-policy', 'sync:delete-remote-copy', 'update-ui-settings',
     'updates:download', 'updates:get-state', 'updates:install',
   ],
   send: [
-    'blur-note', 'chat:send', 'create-folder', 'delete-chat', 'delete-folder', 'delete-note',
+    'blur-note', 'chat:send', 'create-folder', 'live-meeting:chat-mirror', 'live-meeting:credits-choice', 'live-meeting:rename-speaker', 'delete-chat', 'delete-folder', 'delete-note',
     'focus-note', 'open-login-flow', 'open-sticky-note', 'record-mode:append-chunk',
     'record-mode:command-listener-ready', 'record-widget:show-speech-error-banner',
     'record-widget:sync-audio', 'record-widget:sync-status', 'rename-folder', 'save-chat', 'save-note',
@@ -49,8 +51,8 @@ const dashboardPolicy = {
   receive: [
     'auth-state-updated', 'chat:chunk', 'chat:done', 'chat:error', 'chat:progress', 'chat:v2:event',
     'chats-updated', 'cloud-trial-exhausted', 'dashboard:menu-command', 'dashboard:navigate',
-    'dashboard:open-note', 'dashboard:window-state', 'notes-updated',
-    'record-mode:command-from-tray', 'recordings-updated', 'recordings:summary-chunk',
+    'dashboard:open-note', 'dashboard:window-state', 'dictation-history:updated', 'input-monitoring:status-changed', 'notes-updated',
+    'record-mode:capture-notice', 'record-mode:command-from-tray', 'record-mode:live-transcript', 'recordings-updated', 'recordings:summary-chunk',
     'runtime:local-stt-status-changed', 'sync:conflict', 'sync:conflicts-updated',
     'sync:status', 'ui-settings-updated', 'updates:state', 'voice-action:status',
   ],
@@ -60,13 +62,13 @@ const dashboardPolicy = {
 const widgetPolicy = {
   invoke: ['get-ui-settings', 'processing-mode:set-feature'],
   send: [
-    'meeting-prompt:dismiss', 'meeting-prompt:ready', 'meeting-prompt:start-recording',
+    'live-meeting:open-window', 'meeting-prompt:dismiss', 'meeting-prompt:ready', 'meeting-prompt:start-recording',
     'promo-banner:intent', 'promo-banner:rendered-state', 'record-processing-widget:ready',
-    'record-widget:resize', 'record-widget:set-ignore-mouse-events', 'record-widget:stop-recording',
+    'live-meeting:credits-choice', 'record-widget:idle-keep', 'record-widget:idle-stop', 'record-widget:resize', 'record-widget:set-ignore-mouse-events', 'record-widget:stop-recording',
     'window-move',
   ],
   receive: [
-    'meeting-prompt:state', 'processing', 'record-mode:show-error-banner', 'record-mode:status',
+    'live-meeting:availability', 'record-mode:credits-prompt', 'record-mode:idle-prompt', 'meeting-prompt:state', 'processing', 'record-mode:show-error-banner', 'record-mode:status',
     'record-mode:system-audio', 'record-processing-widget:state', 'reset', 'set-theme',
     'start-listening', 'transcription-result', 'ui-settings-updated',
   ],
@@ -83,9 +85,21 @@ const stickyPolicy = {
   externalLinks: true,
 };
 
-const policy = surface === 'dashboard'
-  ? dashboardPolicy
-  : (surface === 'widget' ? widgetPolicy : (surface === 'sticky' ? stickyPolicy : null));
+// The live meeting window: transcript updates in, Stop and "open in Escribolt" out.
+const meetingPolicy = {
+  invoke: ['get-ui-settings', 'live-meeting:get-state'],
+  send: ['live-meeting:ask', 'live-meeting:credits-choice', 'live-meeting:open-in-dashboard', 'live-meeting:rename-speaker', 'live-meeting:resume', 'record-widget:stop-recording'],
+  receive: ['live-meeting:state', 'record-mode:live-transcript', 'ui-settings-updated'],
+  externalLinks: false,
+};
+
+const policies = {
+  dashboard: dashboardPolicy,
+  widget: widgetPolicy,
+  sticky: stickyPolicy,
+  meeting: meetingPolicy,
+};
+const policy = Object.prototype.hasOwnProperty.call(policies, surface) ? policies[surface] : null;
 
 if (!policy) {
   throw new Error(`Unknown Escribolt renderer surface: ${surface || '<missing>'}`);

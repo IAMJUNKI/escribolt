@@ -15,6 +15,28 @@ function resolveDeepgramBatchLanguage(model = DEEPGRAM_NOVA3_BATCH_MODEL, langua
     : null;
 }
 
+const STREAM_SAMPLE_RATE = 16000;
+const STREAM_BYTES_PER_SAMPLE = 2;
+
+function normalizeStringList(value) {
+  return Array.isArray(value)
+    ? value.map((entry) => String(entry || '').trim()).filter(Boolean)
+    : [];
+}
+
+function mapDeepgramUtterances(rawUtterances) {
+  if (!Array.isArray(rawUtterances)) return [];
+  return rawUtterances
+    .map((entry) => ({
+      start: Number(entry && entry.start) || 0,
+      end: Number(entry && entry.end) || 0,
+      speaker: Number.isInteger(entry && entry.speaker) ? entry.speaker : 0,
+      transcript: String((entry && entry.transcript) || '').trim(),
+      confidence: Number(entry && entry.confidence) || 0,
+    }))
+    .filter((entry) => entry.transcript);
+}
+
 /**
  * Deepgram WebSocket STT Adapter — connects to Deepgram's real-time
  * and pre-recorded transcription APIs using user-provided keys (BYOK)
@@ -46,10 +68,13 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
     const {
       language = 'multi',
       keyterms = [],
+      languageHints = [],
       model = 'nova-3',
       smartFormat = true,
       interimResults = true,
       endpointing = 100,
+      diarize = false,
+      utteranceEndMs = null,
     } = options;
     const normalizedLanguage = String(language || '').trim() || 'multi';
     const normalizedKeyterms = Array.isArray(keyterms)
@@ -67,7 +92,18 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
       endpointing: String(Number.isFinite(Number(endpointing)) ? Number(endpointing) : 100),
     });
 
+    // Live speaker numbers cost extra on streams; only meetings that may use them ask.
+    if (diarize === true) queryParams.set('diarize', 'true');
+    if (Number.isFinite(Number(utteranceEndMs)) && Number(utteranceEndMs) > 0) {
+      queryParams.set('utterance_end_ms', String(Math.round(Number(utteranceEndMs))));
+    }
     normalizedKeyterms.forEach((entry) => queryParams.append('keyterm', entry));
+    // language_hint is only valid with language=multi (Deepgram ignores or
+    // rejects it otherwise).
+    const normalizedLanguageHints = normalizedLanguage === 'multi'
+      ? normalizeStringList(languageHints)
+      : [];
+    normalizedLanguageHints.forEach((entry) => queryParams.append('language_hint', entry));
     return {
       queryParams,
       normalizedLanguage,
@@ -91,6 +127,7 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
     const { apiKey, model = DEEPGRAM_NOVA3_BATCH_MODEL } = options;
     const language = resolveDeepgramBatchLanguage(model, options.language);
     const fs = require('fs');
+    const path = require('path');
 
     if (!apiKey) {
       throw new Error('No Deepgram API key provided');
@@ -101,8 +138,18 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
     }
 
     const audioBuffer = fs.readFileSync(audioPath);
+    const mimetype = options.mimetype
+      || (['.ogg', '.opus'].includes(path.extname(audioPath).toLowerCase()) ? 'audio/ogg' : 'audio/wav');
 
-    return this.transcribeBuffer(audioBuffer, { apiKey, language, model });
+    return this.transcribeBuffer(audioBuffer, {
+      apiKey,
+      language,
+      model,
+      mimetype,
+      diarize: options.diarize === true,
+      keyterms: options.keyterms,
+      languageHints: options.languageHints,
+    });
   }
 
   /**
@@ -128,6 +175,18 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
       queryParams.set('language', language);
     } else {
       queryParams.set('detect_language', 'true');
+    }
+    // Diarization is included in Deepgram's pre-recorded price.
+    if (options.diarize === true) {
+      queryParams.set('diarize', 'true');
+      queryParams.set('utterances', 'true');
+    }
+    const isNova3 = String(model || '').trim().toLowerCase() === DEEPGRAM_NOVA3_BATCH_MODEL;
+    if (isNova3) {
+      normalizeStringList(options.keyterms).forEach((entry) => queryParams.append('keyterm', entry));
+    }
+    if (isNova3 && language === DEEPGRAM_NOVA3_BATCH_LANGUAGE) {
+      normalizeStringList(options.languageHints).forEach((entry) => queryParams.append('language_hint', entry));
     }
 
     const response = await fetchWithTimeout(
@@ -159,7 +218,9 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
       text: (alternative?.transcript || '').trim(),
       confidence: alternative?.confidence || 0,
       duration: data.metadata?.duration || 0,
-      detectedLanguage: channel?.detected_language || null,
+      // Nova-3 multilingual lists the languages it heard on the alternative.
+      detectedLanguage: channel?.detected_language || alternative?.languages?.[0] || null,
+      utterances: options.diarize === true ? mapDeepgramUtterances(data.results?.utterances) : [],
       model,
       language: language || null,
     };
@@ -178,12 +239,17 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
       authType = 'auto',
       language = 'multi',
       keyterms = [],
+      languageHints = [],
       model = 'nova-3',
       endpoint = 'wss://api.deepgram.com/v1/listen',
+      diarize = false,
+      endpointing = 100,
+      utteranceEndMs = null,
       onTranscript,
       onTurnInfo,
       onError,
       onClose,
+      onUsage,
     } = options;
     const WebSocket = require('ws');
 
@@ -199,6 +265,10 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
       model,
       language,
       keyterms,
+      languageHints,
+      diarize,
+      endpointing,
+      utteranceEndMs,
     });
     const wsUrl = `${endpoint}?${queryParams.toString()}`;
     console.log(`[DeepgramNova3WS] Opening stream model=${model} language=${normalizedLanguage} keyterms=${JSON.stringify(normalizedKeyterms)}`);
@@ -220,6 +290,13 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
     let closeTimer = null;
     let readyTimer = null;
     const pendingAudioChunks = [];
+    // Usage for metering: Deepgram's request id (from the upgrade headers or
+    // the final Metadata message) and the billed duration.
+    const usage = {
+      requestId: '',
+      durationSeconds: null,
+      audioBytesSent: 0,
+    };
     let resolveClosePromise;
     let resolveReadyPromise;
     let rejectReadyPromise;
@@ -243,10 +320,42 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
       markReadyFailed(new Error('Timed out waiting for Deepgram Nova-3 websocket connection'));
     }, 8000);
 
+    ws.on('upgrade', (response) => {
+      const headerValue = response && response.headers ? response.headers['dg-request-id'] : '';
+      if (typeof headerValue === 'string' && headerValue.trim()) {
+        usage.requestId = headerValue.trim();
+      }
+    });
+
+    const getUsageSnapshot = () => ({
+      requestId: usage.requestId,
+      durationSeconds: usage.durationSeconds !== null
+        ? usage.durationSeconds
+        : usage.audioBytesSent / (STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE),
+      reportedByDeepgram: usage.durationSeconds !== null,
+    });
+    let usageEmitted = false;
+    const emitUsageOnce = () => {
+      if (usageEmitted || typeof onUsage !== 'function') return;
+      usageEmitted = true;
+      try {
+        onUsage(getUsageSnapshot());
+      } catch (error) {
+        console.warn('[DeepgramNova3WS] onUsage handler failed:', error && error.message ? error.message : error);
+      }
+    };
+
+    const sendAudio = (chunk) => {
+      ws.send(chunk);
+      if (chunk && typeof chunk.length === 'number') {
+        usage.audioBytesSent += chunk.length;
+      }
+    };
+
     ws.on('open', () => {
       console.log('[DeepgramNova3WS] Connected');
       while (pendingAudioChunks.length) {
-        ws.send(pendingAudioChunks.shift());
+        sendAudio(pendingAudioChunks.shift());
       }
       if (readyTimer) {
         clearTimeout(readyTimer);
@@ -300,6 +409,14 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
               turnIndex: null,
               raw: msg,
             });
+          }
+        } else if (msg.type === 'Metadata') {
+          if (typeof msg.request_id === 'string' && msg.request_id.trim()) {
+            usage.requestId = msg.request_id.trim();
+          }
+          const duration = Number(msg.duration);
+          if (Number.isFinite(duration) && duration >= 0) {
+            usage.durationSeconds = duration;
           }
         } else if (msg.type === 'Error') {
           const description = typeof msg.description === 'string' ? msg.description : 'Deepgram Nova-3 runtime error';
@@ -360,6 +477,7 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
         const suffix = reasonText ? `: ${reasonText}` : '';
         onError(new Error(`Deepgram Nova-3 websocket closed unexpectedly (code ${code}${suffix})`));
       }
+      emitUsageOnce();
       if (onClose) onClose(code, reasonText, { expectedClose });
       if (resolveClosePromise) {
         resolveClosePromise({ code, reason: reasonText });
@@ -369,7 +487,7 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
     return {
       send: (audioChunk) => {
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(audioChunk);
+          sendAudio(audioChunk);
         } else if (ws.readyState === WebSocket.CONNECTING) {
           pendingAudioChunks.push(audioChunk);
         }
@@ -391,11 +509,29 @@ class DeepgramWebSocketSttAdapter extends BaseSttAdapter {
         }
         return closePromise;
       },
+      /** Hold the stream open while no audio is sent (meeting silence); KeepAlive carries no audio. */
+      keepAlive: () => {
+        if (!closeRequested && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'KeepAlive' }));
+        }
+      },
+      /** Ask Deepgram to return what it has heard so far (e.g. when audio pauses). */
+      finalize: () => {
+        if (!closeRequested && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'Finalize' }));
+        }
+      },
       waitForReady: () => readyPromise,
       waitForClose: () => closePromise,
       getState: () => ws.readyState,
+      /**
+       * Usage for this stream. Prefer Deepgram's reported duration; fall back
+       * to the amount of 16 kHz linear16 audio we sent.
+       */
+      getUsage: getUsageSnapshot,
     };
   }
 }
 
 module.exports = DeepgramWebSocketSttAdapter;
+module.exports.mapDeepgramUtterances = mapDeepgramUtterances;

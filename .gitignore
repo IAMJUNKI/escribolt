@@ -3,6 +3,7 @@ node_modules/
 build/
 build-pyinstaller/
 dist/
+dist-*/
 *.dmg
 *.zip
 *.blockmap
@@ -33,6 +34,7 @@ pip-delete-this-directory.txt
 DerivedData/
 /native/macos-fn-key-helper/bin/
 /native/macos-loopback-helper/bin/
+/native/macos-mic-activity-helper/bin/
 
 # IDEs
 .idea/

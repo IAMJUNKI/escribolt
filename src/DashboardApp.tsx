@@ -1,23 +1,35 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlignLeft, BookOpen, Cloud, Ear, FileText, KeyRound, Keyboard, Link2, Lock, Mic, Save, Search, Settings, Sparkles, Trash2, User, Plus, X, ExternalLink, ChevronDown, PanelLeft, PanelLeftInactive, SlidersHorizontal, Loader2, MessageCircle, Send, Upload, Unlink, Folder as FolderGlyph, FolderPlus, MoreHorizontal, Pin, PinOff, Pencil, RefreshCw } from 'lucide-react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AlignLeft, Lightbulb, BookOpen, Cloud, Ear, FileText, KeyRound, Keyboard, Lock, Mic, Search, Settings, Sparkles, Trash2, User, Plus, X, ExternalLink, ChevronDown, PanelLeft, PanelLeftInactive, SlidersHorizontal, Loader2, MessageCircle, Send, Upload, Unlink, Folder as FolderGlyph, FolderPlus, MoreHorizontal, Pin, PinOff, Pencil, RefreshCw, SpellCheck, History as HistoryIcon } from 'lucide-react';
 import {
     Briefcase, Building, Clipboard, Calendar, LayoutList, Award, Trophy, Target, Star, Bookmark, Tag,
     Code, Terminal, Cpu, Database, Globe, Wifi, Key, Shield, Unlock, PenTool, Paintbrush,
     Image as ImageIcon, Video, Music, Headphones, Volume2, Flame, MessageSquare, Mail, Share2, Users,
     Heart, Smile, Compass, MapPin, GraduationCap, School, ShoppingBag, CreditCard, Activity,
     Pill, Gift, Bell, Sun, Moon, Wind, Umbrella, TreePine, Leaf, Coffee, Wine, Pizza, Utensils,
-    FolderOpen, ChevronRight
+    FolderOpen, ChevronRight, FileOutput
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
+import RecordingConsentModal from './components/RecordingConsentModal';
+import { PermissionToast, usePermissionPrompts } from './components/PermissionToast';
+import LiveTranscriptView, { LIVE_TRANSCRIPT_EVENT, type LiveTranscriptUpdate } from './components/LiveTranscriptPanel';
+import { SpeakerParagraphs, parseSpeakerTranscript, renameSpeakerInTranscript } from './components/SpeakerTranscript';
+import CopyTextButton from './components/CopyTextButton';
+import DictationHistoryPanel from './components/DictationHistory';
+import { MeetingAskBar, MeetingChatArea, MeetingChatEmptyState, MeetingFloatingBadge, MeetingRecordButton, meetingAskPlaceholder } from './components/MeetingChat';
 import HoverTooltip from './components/HoverTooltip';
 import MarkdownEditor from './components/MarkdownEditor';
 import GlobalAskTab from './components/GlobalAskTab';
 import ProductTour, { ProductTourStep } from './components/ProductTour';
+import RecordingPrivacyReceipt from './components/RecordingPrivacyReceipt';
 import UnifiedHeader from './components/UnifiedHeader';
+import MarkdownListItem from './components/MarkdownListItem';
+import TitleTextarea from './components/TitleTextarea';
+import { Keycap } from './components/SettingsWorkflowControls';
+import { SegmentedButton } from './components/SpeechLanguageControls';
 import type {
     AskMessage,
     GlobalAskContextOption,
@@ -29,13 +41,13 @@ import type {
 import { formatDurationCompactMs, formatDurationMs, formatTimestampLabel, formatTimeCompact } from './utils/format';
 import SettingsGeneralPage from './pages/SettingsGeneralPage';
 import SettingsAIEnginePage from './pages/SettingsAIEnginePage';
+import SettingsApiKeysPage from './pages/SettingsApiKeysPage';
 import SettingsAccountPage from './pages/SettingsAccountPage';
 import SettingsDictationPage from './pages/SettingsDictationPage';
+import SettingsDictionaryPage from './pages/SettingsDictionaryPage';
 import SettingsQuickNotesPage from './pages/SettingsQuickNotesPage';
 import SettingsRecordingsPage from './pages/SettingsRecordingsPage';
-import SettingsChatsPage from './pages/SettingsChatsPage';
 import SettingsShortcutsPage from './pages/SettingsShortcutsPage';
-import SettingsStorageSyncPage from './pages/SettingsStorageSyncPage';
 import OnboardingPage from './pages/OnboardingPage';
 import {
     DEFAULT_RECORDING_SUMMARY_LANGUAGE,
@@ -45,11 +57,14 @@ import type {
     SectionId,
     RecordModeStatus, RecordModeCaptureEngine,
     RecordingNoticeLevel, UiSettings, AuthState,
-    RecordingItem, RecordingNotice, SyncConflict, Note, NotesData, Folder, SidebarPinnedItem, ShortcutSettings, ChatSession,
+    RecordingItem, RecordingNotice, RecordingNoticeAction, SyncConflict, Note, NotesData, Folder, SidebarPinnedItem, ShortcutSettings, ChatSession,
     StickyNoteDefaultPlacement, StickyNoteColorId, ThemeId, CustomByokProvider,
 } from './types';
 import { ipcRenderer, openExternal, platform } from './electronBridge';
 import { classifyMarkdownUrl, markdownUrlTransform } from './security/urlPolicy';
+
+// Recordings are presented to users as "Meetings"; one icon everywhere a meeting item is shown.
+const MeetingIcon = Users;
 
 const colorPalette: Record<string, { color: string; bg: string }> = {
     gray: { color: 'var(--general-secondary-text, #929292)', bg: 'rgba(146, 146, 146, 0.12)' },
@@ -255,6 +270,8 @@ const DEFAULT_SETTINGS: UiSettings = {
     launchAtLogin: false,
     quickNotePopupEnabled: true,
     meetingPromptEnabled: false,
+    meetingPromptConsentGranted: false,
+    recordingConsentGranted: false,
     stickyNoteDefaultPlacement: 'top-right',
     stickyNoteDefaultColorId: 'yellow',
     model: 'qwen',
@@ -295,7 +312,7 @@ const DEFAULT_SETTINGS: UiSettings = {
     syncSettings: {
         autoSyncEnabled: true,
         intervalMs: 300000,
-        strictPrivacyMode: false,
+        strictPrivacyMode: true,
     },
     shortcuts: { ...DEFAULT_SHORTCUTS },
 };
@@ -387,6 +404,12 @@ type ProModelOption = {
     contextWindowTokens: number | null;
 };
 
+const DEFAULT_PRO_MODEL_OPTIONS: ProModelOption[] = [
+    { id: 'hercules', label: 'Hercules', helperText: 'Fast managed reasoning', contextWindowTokens: null },
+    { id: 'atlas', label: 'Atlas', helperText: 'Deeper managed reasoning', contextWindowTokens: null },
+    { id: 'zeus', label: 'Zeus', helperText: 'Maximum managed reasoning', contextWindowTokens: null },
+];
+
 function formatProModelAliasLabel(alias: string): string {
     const parts = String(alias || '')
         .trim()
@@ -399,7 +422,7 @@ function formatProModelAliasLabel(alias: string): string {
         .join(' ');
 }
 
-function normalizeProModelOptions(rawOptions: any, fallbackAlias: string): ProModelOption[] {
+function normalizeProModelOptions(rawOptions: any): ProModelOption[] {
     const source = Array.isArray(rawOptions) ? rawOptions : [];
     const seen = new Set<string>();
     const normalized = source
@@ -413,7 +436,7 @@ function normalizeProModelOptions(rawOptions: any, fallbackAlias: string): ProMo
             return {
                 id,
                 label,
-                helperText: helperText || 'Managed alias',
+                helperText: helperText,
                 contextWindowTokens: Number.isFinite(contextWindowCandidate) && contextWindowCandidate > 0
                     ? Math.floor(contextWindowCandidate)
                     : null,
@@ -422,13 +445,7 @@ function normalizeProModelOptions(rawOptions: any, fallbackAlias: string): ProMo
         .filter((entry): entry is ProModelOption => !!entry);
 
     if (normalized.length) return normalized;
-    const fallbackId = String(fallbackAlias || '').trim().toLowerCase() || 'default';
-    return [{
-        id: fallbackId,
-        label: formatProModelAliasLabel(fallbackId),
-        helperText: 'Managed alias',
-        contextWindowTokens: null,
-    }];
+    return DEFAULT_PRO_MODEL_OPTIONS;
 }
 
 function clampSidebarWidth(value: number): number {
@@ -459,6 +476,7 @@ const markdownComponents = {
         );
     },
     img: () => null,
+    li: MarkdownListItem,
 };
 
 function RecordingSummaryAnimation({ streamingSummaryText }: { streamingSummaryText: string }) {
@@ -711,6 +729,12 @@ function normalizeSettings(loaded: Partial<UiSettings> = {}): UiSettings {
         meetingPromptEnabled: typeof loaded.meetingPromptEnabled === 'boolean'
             ? !!loaded.meetingPromptEnabled
             : DEFAULT_SETTINGS.meetingPromptEnabled,
+        meetingPromptConsentGranted: typeof (loaded as any).meetingPromptConsentGranted === 'boolean'
+            ? !!(loaded as any).meetingPromptConsentGranted
+            : DEFAULT_SETTINGS.meetingPromptConsentGranted,
+        recordingConsentGranted: typeof (loaded as any).recordingConsentGranted === 'boolean'
+            ? !!(loaded as any).recordingConsentGranted
+            : DEFAULT_SETTINGS.recordingConsentGranted,
         stickyNoteDefaultPlacement: normalizeStickyNoteDefaultPlacement((loaded as any).stickyNoteDefaultPlacement),
         stickyNoteDefaultColorId: normalizeStickyNoteColorId((loaded as any).stickyNoteDefaultColorId),
         aiEngine: {
@@ -818,6 +842,14 @@ function buildGlobalAskContextSelectionFromOptionId(optionId: string): { kind: '
     return null;
 }
 
+/** The meeting id when a chat's only context is one meeting (a meeting chat), else ''. */
+function getSoleMeetingContextId(chat: { contextOptionIds?: string[] }): string {
+    const ids = Array.isArray(chat.contextOptionIds) ? chat.contextOptionIds : [];
+    if (ids.length !== 1) return '';
+    const match = /^ctx:recording:(.+)$/.exec(ids[0]);
+    return match ? match[1] : '';
+}
+
 type LibraryFilter = 'all' | 'notes' | 'recordings' | 'chats' | 'private' | 'cloud';
 type LibraryItem = {
     type: 'note' | 'recording' | 'chat';
@@ -908,7 +940,19 @@ type ChatRunSnapshotV2 = {
     error?: string;
 };
 
-const SETTINGS_TAB_KEYS = ['general', 'account', 'storageSync', 'dictation', 'quickNotes', 'recordings', 'chats', 'ai', 'shortcuts'] as const;
+/** A meeting's transcript as plain text; while live, the newest words (resumed part first). */
+function resolveMeetingTranscriptForCopy(
+    recording: { id: string; transcript?: string; liveStatus?: string } | null | undefined,
+    live: LiveTranscriptUpdate | null,
+) {
+    if (!recording) return '';
+    if (recording.liveStatus === 'live' && live && live.recordingId === recording.id) {
+        return [live.previousText, live.text].map((part) => String(part || '').trim()).filter(Boolean).join('\n\n');
+    }
+    return String(recording.transcript || '');
+}
+
+const SETTINGS_TAB_KEYS = ['general', 'account', 'dictation', 'recordings', 'dictionary', 'history', 'quickNotes', 'ai', 'apiKeys', 'shortcuts'] as const;
 type SettingsTabKey = typeof SETTINGS_TAB_KEYS[number];
 type SettingsTabMeta = {
     key: SettingsTabKey;
@@ -918,6 +962,9 @@ type SettingsTabMeta = {
     isolated?: boolean;
 };
 
+/** resumeRecordingId continues a finished meeting instead of starting a new one. */
+type RecordStartOptions = { preapproved?: boolean; resumeRecordingId?: string };
+
 type DashboardNavigationPayload = {
     type?: 'note' | 'recording' | 'chat' | 'settings';
     id?: string;
@@ -925,7 +972,9 @@ type DashboardNavigationPayload = {
 };
 
 function resolveSettingsTabKey(rawTab: unknown): SettingsTabKey | null {
-    const tab = String(rawTab || '').trim();
+    const rawKey = String(rawTab || '').trim();
+    // Settings > Chats was removed; where chats run and their model are in AI Engine.
+    const tab = rawKey === 'chats' ? 'ai' : rawKey;
     return SETTINGS_TAB_KEYS.includes(tab as SettingsTabKey) ? (tab as SettingsTabKey) : null;
 }
 
@@ -967,6 +1016,7 @@ type ShortcutsRuntimeStatus = {
         fnListenerEnabled: boolean;
         fnListenerAvailable: boolean;
         fnListenerReason: string;
+        inputMonitoring?: { status: string; hostApp?: string; isDevelopment?: boolean } | null;
     };
     localSpeech?: {
         isLocalRoute?: boolean;
@@ -1269,10 +1319,13 @@ export default function DashboardApp() {
     const [keyDrafts, setKeyDrafts] = useState<ApiKeyDrafts>(EMPTY_API_KEY_DRAFTS);
     const [isSavingKeys, setIsSavingKeys] = useState(false);
     const [isLoading, setIsLoading] = useState(true);
-    const [sttPlan, setSttPlan] = useState<any>(null);
-    const [llmPlan, setLlmPlan] = useState<any>(null);
     const [apiKeySaveMessage, setApiKeySaveMessage] = useState<string>('');
     const [recordModeStatus, setRecordModeStatus] = useState<RecordModeStatus>('idle');
+    const [liveTranscript, setLiveTranscript] = useState<LiveTranscriptUpdate | null>(null);
+    const [openPlanTableRequested, setOpenPlanTableRequested] = useState(false);
+    const handlePlanTableOpened = useCallback(() => setOpenPlanTableRequested(false), []);
+    // The meeting being recorded right now (live or resumed), for its Stop button.
+    const [recordingMeetingId, setRecordingMeetingId] = useState('');
     const [recordModeError, setRecordModeError] = useState<string>('');
     const [, setRecordModeMeta] = useState<string>('');
     const [recordingNotices, setRecordingNotices] = useState<RecordingNotice[]>([]);
@@ -1287,6 +1340,8 @@ export default function DashboardApp() {
     const [resolvingSyncConflictKeys, setResolvingSyncConflictKeys] = useState<string[]>([]);
     const [resolvedSyncConflictKeys, setResolvedSyncConflictKeys] = useState<string[]>([]);
     const [isRecordingCaptureSettingsOpen, setIsRecordingCaptureSettingsOpen] = useState(false);
+    const [isRecordingConsentModalOpen, setIsRecordingConsentModalOpen] = useState(false);
+    const [pendingRecordStart, setPendingRecordStart] = useState<RecordStartOptions | null>(null);
     const [notesData, setNotesData] = useState<NotesData>({ folders: [], notes: [] });
     const [recordings, setRecordings] = useState<RecordingItem[]>([]);
     const [chatsData, setChatsData] = useState<{ chats: ChatSession[] }>({ chats: [] });
@@ -1317,6 +1372,7 @@ export default function DashboardApp() {
     const [librarySearch, setLibrarySearch] = useState('');
     const [isLibrarySearchOpen, setIsLibrarySearchOpen] = useState(false);
     const [openedSearchFromTabs, setOpenedSearchFromTabs] = useState(false);
+    const [librarySearchActiveIndex, setLibrarySearchActiveIndex] = useState(0);
     const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
     const [isProductTourOpen, setIsProductTourOpen] = useState(false);
     const [hasAutoStartedProductTour, setHasAutoStartedProductTour] = useState(false);
@@ -1362,7 +1418,7 @@ export default function DashboardApp() {
     const [recordingDraftDirty, setRecordingDraftDirty] = useState(false);
     const [recordingActionError, setRecordingActionError] = useState('');
     const [noteActionError, setNoteActionError] = useState('');
-    const [isSavingRecordingDraft, setIsSavingRecordingDraft] = useState(false);
+    const [deletingRemoteCopyKey, setDeletingRemoteCopyKey] = useState<string | null>(null);
     const [isDeletingRecording, setIsDeletingRecording] = useState(false);
     const [summarizingRecordingId, setSummarizingRecordingId] = useState<string | null>(null);
     const [globalAskMessages, setGlobalAskMessages] = useState<AskMessage[]>([]);
@@ -1382,6 +1438,24 @@ export default function DashboardApp() {
 
     const chatRuntimeByIdRef = useRef<Map<string, ChatRuntimeView>>(new Map());
 
+    // Meeting chat panel: shows one chat thread next to a meeting transcript.
+    const [isMeetingChatOpen, setIsMeetingChatOpen] = useState(false);
+    // Per meeting, which conversation the panel shows ('' = a new, unsent conversation).
+    const [meetingChatSelectionByRecordingId, setMeetingChatSelectionByRecordingId] = useState<Record<string, string>>({});
+    const [meetingChatRuntime, setMeetingChatRuntime] = useState<ChatRuntimeView | null>(null);
+    const [meetingChatDraft, setMeetingChatDraft] = useState('');
+    const meetingChatIdRef = useRef<string | null>(null);
+    // Meetings whose chats are expanded in the sidebar's Chats section.
+    const [expandedMeetingChatGroups, setExpandedMeetingChatGroups] = useState<Set<string>>(() => new Set());
+    const toggleMeetingChatGroup = useCallback((recordingId: string) => {
+        setExpandedMeetingChatGroups((previous) => {
+            const next = new Set(previous);
+            if (next.has(recordingId)) next.delete(recordingId);
+            else next.add(recordingId);
+            return next;
+        });
+    }, []);
+
     const showChatRuntime = useCallback((runtime: ChatRuntimeView) => {
         setGlobalAskMessages(runtime.messages);
         setGlobalAskDraft(runtime.draft);
@@ -1394,6 +1468,9 @@ export default function DashboardApp() {
         chatRuntimeByIdRef.current.set(runtime.chatId, runtime);
         if (activeLibraryTabKeyRef.current === `ask:${runtime.chatId}`) {
             showChatRuntime(runtime);
+        }
+        if (meetingChatIdRef.current === runtime.chatId) {
+            setMeetingChatRuntime(runtime);
         }
     }, [showChatRuntime]);
 
@@ -1569,8 +1646,38 @@ export default function DashboardApp() {
     const [chatToSyncToCloud, setChatToSyncToCloud] = useState<ChatSession | null>(null);
     const [recordingToSyncToCloud, setRecordingToSyncToCloud] = useState<{ id: string; title: string } | null>(null);
     const [isSelectedNoteMenuOpen, setIsSelectedNoteMenuOpen] = useState(false);
+    // Note menu › Export: opens beside the menu, or inside it when there is no room on the left.
+    const [noteExportSubmenuPlacement, setNoteExportSubmenuPlacement] = useState<'left' | 'inline' | null>(null);
+    const noteExportItemRef = useRef<HTMLDivElement | null>(null);
+    const openNoteExportSubmenu = useCallback(() => {
+        const item = noteExportItemRef.current;
+        const left = item?.getBoundingClientRect().left ?? 0;
+        // The sidebar sits above the content area, so only the content area counts as room.
+        const areaLeft = item?.closest('main')?.getBoundingClientRect().left ?? 0;
+        // A menu that scrolls would clip a side submenu, so it opens inside the menu then too.
+        const panel = item?.closest('.es-menu') as HTMLElement | null;
+        const panelScrolls = !!panel && panel.scrollHeight > panel.clientHeight + 1;
+        setNoteExportSubmenuPlacement(!panelScrolls && left - areaLeft >= 176 + 8 ? 'left' : 'inline');
+    }, []);
+    useEffect(() => {
+        if (!isSelectedNoteMenuOpen) setNoteExportSubmenuPlacement(null);
+    }, [isSelectedNoteMenuOpen]);
     const [isSelectedChatMenuOpen, setIsSelectedChatMenuOpen] = useState(false);
     const [isSelectedRecordingMenuOpen, setIsSelectedRecordingMenuOpen] = useState(false);
+    // Header action menus never run past the bottom of a short window: they scroll instead.
+    useLayoutEffect(() => {
+        if (!isSelectedNoteMenuOpen && !isSelectedChatMenuOpen && !isSelectedRecordingMenuOpen) return;
+        document.querySelectorAll<HTMLElement>('.es-menu[data-fit-viewport="true"]').forEach((menu) => {
+            menu.style.maxHeight = '';
+            menu.style.overflowY = '';
+            const rect = menu.getBoundingClientRect();
+            const available = Math.floor(window.innerHeight - rect.top - 8);
+            if (rect.height > available) {
+                menu.style.maxHeight = `${Math.max(available, 160)}px`;
+                menu.style.overflowY = 'auto';
+            }
+        });
+    }, [isSelectedNoteMenuOpen, isSelectedChatMenuOpen, isSelectedRecordingMenuOpen, noteExportSubmenuPlacement]);
     const [activeHeaderSpaceSwitcherFolderId, setActiveHeaderSpaceSwitcherFolderId] = useState<string | null>(null);
     const [headerSpaceHoverPath, setHeaderSpaceHoverPath] = useState<string[]>([]);
     const [headerSpacePanelAnchorsByFolderId, setHeaderSpacePanelAnchorsByFolderId] = useState<Record<string, { left: number; top: number }>>({});
@@ -1588,7 +1695,7 @@ export default function DashboardApp() {
     const skipFolderRenameBlurRef = useRef(false);
     const skipRecordingRenameBlurRef = useRef(false);
     const topBarRef = useRef<HTMLDivElement | null>(null);
-    const selectedNoteTitleInputRef = useRef<HTMLInputElement | null>(null);
+    const selectedNoteTitleInputRef = useRef<HTMLTextAreaElement | null>(null);
     const selectedNoteMenuRef = useRef<HTMLDivElement | null>(null);
     const selectedChatMenuRef = useRef<HTMLDivElement | null>(null);
     const selectedRecordingMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1596,11 +1703,11 @@ export default function DashboardApp() {
     const tabStripViewportRef = useRef<HTMLDivElement | null>(null);
     const activeLibraryTabRef = useRef<HTMLDivElement | null>(null);
     const librarySearchPopoverRef = useRef<HTMLDivElement | null>(null);
+    const librarySearchInputRef = useRef<HTMLInputElement | null>(null);
     const sidebarItemMenuRef = useRef<HTMLDivElement | null>(null);
     const moveToFolderPopoverRef = useRef<HTMLDivElement | null>(null);
     const productTourCreatedNoteIdRef = useRef<string | null>(null);
     const closedLibraryTabsRef = useRef<LibraryTab[]>([]);
-    const recordingTranscriptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
     const recordModeSessionIdRef = useRef<string | null>(null);
     const recordModeStreamRef = useRef<MediaStream | null>(null);
     const recordModeRecorderRef = useRef<MediaRecorder | null>(null);
@@ -1608,7 +1715,15 @@ export default function DashboardApp() {
     const recordModeStopRequestedRef = useRef(false);
     const loopbackUnsupportedRef = useRef(false);
     const loopbackUnsupportedReasonRef = useRef<string>('');
-    const startRecordModeCaptureRef = useRef<(options?: { preapproved?: boolean }) => void>(() => undefined);
+    const startRecordModeCaptureRef = useRef<(options?: RecordStartOptions) => void>(() => undefined);
+    // A question asked from the live meeting window, sent once that meeting is open here.
+    const pendingMeetingAskRef = useRef<{ recordingId: string; prompt: string } | null>(null);
+    const openLibraryItemTabRef = useRef<(recordingId: string) => void>(() => undefined);
+    // The meeting the live meeting window shows; its chat is mirrored there.
+    const liveWindowRecordingIdRef = useRef<string>('');
+    const sendMeetingChatMessageRef = useRef<(prompt: string) => void>(() => undefined);
+    const transcribeLiveMeetingLocallyRef = useRef<(recordingId: string, options?: { notifyMain?: boolean }) => Promise<void>>(async () => undefined);
+    const openPlansForLiveMeetingRef = useRef<(recordingId: string, options?: { notifyMain?: boolean }) => void>(() => undefined);
     const stopRecordModeCaptureRef = useRef<() => void>(() => undefined);
     const recordingDraftTargetIdRef = useRef<string | null>(null);
     const recordModeMeterContextRef = useRef<AudioContext | null>(null);
@@ -1659,6 +1774,7 @@ export default function DashboardApp() {
     }, [unreadRecordingIds]);
 
     const showAiEngineInSettings = true;
+    const isByokSettingsMode = settings.mode === 'byok';
     const settingsTabItems = useMemo<SettingsTabMeta[]>(() => {
         const tabs: SettingsTabMeta[] = [
             {
@@ -1674,15 +1790,27 @@ export default function DashboardApp() {
                 visible: true,
             },
             {
-                key: 'storageSync',
-                label: 'Storage & Sync',
-                icon: Cloud,
-                visible: true,
-            },
-            {
                 key: 'dictation',
                 label: 'Dictation',
                 icon: Ear,
+                visible: true,
+            },
+            {
+                key: 'recordings',
+                label: 'Meetings',
+                icon: MeetingIcon,
+                visible: true,
+            },
+            {
+                key: 'dictionary',
+                label: 'Dictionary',
+                icon: SpellCheck,
+                visible: true,
+            },
+            {
+                key: 'history',
+                label: 'History',
+                icon: HistoryIcon,
                 visible: true,
             },
             {
@@ -1692,22 +1820,17 @@ export default function DashboardApp() {
                 visible: true,
             },
             {
-                key: 'recordings',
-                label: 'Recordings',
-                icon: Mic,
-                visible: true,
-            },
-            {
-                key: 'chats',
-                label: 'Chats',
-                icon: MessageCircle,
-                visible: true,
-            },
-            {
                 key: 'ai',
                 label: 'AI Engine',
-                icon: KeyRound,
+                icon: Sparkles,
                 visible: showAiEngineInSettings,
+            },
+            {
+                // Only relevant when the cloud provider is your own API keys.
+                key: 'apiKeys',
+                label: 'API Keys',
+                icon: KeyRound,
+                visible: showAiEngineInSettings && isByokSettingsMode,
             },
             {
                 key: 'shortcuts',
@@ -1718,12 +1841,14 @@ export default function DashboardApp() {
             },
         ];
         return tabs.filter((tab) => tab.visible);
-    }, [showAiEngineInSettings]);
+    }, [showAiEngineInSettings, isByokSettingsMode]);
     useEffect(() => {
-        if (!showAiEngineInSettings && activeSettingsTab === 'ai') {
+        if (!showAiEngineInSettings && (activeSettingsTab === 'ai' || activeSettingsTab === 'apiKeys')) {
             setActiveSettingsTab('general');
+        } else if (!isByokSettingsMode && activeSettingsTab === 'apiKeys') {
+            setActiveSettingsTab('ai');
         }
-    }, [showAiEngineInSettings, activeSettingsTab]);
+    }, [showAiEngineInSettings, isByokSettingsMode, activeSettingsTab]);
 
     useEffect(() => {
         if (activeSection === 'ai' || activeSection === 'general' || activeSection === 'settings' || activeSection === 'account') {
@@ -1859,7 +1984,7 @@ export default function DashboardApp() {
         }
     }, []);
 
-    const pushRecordingNotice = useCallback((level: RecordingNoticeLevel, message: string) => {
+    const pushRecordingNotice = useCallback((level: RecordingNoticeLevel, message: string, action?: RecordingNoticeAction) => {
         const cleanMessage = String(message || '').trim();
         if (!cleanMessage) return;
 
@@ -1874,7 +1999,7 @@ export default function DashboardApp() {
             const withoutExisting = existing
                 ? previous.filter((notice) => notice.id !== existing.id)
                 : previous;
-            return [{ ...nextNotice, createdAt: Date.now() }, ...withoutExisting].slice(0, 6);
+            return [{ ...nextNotice, action, createdAt: Date.now() }, ...withoutExisting].slice(0, 6);
         });
     }, []);
 
@@ -1940,11 +2065,17 @@ export default function DashboardApp() {
         });
     }, []);
 
-    const setRecordModeErrorWithNotice = useCallback((message: string) => {
+    const setRecordModeErrorWithNotice = useCallback((message: string, action?: RecordingNoticeAction) => {
         const cleanMessage = String(message || '').trim() || 'Record mode processing failed';
         setRecordModeError(cleanMessage);
-        pushRecordingNotice('error', cleanMessage);
+        pushRecordingNotice('error', cleanMessage, action);
     }, [pushRecordingNotice]);
+
+    const runRecordingNoticeAction = useCallback((action: RecordingNoticeAction) => {
+        if (action === 'open-screen-recording-settings') {
+            void ipcRenderer.invoke('screen:open-settings');
+        }
+    }, []);
 
     useEffect(() => {
         let mounted = true;
@@ -1983,16 +2114,10 @@ export default function DashboardApp() {
             setShortcutsRuntime((shortcutsRuntimeResult && typeof shortcutsRuntimeResult === 'object')
                 ? (shortcutsRuntimeResult as ShortcutsRuntimeStatus)
                 : { status: 'error', message: 'Invalid shortcuts runtime response.' });
-            const fallbackAlias = String(
-                (loadedSettings as any)?.aiEngine?.llmModel
-                || (loadedSettings as any)?.aiEngine?.summaryModel
-                || '',
-            ).trim();
             const runtimeModelOptions = normalizeProModelOptions(
                 proModelsResult && proModelsResult.status === 'success'
                     ? proModelsResult.models
                     : [],
-                fallbackAlias,
             );
             setProModelOptions(runtimeModelOptions);
             setIsLoading(false);
@@ -2053,41 +2178,6 @@ export default function DashboardApp() {
             setKeyDrafts(EMPTY_API_KEY_DRAFTS);
         }
     }, [settings.mode]);
-
-    useEffect(() => {
-        if (isLoading) return;
-        ipcRenderer.invoke('get-stt-routing-preview', {
-            intent: 'transcription',
-        }).then((plan: any) => {
-            setSttPlan(plan);
-        }).catch(() => {
-            setSttPlan(null);
-        });
-        ipcRenderer.invoke('get-llm-routing-preview', {
-            intent: 'recording-summary',
-            providerOverride: settings.aiEngine.summaryProvider,
-        }).then((plan: any) => {
-            setLlmPlan(plan);
-        }).catch(() => {
-            setLlmPlan(null);
-        });
-    }, [
-        isLoading,
-        settings.aiEngine.sttProvider,
-        settings.aiEngine.sttTranscriptionMode,
-        settings.aiEngine.sttStreamingProfile,
-        settings.aiEngine.sttNova3Language,
-        settings.aiEngine.localSttLanguageMode,
-        settings.aiEngine.localSttLanguage,
-        settings.aiEngine.llmProvider,
-        settings.aiEngine.summaryProvider,
-        settings.aiEngine.llmModel,
-        settings.aiEngine.summaryModel,
-        settings.processingModes.dictation,
-        settings.processingModes.meetingTranscription,
-        settings.processingModes.aiActions,
-        settings.processingModes.summaries,
-    ]);
 
     useEffect(() => {
         ipcRenderer.send('record-widget:sync-status', { status: recordModeStatus });
@@ -2335,6 +2425,50 @@ export default function DashboardApp() {
         }
     }, []);
 
+    const permissionPrompts = usePermissionPrompts({
+        onInputMonitoringChange: () => { void refreshShortcutsRuntime(); },
+    });
+
+    useEffect(() => {
+        // Capture problems people would otherwise not notice (see recordModeSession.js).
+        const handleCaptureNotice = (_event: any, notice: { kind?: string } = {}) => {
+            if (notice?.kind === 'awaiting-system-audio') permissionPrompts.showSystemAudioDialog();
+            if (notice?.kind === 'system-audio-ready') permissionPrompts.hideSystemAudioDialog();
+            if (notice?.kind === 'microphone-missing') permissionPrompts.showMicrophonePrompt();
+        };
+        try {
+            ipcRenderer.on('record-mode:capture-notice', handleCaptureNotice);
+        } catch (_error) {
+            return undefined;
+        }
+        return () => {
+            ipcRenderer.removeListener('record-mode:capture-notice', handleCaptureNotice);
+        };
+    }, [permissionPrompts.showSystemAudioDialog, permissionPrompts.hideSystemAudioDialog, permissionPrompts.showMicrophonePrompt]);
+
+    useEffect(() => {
+        const handleLiveTranscript = (_event: any, update: LiveTranscriptUpdate) => {
+            if (update && Array.isArray(update.paragraphs)) setLiveTranscript(update);
+        };
+        try {
+            ipcRenderer.on(LIVE_TRANSCRIPT_EVENT, handleLiveTranscript);
+        } catch (error) {
+            console.warn('[live-transcript] Could not subscribe:', error);
+            return undefined;
+        }
+        return () => {
+            ipcRenderer.removeListener(LIVE_TRANSCRIPT_EVENT, handleLiveTranscript);
+        };
+    }, []);
+
+    useEffect(() => {
+        // The saved meeting takes over once processing ends.
+        if (recordModeStatus === 'idle' || recordModeStatus === 'done' || recordModeStatus === 'error') {
+            setLiveTranscript(null);
+            setRecordingMeetingId('');
+        }
+    }, [recordModeStatus]);
+
     useEffect(() => {
         if (isLoading) return () => undefined;
 
@@ -2509,6 +2643,32 @@ export default function DashboardApp() {
         }
     }, [isLibrarySearchOpen]);
 
+    // Sidebar row menus open below their row; near the bottom of a short window they flip above it.
+    useLayoutEffect(() => {
+        const menu = sidebarItemMenuRef.current;
+        if (!sidebarMenuTarget || !menu) return;
+        menu.style.top = '';
+        menu.style.bottom = '';
+        // The sidebar list scrolls, so the menu is clipped by that container, not only the window.
+        let clipTop = 0;
+        let clipBottom = window.innerHeight;
+        for (let node = menu.parentElement; node; node = node.parentElement) {
+            const overflowY = window.getComputedStyle(node).overflowY;
+            if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'hidden') {
+                const box = node.getBoundingClientRect();
+                clipTop = Math.max(clipTop, box.top);
+                clipBottom = Math.min(clipBottom, box.bottom);
+                break;
+            }
+        }
+        const rect = menu.getBoundingClientRect();
+        const anchor = (menu.offsetParent as HTMLElement | null)?.getBoundingClientRect();
+        if (rect.bottom > clipBottom - 4 && anchor && anchor.top - rect.height - 4 >= clipTop + 4) {
+            menu.style.top = 'auto';
+            menu.style.bottom = 'calc(100% + 4px)';
+        }
+    }, [sidebarMenuTarget]);
+
     useEffect(() => {
         if (!sidebarMenuTarget) return;
         const handlePointerDown = (event: MouseEvent) => {
@@ -2675,6 +2835,42 @@ export default function DashboardApp() {
         [recordings, selectedRecordingId],
     );
 
+    // A meeting whose transcription failed keeps its audio; it can be transcribed again.
+    const [retryAudio, setRetryAudio] = useState<{ recordingId: string; available: boolean; busy: boolean; error: string }>({
+        recordingId: '', available: false, busy: false, error: '',
+    });
+    const selectedInterruptedRecordingId = selectedRecording?.liveStatus === 'interrupted' ? selectedRecording.id : '';
+    useEffect(() => {
+        if (!selectedInterruptedRecordingId) return undefined;
+        let cancelled = false;
+        void ipcRenderer.invoke('recordings:retry-audio-status', { id: selectedInterruptedRecordingId })
+            .then((result: any) => {
+                if (cancelled) return;
+                setRetryAudio({
+                    recordingId: selectedInterruptedRecordingId,
+                    available: result?.status === 'success' && result.available === true,
+                    busy: false,
+                    error: '',
+                });
+            })
+            .catch(() => undefined);
+        return () => { cancelled = true; };
+    }, [selectedInterruptedRecordingId]);
+
+    const retryRecordingTranscription = useCallback(async (recordingId: string) => {
+        setRetryAudio((current) => ({ ...current, recordingId, busy: true, error: '' }));
+        try {
+            const result = await ipcRenderer.invoke('recordings:retry-transcription', { id: recordingId });
+            if (result?.status === 'success') {
+                setRetryAudio({ recordingId, available: false, busy: false, error: '' });
+                return;
+            }
+            setRetryAudio({ recordingId, available: true, busy: false, error: result?.message || 'Could not transcribe the meeting again.' });
+        } catch (error: any) {
+            setRetryAudio({ recordingId, available: true, busy: false, error: error?.message || 'Could not transcribe the meeting again.' });
+        }
+    }, []);
+
     const selectedNote = useMemo(
         () => (selectedLibraryItem?.type === 'note'
             ? notesData.notes.find((entry) => entry.id === selectedLibraryItem.id) || null
@@ -2693,7 +2889,7 @@ export default function DashboardApp() {
         const recordingItems: BaseLibraryItem[] = recordings.map((entry) => ({
             type: 'recording',
             id: entry.id,
-            title: (entry.title || 'Untitled recording').trim() || 'Untitled recording',
+            title: (entry.title || 'Untitled meeting').trim() || 'Untitled meeting',
             preview: getRecordingPreviewText(entry, ''),
             updatedAt: Number(entry.updatedAt || entry.createdAt || 0),
             createdAt: Number(entry.createdAt || entry.updatedAt || 0),
@@ -2853,7 +3049,7 @@ export default function DashboardApp() {
         const recordingItems: LibraryItem[] = recordings.map((entry) => ({
             type: 'recording',
             id: entry.id,
-            title: (entry.title || 'Untitled recording').trim() || 'Untitled recording',
+            title: (entry.title || 'Untitled meeting').trim() || 'Untitled meeting',
             preview: getRecordingPreviewText(entry, librarySearch),
             updatedAt: Number(entry.updatedAt || entry.createdAt || 0),
             createdAt: Number(entry.createdAt || entry.updatedAt || 0),
@@ -2924,6 +3120,24 @@ export default function DashboardApp() {
         return groups;
     }, [filteredLibraryItems]);
 
+    // Results in the order the search modal shows them, for arrow-key navigation.
+    const orderedLibrarySearchResults = useMemo(
+        () => LIBRARY_DATE_GROUPS.flatMap((group) => groupedLibrarySearchResults[group.key]),
+        [groupedLibrarySearchResults],
+    );
+
+    useEffect(() => {
+        setLibrarySearchActiveIndex(0);
+    }, [isLibrarySearchOpen, librarySearch, libraryFilter, recordingDateFilterStart, recordingDateFilterEnd]);
+
+    useEffect(() => {
+        if (!isLibrarySearchOpen) return;
+        const option = document.querySelector(`[data-library-search-index="${librarySearchActiveIndex}"]`);
+        if (option && typeof (option as HTMLElement).scrollIntoView === 'function') {
+            (option as HTMLElement).scrollIntoView({ block: 'nearest' });
+        }
+    }, [isLibrarySearchOpen, librarySearchActiveIndex]);
+
     const sidebarNotes = useMemo(
         () => [...notesData.notes].sort((a, b) => Number(b.lastModified || b.createdAt || 0) - Number(a.lastModified || a.createdAt || 0)),
         [notesData.notes],
@@ -2935,11 +3149,10 @@ export default function DashboardApp() {
     );
 
     const effectiveProModelOptions = useMemo<ProModelOption[]>(() => {
-        const fallbackAlias = String(settings.aiEngine.llmModel || settings.aiEngine.summaryModel || '').trim();
-        const normalized = normalizeProModelOptions(proModelOptions, fallbackAlias);
+        const normalized = normalizeProModelOptions(proModelOptions);
         const aliasesFromSettings = [settings.aiEngine.llmModel, settings.aiEngine.summaryModel]
             .map((value) => String(value || '').trim().toLowerCase())
-            .filter(Boolean);
+            .filter((alias) => ['hercules', 'atlas', 'zeus'].includes(alias));
         const existing = new Set(normalized.map((entry) => entry.id));
         const merged = [...normalized];
         aliasesFromSettings.forEach((alias) => {
@@ -2947,22 +3160,23 @@ export default function DashboardApp() {
             merged.push({
                 id: alias,
                 label: formatProModelAliasLabel(alias),
-                helperText: 'Managed alias',
+                helperText: '',
                 contextWindowTokens: null,
             });
             existing.add(alias);
         });
 
-        // Pioneer (standard) plan is restricted to Hercules
-        if (authState.isLoggedIn && authState.plan === 'standard') {
-            return merged.filter((entry) => entry.id === 'hercules');
+        // Community and Pioneer plans are restricted to Hercules. Founder unlocks
+        // the full managed model lineup; BYOK remains independent of this list.
+        if (settings.mode === 'pro' && authState.isLoggedIn && authState.plan !== 'pro') {
+            return [merged.find((entry) => entry.id === 'hercules') || DEFAULT_PRO_MODEL_OPTIONS[0]];
         }
 
         return merged;
-    }, [proModelOptions, settings.aiEngine.llmModel, settings.aiEngine.summaryModel, authState.isLoggedIn, authState.plan]);
+    }, [proModelOptions, settings.mode, settings.aiEngine.llmModel, settings.aiEngine.summaryModel, authState.isLoggedIn, authState.plan]);
 
     useEffect(() => {
-        if (authState.isLoggedIn && authState.plan === 'standard') {
+        if (settings.mode === 'pro' && authState.isLoggedIn && authState.plan !== 'pro') {
             let needsUpdate = false;
             const patch: Record<string, any> = {};
             if (settings.aiEngine.llmModel !== 'hercules') {
@@ -2977,17 +3191,14 @@ export default function DashboardApp() {
                 void updateSettings({ aiEngine: patch });
             }
         }
-    }, [authState.isLoggedIn, authState.plan, settings.aiEngine.llmModel, settings.aiEngine.summaryModel, updateSettings]);
+    }, [authState.isLoggedIn, authState.plan, settings.mode, settings.aiEngine.llmModel, settings.aiEngine.summaryModel, updateSettings]);
 
     const globalAskModelOptions = useMemo<GlobalAskModelOption[]>(() => {
         const localModelLabel = settings.model === 'gemma' ? 'Gemma' : 'Qwen';
         const selectedAskProvider = settings.aiEngine.llmProvider;
-        const hasSelectedAskProviderKey = selectedAskProvider.startsWith('custom:')
-            ? settings.aiEngine.apiKeys.custom?.[selectedAskProvider]?.present === true
-            : settings.aiEngine.apiKeys[selectedAskProvider as keyof Omit<UiSettings['aiEngine']['apiKeys'], 'custom'>]?.present === true;
         const effectiveAskMode = settings.processingModes.aiActions === 'local'
             ? 'local'
-            : (settings.mode === 'byok' || hasSelectedAskProviderKey ? 'byok' : 'pro');
+            : settings.mode === 'byok' ? 'byok' : 'pro';
         if (effectiveAskMode === 'local') {
             return [
                 {
@@ -3016,7 +3227,7 @@ export default function DashboardApp() {
                 ...effectiveProModelOptions.map((option) => ({
                     id: `model:pro:${option.id}`,
                     label: option.label,
-                    helperText: option.helperText || 'Managed alias',
+                    helperText: option.helperText,
                     selection: { mode: 'pro', modelAlias: option.id } as GlobalAskModelSelection,
                 })),
             ];
@@ -3152,7 +3363,7 @@ export default function DashboardApp() {
                 opt: {
                     id: `ctx:recording:${entry.id}`,
                     kind: 'recording',
-                    label: (entry.title || 'Untitled recording').trim() || 'Untitled recording',
+                    label: (entry.title || 'Untitled meeting').trim() || 'Untitled meeting',
                     helperText: formatTimeCompact(ts),
                     timestamp: ts,
                 },
@@ -3312,7 +3523,7 @@ export default function DashboardApp() {
             pushItem(folderId, {
                 kind: 'recording',
                 id: recording.id,
-                title: (recording.title || 'Untitled recording').trim() || 'Untitled recording',
+                title: (recording.title || 'Untitled meeting').trim() || 'Untitled meeting',
                 updatedAt: Number(recording.updatedAt || recording.createdAt || 0),
                 createdAt: Number(recording.createdAt || recording.updatedAt || 0),
             });
@@ -3639,7 +3850,7 @@ export default function DashboardApp() {
                 return {
                     item,
                     key: `${item.type}:${item.id}`,
-                    title: (recording.title || 'Untitled recording').trim() || 'Untitled recording',
+                    title: (recording.title || 'Untitled meeting').trim() || 'Untitled meeting',
                     subtitle: '',
                     isCloudSynced: recording.isCloudSynced !== false,
                     durationMs: Number(recording.stats?.durationMs || 0),
@@ -3711,7 +3922,7 @@ export default function DashboardApp() {
             items.push({
                 type: 'recording',
                 id: rec.id,
-                title: (rec.title || 'Untitled recording').trim() || 'Untitled recording',
+                title: (rec.title || 'Untitled meeting').trim() || 'Untitled meeting',
                 isCloudSynced: rec.isCloudSynced !== false,
                 timestamp: rec.updatedAt || rec.createdAt || 0,
                 rawItem: rec,
@@ -3775,6 +3986,244 @@ export default function DashboardApp() {
     const selectLibraryItem = useCallback((item: LibraryItem | { type: 'note' | 'recording' | 'chat'; id: string }) => {
         openLibraryItemTab(item, { activate: true, closeSearch: true });
     }, [openLibraryItemTab]);
+
+    const resolveChatContextSelection = useCallback((
+        optionIds: string[],
+        payloadSelection?: GlobalAskSendPayload['contextSelection'],
+    ) => {
+        if (payloadSelection) return payloadSelection;
+        const selections = optionIds
+            .map(buildGlobalAskContextSelectionFromOptionId)
+            .filter((entry): entry is { kind: 'recording' | 'note' | 'folder' | 'chat'; id?: string } => !!entry);
+        return selections.length === 1 ? selections[0] : selections;
+    }, []);
+
+    /**
+     * Starts one assistant turn for a chat thread: registers the streaming runtime, saves the
+     * thread when it is new, and asks the main process to run it. Used by the Threads tab and
+     * by the meeting chat panel; callers decide where the runtime is displayed.
+     */
+    const beginChatRun = useCallback(({
+        chatId,
+        isNewChat,
+        priorMessages,
+        text,
+        contextOptionIds,
+        contextSelection,
+        modelSelection,
+    }: {
+        chatId: string;
+        isNewChat: boolean;
+        priorMessages: AskMessage[];
+        text: string;
+        contextOptionIds: string[];
+        contextSelection: GlobalAskSendPayload['contextSelection'];
+        modelSelection: GlobalAskModelSelection;
+    }): ChatRuntimeView => {
+        const historyForRequest = priorMessages
+            .slice(-16)
+            .map((entry) => ({
+                role: entry.role,
+                content: entry.content,
+                createdAt: entry.createdAt,
+            }));
+        const now = Date.now();
+        const requestId = crypto.randomUUID();
+        const assistantMessageId = `a-${requestId}`;
+        const userMessage: AskMessage = { id: `u-${crypto.randomUUID()}`, role: 'user', content: text, createdAt: now };
+        const streamingMessage: AskMessage = { id: assistantMessageId, role: 'assistant', content: '', createdAt: now };
+        const clientMessages = [...priorMessages, userMessage, streamingMessage];
+        const fallbackTitle = text.split('\n')[0].slice(0, 40).trim() || 'New Chat';
+        const existingChat = chatsDataRef.current.chats.find((chat) => chat.id === chatId);
+        const runtime: ChatRuntimeView = {
+            chatId,
+            requestId,
+            assistantMessageId,
+            messages: clientMessages,
+            draft: '',
+            isLoading: true,
+            progressSteps: [],
+            contextOptionIds,
+            lastSequence: 0,
+            isNewChat,
+            initialTitle: isNewChat ? fallbackTitle : (existingChat?.title || 'Untitled Chat'),
+            persisted: false,
+        };
+        chatRuntimeByIdRef.current.set(chatId, runtime);
+
+        if (isNewChat) {
+            const initialSynced = notesData.isAuthenticated === true && settings.syncSettings?.strictPrivacyMode !== true;
+            const newSession: ChatSession = {
+                id: chatId,
+                title: fallbackTitle,
+                messages: [...priorMessages, userMessage],
+                isCloudSynced: initialSynced,
+                createdAt: now,
+                updatedAt: now,
+                contextOptionIds,
+            };
+            setChatsData((previous) => ({ ...previous, chats: [...previous.chats, newSession] }));
+            ipcRenderer.send('save-chat', newSession);
+        }
+
+        const modelOverride = modelSelection.mode === 'byok'
+            ? modelSelection.model
+            : modelSelection.mode === 'pro'
+                ? modelSelection.modelAlias
+                : undefined;
+        const providerOverride = modelSelection.mode === 'byok' ? modelSelection.provider : undefined;
+
+        const failRun = (message: string) => {
+            const current = chatRuntimeByIdRef.current.get(chatId);
+            if (!current || current.requestId !== requestId) return;
+            applyChatStreamEvent({
+                version: 2,
+                requestId,
+                chatId,
+                assistantMessageId,
+                sequence: current.lastSequence + 1,
+                type: 'failed',
+                message,
+            });
+        };
+
+        void ipcRenderer.invoke('chat:v2:start', {
+            version: 2,
+            requestId,
+            assistantMessageId,
+            prompt: text,
+            chatHistory: historyForRequest,
+            modelOverride,
+            providerOverride,
+            contextSelection,
+            chatId,
+            clientMessages,
+            contextOptionIds,
+            isNewChat,
+            initialTitle: runtime.initialTitle,
+        }).then((result: any) => {
+            if (result?.accepted) return;
+            failRun(result?.error || 'Chat request was not accepted.');
+        }).catch((error: unknown) => {
+            failRun(error instanceof Error ? error.message : 'Failed to start chat.');
+        });
+
+        return runtime;
+    }, [applyChatStreamEvent, notesData.isAuthenticated, settings.syncSettings?.strictPrivacyMode]);
+
+    const createNoteFromAskResponse = useCallback((text: string, sourceRecordingIds: string[] = []) => {
+        const now = Date.now();
+        const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+        let title = 'AI Response Note';
+        if (lines.length > 0) {
+            const cleanTitle = lines[0].replace(/[#*_`[\]]/g, '').trim();
+            if (cleanTitle) {
+                title = cleanTitle.length > 50 ? cleanTitle.slice(0, 50) + '...' : cleanTitle;
+            }
+        }
+        const newNote = normalizeDashboardNote({
+            id: crypto.randomUUID(),
+            title,
+            text: text,
+            isCloudSynced: notesData.isAuthenticated === true && settings.syncSettings?.strictPrivacyMode !== true,
+            colorId: settings.stickyNoteDefaultColorId,
+            folderId: '',
+            createdAt: now,
+            lastModified: now,
+            sourceRecordingIds,
+        });
+        setNotesData((previous) => ({
+            ...previous,
+            notes: [newNote, ...previous.notes],
+        }));
+        ipcRenderer.send('save-note', newNote);
+        setLibraryFilter('all');
+        setSelectedLibraryItem({ type: 'note', id: newNote.id });
+        setActiveSection('library');
+    }, [notesData.isAuthenticated, settings.stickyNoteDefaultColorId, settings.syncSettings?.strictPrivacyMode]);
+
+    // ─── Meeting chat ───────────────────────────────────────────────────────────
+    // A question asked from a meeting page is an ordinary chat thread whose context is
+    // that meeting (ctx:recording:<id>). It is saved, synced and listed in Threads like
+    // any other chat; the meeting page lists the threads that include the meeting.
+    const selectedMeetingContextId = selectedRecording ? `ctx:recording:${selectedRecording.id}` : '';
+    const selectedMeetingChats = useMemo(() => (
+        selectedMeetingContextId
+            ? chatsData.chats
+                .filter((chat) => !chat.deletedAt
+                    && Array.isArray(chat.contextOptionIds)
+                    && chat.contextOptionIds.includes(selectedMeetingContextId))
+                .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+            : []
+    ), [chatsData.chats, selectedMeetingContextId]);
+    const selectedMeetingChatId = selectedRecording
+        ? (meetingChatSelectionByRecordingId[selectedRecording.id] ?? selectedMeetingChats[0]?.id ?? '')
+        : '';
+    const selectedMeetingChat = selectedMeetingChats.find((chat) => chat.id === selectedMeetingChatId) || null;
+    const activeMeetingRuntime = meetingChatRuntime && meetingChatRuntime.chatId === selectedMeetingChatId
+        ? meetingChatRuntime
+        : null;
+    const meetingChatMessages = activeMeetingRuntime?.messages || selectedMeetingChat?.messages || [];
+    const meetingChatIsLoading = activeMeetingRuntime?.isLoading === true;
+
+    useEffect(() => {
+        // A question from the live meeting window waits until its meeting is open here.
+        const pending = pendingMeetingAskRef.current;
+        if (!pending || !selectedRecording || selectedRecording.id !== pending.recordingId || meetingChatIsLoading) return;
+        pendingMeetingAskRef.current = null;
+        liveWindowRecordingIdRef.current = pending.recordingId;
+        sendMeetingChatMessageRef.current(pending.prompt);
+    }, [selectedRecording, meetingChatIsLoading]);
+
+    useEffect(() => {
+        // Mirror the meeting's chat to the live meeting window so answers show there too.
+        if (!selectedRecording || selectedRecording.id !== liveWindowRecordingIdRef.current) return;
+        try {
+            ipcRenderer.send('live-meeting:chat-mirror', {
+                recordingId: selectedRecording.id,
+                isLoading: meetingChatIsLoading,
+                messages: meetingChatMessages.map((message) => ({ role: message.role, content: message.content })),
+            });
+        } catch (_error) {
+            // The window is optional; the chat still works here.
+        }
+    }, [selectedRecording, meetingChatMessages, meetingChatIsLoading]);
+
+    useEffect(() => {
+        meetingChatIdRef.current = selectedMeetingChatId || null;
+        setMeetingChatRuntime(selectedMeetingChatId ? (chatRuntimeByIdRef.current.get(selectedMeetingChatId) || null) : null);
+    }, [selectedMeetingChatId]);
+
+    useEffect(() => {
+        setMeetingChatDraft('');
+    }, [selectedRecording?.id]);
+
+    const sendMeetingChatMessage = (prompt: string, payload?: GlobalAskSendPayload) => {
+        if (!selectedRecording || !selectedMeetingContextId) return;
+        const text = String(prompt || '').trim();
+        if (!text || meetingChatIsLoading) return;
+        const isNewChat = !selectedMeetingChat;
+        const chatId = isNewChat ? crypto.randomUUID() : selectedMeetingChat.id;
+        const contextOptionIds = isNewChat
+            ? [selectedMeetingContextId]
+            : (selectedMeetingChat.contextOptionIds?.length ? selectedMeetingChat.contextOptionIds : [selectedMeetingContextId]);
+        const fallbackModelSelection = selectedGlobalAskModelOption?.selection || { mode: 'auto' as const };
+
+        meetingChatIdRef.current = chatId;
+        setMeetingChatSelectionByRecordingId((previous) => ({ ...previous, [selectedRecording.id]: chatId }));
+        const runtime = beginChatRun({
+            chatId,
+            isNewChat,
+            priorMessages: meetingChatMessages,
+            text,
+            contextOptionIds,
+            contextSelection: resolveChatContextSelection(contextOptionIds, payload?.contextSelection),
+            modelSelection: payload?.modelSelection || fallbackModelSelection,
+        });
+        setMeetingChatRuntime(runtime);
+        setMeetingChatDraft('');
+        setIsMeetingChatOpen(true);
+    };
 
     const openNoteFromMainProcess = useCallback((rawNoteId: string) => {
         const noteId = String(rawNoteId || '').trim();
@@ -4223,7 +4672,7 @@ export default function DashboardApp() {
                 id: 'settings-dictation',
                 targetId: 'settings-dictation',
                 title: 'Dictation processing',
-                body: 'This is where you can choose local or cloud processing for dictation. Local uses this computer compute power, while cloud routes speech through the configured cloud service for instant results. Hold Fn/Globe or press Fn/Globe + Space to dictate into any text field.',
+                body: 'Set your dictation language and shortcuts here. Whether dictation runs on this Mac or in the cloud is chosen in AI Engine. Hold Fn/Globe or press Fn/Globe + Space to dictate into any text field.',
                 spotlight: { padding: 10 },
             },
             {
@@ -4237,16 +4686,16 @@ export default function DashboardApp() {
                 id: 'settings-recordings',
                 targetId: 'settings-recordings',
                 popoverPlacement: 'top-right',
-                title: 'Recording capture and processing',
-                body: 'Recordings settings cover meeting detection, capture mode, meeting transcription processing, and summaries. Use the local/cloud toggles to decide whether transcription and summaries run on this device or in the cloud.',
+                title: 'Meetings: capture, transcripts, and summaries',
+                body: 'Meetings settings cover meeting detection, what audio is captured, speaker labels, and summary language. Where transcripts and summaries are made is chosen in AI Engine.',
                 spotlight: { padding: 10 },
             },
             {
-                id: 'settings-chats',
-                targetId: 'settings-chats',
+                id: 'settings-ai-engine',
+                targetId: 'settings-ai-engine',
                 popoverPlacement: 'top-right',
-                title: 'Chats and AI actions',
-                body: 'Chats settings control where AI Chat responses are processed. Choose cloud processing, for faster and more reliable results.',
+                title: 'AI Engine: where each workflow runs',
+                body: 'Choose On this Mac or Cloud for dictation, meetings, chats, and summaries, and which model each one uses in the cloud.',
                 spotlight: { padding: 10 },
             },
         ];
@@ -4258,11 +4707,11 @@ export default function DashboardApp() {
 
     const handleProductTourStepEnter = useCallback((step: ProductTourStep) => {
         const settingsTabByTourStep: Partial<Record<string, SettingsTabKey>> = {
-            'settings-storage-sync': 'storageSync',
+            'settings-storage-sync': 'general',
             'settings-dictation': 'dictation',
             'quick-notes': 'quickNotes',
             'settings-recordings': 'recordings',
-            'settings-chats': 'chats',
+            'settings-ai-engine': 'ai',
         };
         const targetSettingsTab = settingsTabByTourStep[step.id];
         if (targetSettingsTab) {
@@ -4340,10 +4789,34 @@ export default function DashboardApp() {
         }
     }, [createProductTourNote, openAskTab, selectLibraryItem, updateLayoutSettings]);
 
+    // The tour opens a note so it can show the editor. Remove it again if the
+    // user never wrote anything, so the tour leaves no empty notes behind.
+    const discardEmptyProductTourNote = useCallback(() => {
+        const noteId = productTourCreatedNoteIdRef.current;
+        productTourCreatedNoteIdRef.current = null;
+        if (!noteId) return;
+        const note = notesData.notes.find((entry) => entry.id === noteId);
+        if (!note) return;
+        const title = (note.title || '').trim();
+        const text = (note.text || '').replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim();
+        if (text || (title && title !== 'Untitled note')) return;
+        ipcRenderer.send('delete-note', noteId);
+        setNotesData((previous) => ({
+            ...previous,
+            notes: previous.notes.filter((entry) => entry.id !== noteId),
+        }));
+        setSelectedLibraryItem((previous) => (
+            previous?.type === 'note' && previous.id === noteId ? null : previous
+        ));
+    }, [notesData.notes]);
+
     const closeProductTour = useCallback(() => {
         setIsProductTourOpen(false);
-        void updateSettings({ productTourVersionSeen: CURRENT_PRODUCT_TOUR_VERSION });
-    }, [updateSettings]);
+        discardEmptyProductTourNote();
+        if (settings.productTourVersionSeen < CURRENT_PRODUCT_TOUR_VERSION) {
+            void updateSettings({ productTourVersionSeen: CURRENT_PRODUCT_TOUR_VERSION });
+        }
+    }, [discardEmptyProductTourNote, settings.productTourVersionSeen, updateSettings]);
 
     const replayProductTour = useCallback(() => {
         setIsSettingsModalOpen(false);
@@ -4361,17 +4834,70 @@ export default function DashboardApp() {
         productTourCreatedNoteIdRef.current = null;
         setHasAutoStartedProductTour(true);
         setIsProductTourOpen(true);
+        // Mark it seen as soon as it starts, so quitting the app mid-tour does
+        // not restart it on the next launch. It can be replayed from Settings.
+        void updateSettings({ productTourVersionSeen: CURRENT_PRODUCT_TOUR_VERSION });
     }, [
         hasAutoStartedProductTour,
         isLoading,
         isProductTourOpen,
         settings.onboardingCompleted,
         settings.productTourVersionSeen,
+        updateSettings,
     ]);
 
     const activateLibraryTab = useCallback((tab: LibraryTab) => {
         openLibraryItemTab(tab, { activate: true, closeSearch: false });
     }, [openLibraryItemTab]);
+
+    const openLibrarySearchResult = useCallback((item: LibraryItem) => {
+        if (item.type === 'chat') {
+            activateLibraryTab({ type: 'ask', id: item.id });
+            setIsLibrarySearchOpen(false);
+            return;
+        }
+        selectLibraryItem(item);
+    }, [activateLibraryTab, selectLibraryItem]);
+
+    // Search modal keys work wherever focus is inside the modal (or nowhere, after a click on
+    // empty space): Esc closes, arrows move through results, Enter opens the highlighted one.
+    useEffect(() => {
+        if (!isLibrarySearchOpen || isProductTourOpen) return undefined;
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.isComposing) return;
+            const target = event.target as HTMLElement | null;
+            const isSearchInput = target?.getAttribute('data-library-search-input') === 'true';
+            const isOtherControl = !isSearchInput && !!target && (
+                ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable
+            );
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                setIsLibrarySearchOpen(false);
+                return;
+            }
+            // Leave date pickers and other fields their own arrow and Enter keys.
+            if (isOtherControl) return;
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                const count = orderedLibrarySearchResults.length;
+                if (!count) return;
+                event.preventDefault();
+                const step = event.key === 'ArrowDown' ? 1 : -1;
+                setLibrarySearchActiveIndex((current) => (current + step + count) % count);
+                return;
+            }
+            if (event.key === 'Enter') {
+                // A focused filter or action button keeps its own Enter.
+                if (target?.tagName === 'BUTTON' && target.getAttribute('role') !== 'option') return;
+                const item = orderedLibrarySearchResults[librarySearchActiveIndex];
+                if (!item) return;
+                event.preventDefault();
+                openLibrarySearchResult(item);
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown, true);
+        return () => window.removeEventListener('keydown', handleKeyDown, true);
+    }, [isLibrarySearchOpen, isProductTourOpen, librarySearchActiveIndex, openLibrarySearchResult, orderedLibrarySearchResults]);
 
     const closeLibraryTab = useCallback((tab: LibraryTab) => {
         const closeKey = getLibraryTabKey(tab);
@@ -5211,6 +5737,48 @@ export default function DashboardApp() {
         }
     }, [applyChatCloudPolicy, chatToSyncToCloud]);
 
+    const deleteRemoteCopyForEntity = useCallback(async (
+        entityType: 'folders' | 'recordings' | 'notes' | 'chats',
+        item: { id: string; localRevision?: number; cloudRemoteId?: string; cloudState?: string; isCloudSynced?: boolean },
+        label: string,
+        refresh: () => Promise<unknown>,
+    ) => {
+        if (!item?.id) return;
+        if (!window.confirm(`Delete the cloud copy of "${label}"? The local copy will remain on this Mac.`)) return;
+
+        setRecordingActionError('');
+        setNoteActionError('');
+        const actionKey = `${entityType}:${item.id}`;
+        setDeletingRemoteCopyKey(actionKey);
+        try {
+            const result = await ipcRenderer.invoke('sync:delete-remote-copy', {
+                entityType,
+                localId: item.id,
+                expectedLocalRevision: item.localRevision,
+            });
+            if (result?.status !== 'success') {
+                const message = result?.message || 'Failed to delete the cloud copy.';
+                if (entityType === 'recordings') setRecordingActionError(message);
+                if (entityType === 'notes' || entityType === 'folders') setNoteActionError(message);
+                pushSyncToast({ level: 'error', code: result?.code || 'REMOTE_DELETE_FAILED', message });
+                return;
+            }
+            await refresh();
+            pushSyncToast({
+                level: 'info',
+                code: 'REMOTE_DELETE_PENDING',
+                message: result?.message || 'Cloud-copy deletion queued. The local copy remains available.',
+            });
+        } catch (error: any) {
+            const message = error?.message || 'Failed to delete the cloud copy.';
+            if (entityType === 'recordings') setRecordingActionError(message);
+            if (entityType === 'notes' || entityType === 'folders') setNoteActionError(message);
+            pushSyncToast({ level: 'error', code: 'REMOTE_DELETE_FAILED', message });
+        } finally {
+            setDeletingRemoteCopyKey((current) => current === actionKey ? null : current);
+        }
+    }, [pushSyncToast]);
+
     const startChatRename = useCallback((chat: ChatSession) => {
         setRenamingChatId(chat.id);
         setChatRenameDraft(chat.title || '');
@@ -5286,12 +5854,12 @@ export default function DashboardApp() {
                 {isMenuOpen ? (
                     <div
                         ref={sidebarItemMenuRef}
-                        className="absolute right-2 top-[calc(100%+4px)] z-[90] w-44 rounded-lg border es-global-outline es-general-background shadow-xl p-1"
+                        className="absolute right-2 top-[calc(100%+4px)] z-[90] w-52 es-menu"
                         onClick={(event) => event.stopPropagation()}
                     >
                         {isCurrentlyPinned ? (
                             <button
-                                className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                className="es-menu-item"
                                 onClick={(event) => {
                                     event.stopPropagation();
                                     unpinSidebarEntity({ type, id });
@@ -5303,7 +5871,7 @@ export default function DashboardApp() {
                             </button>
                         ) : (
                             <button
-                                className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                className="es-menu-item"
                                 onClick={(event) => {
                                     event.stopPropagation();
                                     pinSidebarEntity({ type, id });
@@ -5316,7 +5884,7 @@ export default function DashboardApp() {
                         )}
 
                         <button
-                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                            className="es-menu-item"
                             onClick={(event) => {
                                 event.stopPropagation();
                                 handleMoveOrRemoveFolderAction({ type, id });
@@ -5328,7 +5896,7 @@ export default function DashboardApp() {
                         </button>
 
                         <button
-                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                            className="es-menu-item"
                             onClick={(event) => {
                                 event.stopPropagation();
                                 if (type === 'note') {
@@ -5345,8 +5913,29 @@ export default function DashboardApp() {
                             Rename
                         </button>
 
+                        {itemObj?.cloudState !== 'deletion-pending'
+                            && (itemObj?.cloudRemoteId || itemObj?.cloudState === 'synced' || itemObj?.cloudState === 'paused') ? (
+                            <button
+                                className="es-menu-item es-menu-item-danger"
+                                onClick={(event) => {
+                                    event.stopPropagation();
+                                    const entityType = type === 'note' ? 'notes' : type === 'recording' ? 'recordings' : 'chats';
+                                    const refresh = type === 'note'
+                                        ? () => refreshNotesData(id)
+                                        : type === 'recording'
+                                            ? () => refreshRecordings(id)
+                                            : refreshChatsData;
+                                    void deleteRemoteCopyForEntity(entityType, itemObj, title, refresh);
+                                    setSidebarMenuTarget(null);
+                                }}
+                            >
+                                <Cloud size={12} />
+                                Delete cloud copy
+                            </button>
+                        ) : null}
+
                         <button
-                            className="w-full rounded-md px-2 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 inline-flex items-center gap-1.5"
+                            className="es-menu-item es-menu-item-danger"
                             onClick={(event) => {
                                 event.stopPropagation();
                                 if (type === 'note') {
@@ -5476,7 +6065,7 @@ export default function DashboardApp() {
         if (selectedRecording.isCloudSynced === false) {
             setRecordingToSyncToCloud({
                 id: selectedRecording.id,
-                title: (selectedRecording.title || '').trim() || 'Untitled recording',
+                title: (selectedRecording.title || '').trim() || 'Untitled meeting',
             });
             return;
         }
@@ -5531,28 +6120,11 @@ export default function DashboardApp() {
             }
             await Promise.all([refreshRecordings(selectedRecording.id), refreshNotesData(result.note.id)]);
             setLibraryFilter('all');
+            selectLibraryItem({ type: 'note', id: result.note.id });
         } catch (error: any) {
             setRecordingActionError(error?.message || 'Could not create linked note.');
         }
-    }, [refreshNotesData, refreshRecordings, selectedRecording]);
-
-    const linkSelectedRecordingToNote = useCallback(async (noteId: string) => {
-        if (!selectedRecording || !noteId) return;
-        setRecordingActionError('');
-        try {
-            const result = await ipcRenderer.invoke('recordings:link-note', {
-                id: selectedRecording.id,
-                noteId,
-            });
-            if (result?.status !== 'success') {
-                setRecordingActionError(result?.message || 'Could not link note.');
-                return;
-            }
-            await Promise.all([refreshRecordings(selectedRecording.id), refreshNotesData(noteId)]);
-        } catch (error: any) {
-            setRecordingActionError(error?.message || 'Could not link note.');
-        }
-    }, [refreshNotesData, refreshRecordings, selectedRecording]);
+    }, [refreshNotesData, refreshRecordings, selectLibraryItem, selectedRecording]);
 
     const unlinkSelectedRecordingNote = useCallback(async () => {
         if (!selectedRecording) return;
@@ -5645,14 +6217,6 @@ export default function DashboardApp() {
     }, [recordingDraftDirty, selectedRecording]);
 
     useEffect(() => {
-        if (recordingDetailTab !== 'transcript') return;
-        const textarea = recordingTranscriptTextareaRef.current;
-        if (!textarea) return;
-        textarea.style.height = 'auto';
-        textarea.style.height = `${textarea.scrollHeight}px`;
-    }, [recordingDetailTab, recordingTranscriptDraft, selectedRecording?.id]);
-
-    useEffect(() => {
         setRecordingActionError('');
         setIsSelectedRecordingMenuOpen(false);
         setIsRecordingTitleRenamePopupOpen(false);
@@ -5674,31 +6238,35 @@ export default function DashboardApp() {
         };
     }, [isRecordingCaptureSettingsOpen]);
 
-    const saveRecordingTranscriptDraft = useCallback(async () => {
-        if (!selectedRecording) {
-            return;
-        }
-
+    // Meeting transcripts are read-only: coloured speakers (renamable) or plain paragraphs.
+    const savedSpeakerParagraphs = useMemo(
+        () => parseSpeakerTranscript(selectedRecording?.transcript || ''),
+        [selectedRecording?.transcript],
+    );
+    const savedTranscriptParagraphs = useMemo(
+        () => savedSpeakerParagraphs || String(selectedRecording?.transcript || '')
+            .split(/\n{2,}/)
+            .map((text) => text.trim())
+            .filter(Boolean)
+            .map((text) => ({ label: null, text })),
+        [savedSpeakerParagraphs, selectedRecording?.transcript],
+    );
+    const renameRecordingSpeaker = useCallback(async (from: string, to: string) => {
+        if (!selectedRecording) return;
+        const transcript = renameSpeakerInTranscript(selectedRecording.transcript || '', from, to);
+        if (transcript === (selectedRecording.transcript || '')) return;
         setRecordingActionError('');
-        setIsSavingRecordingDraft(true);
         try {
-            const result = await ipcRenderer.invoke('recordings:update-transcript', {
-                id: selectedRecording.id,
-                transcript: recordingTranscriptDraft,
-            });
+            const result = await ipcRenderer.invoke('recordings:update-transcript', { id: selectedRecording.id, transcript });
             if (result?.status !== 'success') {
-                setRecordingActionError(result?.message || 'Failed to save transcript');
+                setRecordingActionError(result?.message || 'Failed to rename the speaker');
                 return;
             }
-
-            setRecordingDraftDirty(false);
             await refreshRecordings(selectedRecording.id);
         } catch (error: any) {
-            setRecordingActionError(error?.message || 'Failed to save transcript');
-        } finally {
-            setIsSavingRecordingDraft(false);
+            setRecordingActionError(error?.message || 'Failed to rename the speaker');
         }
-    }, [recordingTranscriptDraft, refreshRecordings, selectedRecording]);
+    }, [refreshRecordings, selectedRecording]);
 
     const openDeleteRecordingModal = useCallback(() => {
         if (!selectedRecording || isDeletingRecording) {
@@ -5706,7 +6274,7 @@ export default function DashboardApp() {
         }
         setRecordingDeleteTarget({
             id: selectedRecording.id,
-            title: selectedRecording.title || 'Untitled recording',
+            title: selectedRecording.title || 'Untitled meeting',
         });
     }, [isDeletingRecording, selectedRecording]);
 
@@ -5754,7 +6322,7 @@ export default function DashboardApp() {
         setRecordingDeleteTarget(null);
     }, [deleteSelectedRecording, recordingDeleteTarget]);
 
-    const deleteRecordingWithConfirm = useCallback(async (recordingId: string, title: string = 'Untitled recording') => {
+    const deleteRecordingWithConfirm = useCallback(async (recordingId: string, title: string = 'Untitled meeting') => {
         if (!recordingId) return;
         const confirmed = window.confirm(`Permanently delete "${title}"?`);
         if (!confirmed) return;
@@ -5763,7 +6331,8 @@ export default function DashboardApp() {
     }, [deleteSelectedRecording]);
 
     const generateRecordingSummary = useCallback(async () => {
-        if (!selectedRecording || summarizingRecordingId) {
+        // A live meeting has no transcript to summarize until it ends.
+        if (!selectedRecording || summarizingRecordingId || selectedRecording.liveStatus === 'live') {
             return;
         }
 
@@ -5812,8 +6381,8 @@ export default function DashboardApp() {
 
     const updateRecordingTitle = useCallback(async (newTitle: string) => {
         if (!selectedRecording) return;
-        const nextTitle = newTitle.trim() || 'Untitled recording';
-        const currentTitle = (selectedRecording.title || '').trim() || 'Untitled recording';
+        const nextTitle = newTitle.trim() || 'Untitled meeting';
+        const currentTitle = (selectedRecording.title || '').trim() || 'Untitled meeting';
         if (nextTitle === currentTitle) return;
 
         // Optimistic UI update
@@ -5838,7 +6407,7 @@ export default function DashboardApp() {
 
     const openRecordingTitleRenamePopup = useCallback(() => {
         if (!selectedRecording) return;
-        setRecordingTitleRenameDraft((selectedRecording.title || '').trim() || 'Untitled recording');
+        setRecordingTitleRenameDraft((selectedRecording.title || '').trim() || 'Untitled meeting');
         setIsRecordingTitleRenamePopupOpen(true);
     }, [selectedRecording]);
 
@@ -5848,8 +6417,8 @@ export default function DashboardApp() {
 
     const saveRecordingTitleFromPopup = useCallback(async () => {
         if (!selectedRecording) return;
-        const nextTitle = recordingTitleRenameDraft.trim() || 'Untitled recording';
-        const currentTitle = (selectedRecording.title || '').trim() || 'Untitled recording';
+        const nextTitle = recordingTitleRenameDraft.trim() || 'Untitled meeting';
+        const currentTitle = (selectedRecording.title || '').trim() || 'Untitled meeting';
         if (nextTitle !== currentTitle) {
             await updateRecordingTitle(nextTitle);
         }
@@ -5866,7 +6435,7 @@ export default function DashboardApp() {
         setRenamingNoteId(null);
         setNoteRenameDraft('');
         setRenamingRecordingId(recording.id);
-        setRecordingRenameDraft((recording.title || '').trim() || 'Untitled recording');
+        setRecordingRenameDraft((recording.title || '').trim() || 'Untitled meeting');
     }, []);
 
     const commitRecordingRename = useCallback(async (recordingId: string) => {
@@ -5875,8 +6444,8 @@ export default function DashboardApp() {
             cancelRecordingRename();
             return;
         }
-        const nextTitle = recordingRenameDraft.trim() || 'Untitled recording';
-        const currentTitle = (recording.title || '').trim() || 'Untitled recording';
+        const nextTitle = recordingRenameDraft.trim() || 'Untitled meeting';
+        const currentTitle = (recording.title || '').trim() || 'Untitled meeting';
         if (nextTitle === currentTitle) {
             cancelRecordingRename();
             return;
@@ -6037,26 +6606,6 @@ export default function DashboardApp() {
             return true;
         } catch (error: any) {
             setApiKeySaveMessage(error?.message || 'Failed to remove custom provider.');
-            return false;
-        } finally {
-            setIsSavingKeys(false);
-        }
-    };
-
-    const addCustomProviderModel = async (providerId: string, modelId: string): Promise<boolean> => {
-        setIsSavingKeys(true);
-        setApiKeySaveMessage('');
-        try {
-            const result = await ipcRenderer.invoke('byok:add-custom-model', { providerId, modelId });
-            if (result?.status !== 'success') {
-                setApiKeySaveMessage(result?.message || 'Failed to add model ID.');
-                return false;
-            }
-            const latest = await ipcRenderer.invoke('get-ui-settings');
-            setSettings(normalizeSettings(latest as UiSettings));
-            return true;
-        } catch (error: any) {
-            setApiKeySaveMessage(error?.message || 'Failed to add model ID.');
             return false;
         } finally {
             setIsSavingKeys(false);
@@ -6354,7 +6903,8 @@ export default function DashboardApp() {
                 );
                 setRecordingActionError('');
 	                setRecordModeStatus('done');
-	                setRecordingDetailTab('summary');
+	                // Stay on the transcript; the summary is one click away.
+	                setRecordingDetailTab('transcript');
                 const transcriptIssue = detectLikelyTranscriptIssue(result?.recording?.transcript || result?.transcript || '');
                 const completedRecordingId = String(result?.recording?.id || '').trim();
                 if (transcriptIssue && completedRecordingId) {
@@ -6388,8 +6938,14 @@ export default function DashboardApp() {
         }
     }, [pushRecordingReviewNotice, refreshRecordings, setRecordModeErrorWithNotice]);
 
-    const startRecordModeCapture = async (options: { preapproved?: boolean } = {}) => {
+    const startRecordModeCapture = async (options: RecordStartOptions = {}) => {
         if (recordModeStatus === 'capturing' || recordModeStatus === 'processing' || recordModeStatus === 'selecting') {
+            return;
+        }
+
+        if (settings.recordingConsentGranted !== true) {
+            setPendingRecordStart(options);
+            setIsRecordingConsentModalOpen(true);
             return;
         }
 
@@ -6416,6 +6972,7 @@ export default function DashboardApp() {
         setRecordModeStatus('selecting');
 
         let stream: MediaStream | null = null;
+        const recordingConsentAt = Date.now();
         try {
             const prereq = await ipcRenderer.invoke('record-mode:get-capture-prereq');
             const isDarwin = !!(prereq && prereq.platform === 'darwin');
@@ -6435,13 +6992,30 @@ export default function DashboardApp() {
 	                const nativeStart = await ipcRenderer.invoke('record-mode:start-session', {
 	                    captureEngine: 'native-helper',
 	                    captureMic: settings.recordingCaptureMode === 'all-audio',
+                    recordingConsentAt,
+                    resumeRecordingId: options.resumeRecordingId || '',
 	                });
                 if (!nativeStart || nativeStart.status !== 'success' || !nativeStart.sessionId) {
-                    throw new Error(nativeStart?.message || 'Failed to initialize native record mode session');
+                    const startError: Error & { code?: string } = new Error(nativeStart?.message || 'Failed to initialize native record mode session');
+                    startError.code = nativeStart?.code;
+                    throw startError;
                 }
 
 	                recordModeSessionIdRef.current = nativeStart.sessionId as string;
 	                recordModeCaptureEngineRef.current = 'native-helper';
+                const liveRecordingId = nativeStart.liveTranscript === true ? String(nativeStart.liveRecordingId || '') : '';
+                setRecordingMeetingId(liveRecordingId || options.resumeRecordingId || '');
+                if (liveRecordingId) liveWindowRecordingIdRef.current = liveRecordingId;
+                setLiveTranscript(liveRecordingId
+                    ? { recordingId: liveRecordingId, state: 'connecting', paragraphs: [], partial: null }
+                    : null);
+                if (liveRecordingId) {
+                    // The meeting exists from the first second: open its tab on the transcript.
+                    await refreshRecordings(liveRecordingId);
+                    setActiveSection('library');
+                    setRecordingDetailTab('transcript');
+                    openLibraryItemTab({ type: 'recording', id: liveRecordingId }, { activate: true, closeSearch: true });
+                }
 	                stopRecordModeSystemAudioMonitor();
 	                setRecordModeStatus('capturing');
 	                return;
@@ -6456,12 +7030,16 @@ export default function DashboardApp() {
 
             const startResponse = await ipcRenderer.invoke('record-mode:start-session', {
                 captureEngine: 'electron-mediarecorder',
+                captureMic: settings.recordingCaptureMode === 'all-audio',
+                recordingConsentAt,
+                resumeRecordingId: options.resumeRecordingId || '',
             });
             if (!startResponse || startResponse.status !== 'success' || !startResponse.sessionId) {
                 throw new Error(startResponse?.message || 'Failed to initialize record mode session');
             }
 
             const sessionId = startResponse.sessionId as string;
+            setRecordingMeetingId(options.resumeRecordingId || '');
             recordModeSessionIdRef.current = sessionId;
             recordModeCaptureEngineRef.current = 'electron-mediarecorder';
             recordModeStreamRef.current = stream;
@@ -6531,6 +7109,7 @@ export default function DashboardApp() {
             recorder.start(1000);
             setRecordModeStatus('capturing');
         } catch (error: any) {
+            permissionPrompts.hideSystemAudioDialog();
             stopRecordModeSystemAudioMonitor();
             if (stream) {
                 stream.getTracks().forEach(stopTrackIfLive);
@@ -6538,7 +7117,12 @@ export default function DashboardApp() {
             await abortRecordModeSession();
             const rawMessage = error?.message || 'Failed to start record mode';
             const lowered = rawMessage.toLowerCase();
-            if (
+            if (error?.code === 'SYSTEM_AUDIO_PERMISSION_DENIED') {
+                // A setup step, not a failure: guide the user instead of showing a red error.
+                permissionPrompts.showSystemAudioPrompt();
+                setRecordModeStatus('idle');
+                return;
+            } else if (
                 lowered.includes('not supported')
                 || lowered.includes('could not start audio source')
                 || error?.name === 'NotSupportedError'
@@ -6555,8 +7139,8 @@ export default function DashboardApp() {
                         if (bits.length) diagnosticsSuffix = ` (${bits.join(', ')})`;
 
                         if (diagnostics.screenCapturePermission && diagnostics.screenCapturePermission !== 'granted' && diagnostics.screenCapturePermission !== 'not-applicable') {
-                            setRecordModeErrorWithNotice(`macOS Screen Recording permission is ${diagnostics.screenCapturePermission}. Grant permission in System Settings, restart the app, and retry.`);
-                            setRecordModeStatus('error');
+                            permissionPrompts.showSystemAudioPrompt();
+                            setRecordModeStatus('idle');
                             return;
                         }
 
@@ -6593,6 +7177,25 @@ export default function DashboardApp() {
             }
             setRecordModeStatus('error');
         }
+    };
+
+    const acceptRecordingConsent = async () => {
+        const nextStart = pendingRecordStart || {};
+        setIsRecordingConsentModalOpen(false);
+        try {
+            await updateSettings({ recordingConsentGranted: true });
+            setPendingRecordStart(null);
+            await startRecordModeCapture(nextStart);
+        } catch (error: any) {
+            setPendingRecordStart(nextStart);
+            setIsRecordingConsentModalOpen(true);
+            setRecordModeErrorWithNotice(error?.message || 'Could not save recording consent.');
+        }
+    };
+
+    const cancelRecordingConsent = () => {
+        setIsRecordingConsentModalOpen(false);
+        setPendingRecordStart(null);
     };
 
     const stopRecordModeCapture = () => {
@@ -6645,7 +7248,7 @@ export default function DashboardApp() {
 
             const preferredId = result.recording?.id || null;
             await refreshRecordings(preferredId);
-	            setRecordingDetailTab('summary');
+	            setRecordingDetailTab('transcript');
             setRecordingDraftDirty(false);
             setRecordingActionError('');
             setRecordModeStatus('done');
@@ -6657,11 +7260,47 @@ export default function DashboardApp() {
         }
     };
 
+    // Credits ran out mid-meeting: transcribe it on this Mac when it ends…
+    transcribeLiveMeetingLocallyRef.current = async (recordingId: string, { notifyMain = true } = {}) => {
+        await updateSettings({ processingModes: { meetingTranscription: 'local' } });
+        if (notifyMain) ipcRenderer.send('live-meeting:credits-choice', { recordingId, choice: 'local', handled: true });
+    };
+    // …or change plan: straight to "Manage your Escribolt plan" in Settings → Account.
+    openPlansForLiveMeetingRef.current = (recordingId: string, { notifyMain = true } = {}) => {
+        setActiveSettingsTab('account');
+        setIsSettingsModalOpen(true);
+        setOpenPlanTableRequested(true);
+        if (notifyMain) ipcRenderer.send('live-meeting:credits-choice', { recordingId, choice: 'upgrade', handled: true });
+    };
     startRecordModeCaptureRef.current = startRecordModeCapture;
     stopRecordModeCaptureRef.current = stopRecordModeCapture;
+    sendMeetingChatMessageRef.current = (prompt: string) => sendMeetingChatMessage(prompt);
+    openLibraryItemTabRef.current = (recordingId: string) => {
+        setActiveSection('library');
+        openLibraryItemTab({ type: 'recording', id: recordingId }, { activate: true, closeSearch: true });
+    };
 
     useEffect(() => {
         const handleRecordModeCommandFromTray = (payload: any = {}) => {
+            // From the live meeting window: continue the meeting, or ask about it.
+            if (payload?.action === 'resume' && typeof payload.recordingId === 'string') {
+                startRecordModeCaptureRef.current({ resumeRecordingId: payload.recordingId });
+                return;
+            }
+            // From the live meeting window, after credits ran out.
+            if (payload?.action === 'credits-local' && typeof payload.recordingId === 'string') {
+                void transcribeLiveMeetingLocallyRef.current(payload.recordingId, { notifyMain: false });
+                return;
+            }
+            if (payload?.action === 'credits-upgrade' && typeof payload.recordingId === 'string') {
+                openPlansForLiveMeetingRef.current(payload.recordingId, { notifyMain: false });
+                return;
+            }
+            if (payload?.action === 'ask' && typeof payload.recordingId === 'string' && payload.prompt) {
+                pendingMeetingAskRef.current = { recordingId: payload.recordingId, prompt: String(payload.prompt) };
+                openLibraryItemTabRef.current(payload.recordingId);
+                return;
+            }
             const action = payload?.action === 'stop' ? 'stop' : 'start';
             if (action === 'stop') {
                 stopRecordModeCaptureRef.current();
@@ -6780,7 +7419,7 @@ export default function DashboardApp() {
 	    const selectedNoteSourceRecordings = selectedNote
 	        ? recordings.filter((entry) => normalizeNoteSourceRecordingIds(selectedNote.sourceRecordingIds || []).includes(entry.id))
 	        : [];
-	    const isRecordingActionBusy = isDeletingRecording || !!summarizingRecordingId || isSavingRecordingDraft;
+	    const isRecordingActionBusy = isDeletingRecording || !!summarizingRecordingId;
 	    const selectedNoteFolderName = selectedNote?.folderId
 	        ? notesData.folders.find((folder) => folder.id === selectedNote.folderId)?.name || ''
 	        : '';
@@ -6799,7 +7438,7 @@ export default function DashboardApp() {
 	    const libraryFilterOptions: { key: LibraryFilter; label: string; icon: React.ComponentType<{ size?: number }> }[] = [
 	        { key: 'all', label: 'All', icon: BookOpen },
 	        { key: 'notes', label: 'Notes', icon: FileText },
-	        { key: 'recordings', label: 'Recordings', icon: Mic },
+	        { key: 'recordings', label: 'Meetings', icon: MeetingIcon },
 	        { key: 'chats', label: 'Chats', icon: MessageCircle },
 	        { key: 'private', label: 'Sync paused', icon: Lock },
 	        { key: 'cloud', label: 'Cloud', icon: Cloud },
@@ -6868,10 +7507,34 @@ export default function DashboardApp() {
             const hasNotices = recordingNotices.length > 0;
             const hasConflicts = syncConflicts.length > 0;
             const hasLegacyReview = legacySyncReview.status === 'review' && !isLegacySyncReviewNoticeDismissed;
-            if (!hasNotices && !hasConflicts && !hasLegacyReview) return null;
+            const hasPermissionPrompts = permissionPrompts.prompts.length > 0;
+            if (!hasNotices && !hasConflicts && !hasLegacyReview && !hasPermissionPrompts) return null;
 
             return (
                 <div className="fixed bottom-5 left-5 z-[170] flex w-[min(360px,calc(100vw-2rem))] flex-col gap-2 pointer-events-none">
+                    {permissionPrompts.prompts.map((prompt) => (
+                        <PermissionToast
+                            key={`permission-${prompt.kind}`}
+                            prompt={prompt}
+                            onOpenSettings={() => permissionPrompts.openSettings(prompt.kind)}
+                            onDismiss={() => permissionPrompts.dismiss(prompt.kind)}
+                            {...(prompt.kind === 'system-audio'
+                                ? {
+                                    grantedActionLabel: 'Start recording',
+                                    onGrantedAction: () => {
+                                        permissionPrompts.dismiss('system-audio');
+                                        startRecordModeCaptureRef.current();
+                                    },
+                                }
+                                : {
+                                    alternativeLabel: 'Change shortcut',
+                                    onAlternative: () => {
+                                        permissionPrompts.dismiss('input-monitoring');
+                                        openDashboardNavigationFromMainProcess({ type: 'settings', settingsTab: 'shortcuts' });
+                                    },
+                                })}
+                        />
+                    ))}
                     {hasLegacyReview ? (
                         <div className="pointer-events-auto rounded-lg border border-blue-200 bg-blue-50 px-3 py-2.5 text-blue-700 shadow-xl">
                             <div className="flex items-start gap-2">
@@ -6953,6 +7616,16 @@ export default function DashboardApp() {
                                             {isError ? 'Recording error' : 'Recording warning'}
                                         </div>
                                         <div className="text-xs leading-relaxed">{notice.message}</div>
+                                        {notice.action === 'open-screen-recording-settings' ? (
+                                            <button
+                                                type="button"
+                                                className="mt-2 inline-flex h-7 items-center gap-1.5 rounded-md border border-red-200 px-2.5 text-[11px] font-semibold transition-colors hover:bg-black/10"
+                                                onClick={() => runRecordingNoticeAction('open-screen-recording-settings')}
+                                            >
+                                                <Settings size={12} strokeWidth={2.25} />
+                                                Open Privacy Settings
+                                            </button>
+                                        ) : null}
                                     </div>
                                     <button
                                         className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-current hover:bg-black/10 transition-colors"
@@ -6983,6 +7656,7 @@ export default function DashboardApp() {
                         notes={notesData.notes}
                         recordings={recordings}
                         recordModeStatus={recordModeStatus}
+                        recordModeError={recordModeError}
                     />
                 </div>
                 {renderRecordingNoticeStack()}
@@ -7107,7 +7781,7 @@ export default function DashboardApp() {
 
     const renderRecordingRow = (entry: RecordingItem, depth: number): React.ReactNode => {
         const isSelected = selectedLibraryItem?.type === 'recording' && selectedLibraryItem.id === entry.id;
-        const title = (entry.title || '').trim() || 'Untitled recording';
+        const title = (entry.title || '').trim() || 'Untitled meeting';
         const isCloudSynced = entry.isCloudSynced !== false;
         const paddingLeft = `${baseIndent + depth * indentSize}px`;
 
@@ -7119,7 +7793,7 @@ export default function DashboardApp() {
                     style={{ paddingLeft }}
                 >
                     <div className="flex items-center gap-2 min-w-0">
-                        <Mic size={13} className="shrink-0 opacity-80" />
+                        <MeetingIcon size={13} className="shrink-0 opacity-80" />
                         <input
                             autoFocus
                             className="h-6 min-w-0 flex-1 bg-transparent border-none p-0 text-sm font-medium focus:outline-none focus:ring-0 es-general-text"
@@ -7166,7 +7840,7 @@ export default function DashboardApp() {
                 <div className="flex items-center gap-2 min-w-0">
                     <span className="relative h-3.5 w-3.5 shrink-0">
                         <span className="absolute inset-0 inline-flex items-center justify-center transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0">
-                            <Mic size={13} className="opacity-80" />
+                            <MeetingIcon size={13} className="opacity-80" />
                         </span>
                         <span className="absolute inset-0 inline-flex items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
                             {isCloudSynced ? (
@@ -7303,9 +7977,9 @@ export default function DashboardApp() {
                             </span>
                         </div>
                         {sidebarMenuTarget?.kind === 'folder' && sidebarMenuTarget.id === folder.id ? (
-                            <div ref={sidebarItemMenuRef} className="absolute right-2 top-[calc(100%+4px)] z-[90] w-44 rounded-lg border es-global-outline es-general-background shadow-xl p-1">
+                            <div ref={sidebarItemMenuRef} className="absolute right-2 top-[calc(100%+4px)] z-[90] w-52 es-menu">
                                 <button
-                                    className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                    className="es-menu-item"
                                     onClick={(event) => {
                                         event.stopPropagation();
                                         createNotesFolder(folder.id);
@@ -7316,7 +7990,7 @@ export default function DashboardApp() {
                                     New sub-space
                                 </button>
                                 <button
-                                    className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                    className="es-menu-item"
                                     onClick={(event) => {
                                         event.stopPropagation();
                                         setCustomizingFolder(folder);
@@ -7329,8 +8003,22 @@ export default function DashboardApp() {
                                     <Pencil size={12} />
                                     Rename
                                 </button>
+                                {folder.cloudState !== 'deletion-pending'
+                                    && (folder.cloudRemoteId || folder.cloudState === 'synced' || folder.cloudState === 'paused') ? (
+                                    <button
+                                        className="es-menu-item es-menu-item-danger"
+                                        onClick={(event) => {
+                                            event.stopPropagation();
+                                            void deleteRemoteCopyForEntity('folders', folder, folder.name || 'Untitled folder', () => refreshNotesData());
+                                            setSidebarMenuTarget(null);
+                                        }}
+                                    >
+                                        <Cloud size={12} />
+                                        Delete cloud copy
+                                    </button>
+                                ) : null}
                                 <button
-                                    className="w-full rounded-md px-2 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 inline-flex items-center gap-1.5"
+                                    className="es-menu-item es-menu-item-danger"
                                     onClick={(event) => {
                                         event.stopPropagation();
                                         deleteFolderById(folder);
@@ -7403,176 +8091,222 @@ export default function DashboardApp() {
                             </div>
                         </div>
                     ) : null}
-	                    <div className="relative" ref={librarySearchPopoverRef}>
-                        {isLibrarySearchOpen ? (
-                                    <div className="fixed inset-0 z-[80] flex items-start sm:items-center justify-center p-4 sm:p-6" onClick={() => setIsLibrarySearchOpen(false)}>
-                                        <div className="absolute inset-0 bg-black/30 backdrop-blur-[1px]" />
-                                        <div
-                                            data-tour-id="library-search-panel"
-                                            className="relative w-[94vw] max-w-[980px] max-h-[82vh] rounded-2xl border es-global-outline es-general-background shadow-2xl overflow-hidden flex flex-col"
-                                            onClick={(event) => event.stopPropagation()}
-                                        >
-                                            <div className="p-4 border-b es-global-separator">
-                                                <div data-tour-id="library-search-input" className="relative">
-                                                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
-	                                                    <input
-		                                                        className="w-full search-input rounded-lg bg-transparent pl-8 pr-9 py-2.5 text-sm focus:outline-none ring-1 ring-inset border-transparent ring-[var(--global-outlines)] hover:ring-[#4CAE6B] focus:ring-[#4CAE6B] transition-all es-general-text placeholder:text-stone-500 shadow-sm"
-	                                                        placeholder="Search notes and recordings..."
-	                                                        value={librarySearch}
-	                                                        onChange={(event) => setLibrarySearch(event.target.value)}
-	                                                        autoFocus
-	                                                    />
+                    <div className="relative" ref={librarySearchPopoverRef}>
+                        {isLibrarySearchOpen ? (() => {
+                            const hasActiveSearchFilters = Boolean(librarySearch.trim() || recordingDateFilterStart || recordingDateFilterEnd || libraryFilter !== 'all');
+                            const activeResult = orderedLibrarySearchResults[librarySearchActiveIndex] || null;
+                            const dateFieldClass = 'h-8 w-[136px] rounded-lg border es-global-outline bg-transparent px-2 text-xs es-general-text outline-none transition-colors focus:es-global-selected-outline';
+                            let resultIndex = -1;
+                            return (
+                                <div
+                                    className="fixed inset-0 z-[80] flex items-start justify-center p-4 pt-[12vh] sm:p-6 sm:pt-[12vh]"
+                                    onClick={() => setIsLibrarySearchOpen(false)}
+                                >
+                                    <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" />
+                                    <div
+                                        data-tour-id="library-search-panel"
+                                        role="dialog"
+                                        aria-modal="true"
+                                        aria-label="Search"
+                                        className="relative w-[94vw] max-w-[760px] max-h-[72vh] [@media(max-height:600px)]:max-h-[calc(88vh-2rem)] rounded-2xl border es-global-outline es-general-background shadow-2xl overflow-hidden flex flex-col"
+                                        onClick={(event) => event.stopPropagation()}
+                                    >
+                                        <div data-tour-id="library-search-input" className="relative flex items-center gap-3 px-5 border-b es-global-separator">
+                                            <Search size={18} className="shrink-0 es-general-secondary-text" aria-hidden="true" />
+                                            <input
+                                                className="es-bare-input h-14 min-w-0 flex-1 bg-transparent text-base es-general-text placeholder:text-stone-500 outline-none border-0 focus:outline-none focus:ring-0"
+                                                placeholder="Search notes, meetings and chats"
+                                                value={librarySearch}
+                                                onChange={(event) => setLibrarySearch(event.target.value)}
+                                                data-library-search-input="true"
+                                                ref={librarySearchInputRef}
+                                                role="combobox"
+                                                aria-expanded="true"
+                                                aria-controls="library-search-results"
+                                                aria-activedescendant={activeResult ? `library-search-option-${activeResult.type}-${activeResult.id}` : undefined}
+                                                aria-label="Search notes, meetings and chats"
+                                                autoFocus
+                                            />
+                                            <button
+                                                type="button"
+                                                className="shrink-0 rounded-md transition-opacity hover:opacity-80"
+                                                onClick={() => setIsLibrarySearchOpen(false)}
+                                                aria-label="Close search"
+                                            >
+                                                <Keycap size="sm">esc</Keycap>
+                                            </button>
+                                        </div>
+
+                                        <div className="px-5 py-3 border-b es-global-separator flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
+                                            <div className="inline-flex flex-wrap items-center rounded-full es-surface p-1" role="group" aria-label="Filter by type">
+                                                {libraryFilterOptions.map((filterOption) => {
+                                                    const Icon = filterOption.icon;
+                                                    return (
+                                                        <SegmentedButton
+                                                            key={`library-popover-filter-${filterOption.key}`}
+                                                            active={libraryFilter === filterOption.key}
+                                                            onClick={() => {
+                                                                setLibraryFilter(filterOption.key);
+                                                                librarySearchInputRef.current?.focus();
+                                                            }}
+                                                            icon={<Icon size={12} />}
+                                                            label={filterOption.label}
+                                                        />
+                                                    );
+                                                })}
+                                            </div>
+                                            <div className="flex flex-wrap items-center gap-2 text-xs es-general-secondary-text">
+                                                <label className="inline-flex items-center gap-1.5">
+                                                    <span>From</span>
+                                                    <input
+                                                        type="date"
+                                                        className={dateFieldClass}
+                                                        value={recordingDateFilterStart}
+                                                        onChange={(event) => setRecordingDateFilterStart(event.target.value)}
+                                                        aria-label="Start date"
+                                                    />
+                                                </label>
+                                                <label className="inline-flex items-center gap-1.5">
+                                                    <span>To</span>
+                                                    <input
+                                                        type="date"
+                                                        className={dateFieldClass}
+                                                        value={recordingDateFilterEnd}
+                                                        onChange={(event) => setRecordingDateFilterEnd(event.target.value)}
+                                                        aria-label="End date"
+                                                    />
+                                                </label>
+                                                {hasActiveSearchFilters ? (
                                                     <button
-                                                        className="absolute right-2 top-1/2 -translate-y-1/2 h-6 w-6 rounded-md inline-flex items-center justify-center es-general-item-hover es-general-text transition-colors"
-                                                        onClick={() => setIsLibrarySearchOpen(false)}
-                                                        aria-label="Close search"
+                                                        type="button"
+                                                        className="h-8 rounded-lg px-2 text-xs font-medium es-general-secondary-text es-general-item-hover transition-colors"
+                                                        onClick={() => {
+                                                            setLibrarySearch('');
+                                                            setRecordingDateFilterStart('');
+                                                            setRecordingDateFilterEnd('');
+                                                            setLibraryFilter('all');
+                                                        }}
                                                     >
-                                                        <X size={13} />
+                                                        Clear filters
+                                                    </button>
+                                                ) : null}
+                                            </div>
+                                        </div>
+
+                                        <div className="flex-1 min-h-0 overflow-auto px-2 py-2">
+                                            {openedSearchFromTabs ? (
+                                                <div className="px-1 pb-2 mb-1 border-b es-global-separator grid grid-cols-1 sm:grid-cols-2 gap-1">
+                                                    <button
+                                                        type="button"
+                                                        className="h-10 rounded-xl px-3 text-sm font-medium es-general-text es-general-item-hover transition-colors inline-flex items-center gap-2.5 text-left"
+                                                        onClick={() => {
+                                                            if (!openedSearchFromTabs) return;
+                                                            createNewLibraryNote();
+                                                            setIsLibrarySearchOpen(false);
+                                                        }}
+                                                    >
+                                                        <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg es-surface"><Plus size={14} /></span>
+                                                        Create new note
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        className="h-10 rounded-xl px-3 text-sm font-medium es-general-text es-general-item-hover transition-colors inline-flex items-center gap-2.5 text-left"
+                                                        onClick={() => {
+                                                            if (!openedSearchFromTabs) return;
+                                                            openAskTab();
+                                                            setIsLibrarySearchOpen(false);
+                                                        }}
+                                                    >
+                                                        <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg es-surface"><MessageCircle size={14} /></span>
+                                                        Start new chat
                                                     </button>
                                                 </div>
-                                            </div>
-
-                                            <div className="p-4 border-b es-global-separator space-y-3">
-                                                <div className="flex items-center justify-between gap-2">
-                                                    {openedSearchFromTabs ? (
-                                                        <div className="flex items-center gap-2 w-full">
-                                                            <button
-                                                                className="flex-1 rounded-lg border es-global-outline px-3 py-1.5 text-xs font-semibold uppercase tracking-wider es-general-item-hover es-general-text transition-colors inline-flex items-center justify-center gap-1.5"
-                                                                onClick={() => {
-                                                                    if (!openedSearchFromTabs) return;
-                                                                    createNewLibraryNote();
-                                                                    setIsLibrarySearchOpen(false);
-                                                                }}
-                                                            >
-                                                                <Plus size={12} />
-                                                                Create New note
-                                                            </button>
-                                                            <button
-                                                                className="flex-1 rounded-lg border es-global-outline px-3 py-1.5 text-xs font-semibold uppercase tracking-wider es-general-item-hover es-general-text transition-colors inline-flex items-center justify-center gap-1.5"
-                                                                onClick={() => {
-                                                                    if (!openedSearchFromTabs) return;
-                                                                    openAskTab();
-                                                                    setIsLibrarySearchOpen(false);
-                                                                }}
-                                                            >
-                                                                <MessageCircle size={12} />
-                                                                Start new Chat
-                                                            </button>
-                                                        </div>
-                                                    ) : null}
-                                                </div>
-
-                                                <div className="flex flex-wrap gap-1.5">
-                                                    {libraryFilterOptions.map((filterOption) => {
-                                                        const Icon = filterOption.icon;
-                                                        const selected = libraryFilter === filterOption.key;
+                                            ) : null}
+                                            {filteredLibraryItems.length ? (
+                                                <div id="library-search-results" role="listbox" aria-label="Search results">
+                                                    {LIBRARY_DATE_GROUPS.map((group) => {
+                                                        const items = groupedLibrarySearchResults[group.key];
+                                                        if (!items.length) return null;
                                                         return (
-                                                            <button
-                                                                key={`library-popover-filter-${filterOption.key}`}
-                                                                className={`rounded-full px-2.5 py-1 text-[10px] uppercase tracking-wider border transition-colors shadow-sm inline-flex items-center gap-1.5 ${selected ? 'es-general-selected-item border-[var(--global-selected-outlines)] text-[var(--es-text)]' : 'border-[var(--global-outlines)] text-stone-500 hover:text-stone-700 es-general-item-hover'}`}
-                                                                onClick={() => setLibraryFilter(filterOption.key)}
-                                                            >
-                                                                <Icon size={11} />
-                                                                {filterOption.label}
-                                                            </button>
+                                                            <div key={`library-search-group-${group.key}`} role="group" aria-label={group.label} className="mb-2 last:mb-0">
+                                                                <div className="px-3 pt-2 pb-1 text-xs font-medium es-general-secondary-text">{group.label}</div>
+                                                                {items.map((item) => {
+                                                                    resultIndex += 1;
+                                                                    const index = resultIndex;
+                                                                    const isActive = index === librarySearchActiveIndex;
+                                                                    const recording = item.type === 'recording' ? recordings.find((entry) => entry.id === item.id) : null;
+                                                                    const isCloudSynced = item.isCloudSynced !== false;
+                                                                    const ItemIcon = item.type === 'note' ? FileText : item.type === 'recording' ? MeetingIcon : MessageCircle;
+                                                                    return (
+                                                                        <button
+                                                                            key={`library-search-result-${item.type}-${item.id}`}
+                                                                            id={`library-search-option-${item.type}-${item.id}`}
+                                                                            type="button"
+                                                                            role="option"
+                                                                            aria-selected={isActive}
+                                                                            tabIndex={-1}
+                                                                            data-library-search-index={index}
+                                                                            className="group w-full rounded-xl px-3 py-2 text-left transition-colors flex items-center gap-3"
+                                                                            style={isActive ? { backgroundColor: 'color-mix(in srgb, var(--general-text) 8%, transparent)' } : undefined}
+                                                                            onMouseMove={() => {
+                                                                                if (!isActive) setLibrarySearchActiveIndex(index);
+                                                                            }}
+                                                                            onClick={() => openLibrarySearchResult(item)}
+                                                                        >
+                                                                            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg es-surface es-general-secondary-text">
+                                                                                <ItemIcon size={15} />
+                                                                            </span>
+                                                                            <span className="min-w-0 flex-1">
+                                                                                <span className="block truncate text-sm font-medium es-general-text">{item.title}</span>
+                                                                                {item.preview ? (
+                                                                                    <span className="mt-0.5 line-clamp-1 text-xs es-general-secondary-text">{item.preview}</span>
+                                                                                ) : null}
+                                                                            </span>
+                                                                            <span className="shrink-0 inline-flex items-center gap-2 text-xs es-general-secondary-text">
+                                                                                <span
+                                                                                    className={`inline-flex h-3.5 w-3.5 items-center justify-center transition-opacity ${isActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
+                                                                                    title={isCloudSynced ? 'Synced to cloud' : 'On this Mac only'}
+                                                                                >
+                                                                                    {isCloudSynced ? <Cloud size={12} /> : <Lock size={12} />}
+                                                                                </span>
+                                                                                {recording ? <span className="tabular-nums">{formatDurationMs(recording.stats?.durationMs)}</span> : null}
+                                                                            </span>
+                                                                        </button>
+                                                                    );
+                                                                })}
+                                                            </div>
                                                         );
                                                     })}
                                                 </div>
-
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                            <input
-                                                type="date"
-                                                className="h-8 ring-1 ring-inset border-transparent ring-[var(--global-outlines)] focus:ring-[var(--global-selected-outlines)] rounded-md px-2 py-1.5 text-xs bg-transparent outline-none es-general-text shadow-sm transition-all"
-                                                value={recordingDateFilterStart}
-                                                onChange={(event) => setRecordingDateFilterStart(event.target.value)}
-                                                aria-label="Start date"
-                                            />
-                                            <input
-                                                type="date"
-                                                className="h-8 ring-1 ring-inset border-transparent ring-[var(--global-outlines)] focus:ring-[var(--global-selected-outlines)] rounded-md px-2 py-1.5 text-xs bg-transparent outline-none es-general-text shadow-sm transition-all"
-                                                value={recordingDateFilterEnd}
-                                                onChange={(event) => setRecordingDateFilterEnd(event.target.value)}
-                                                aria-label="End date"
-                                            />
+                                            ) : (
+                                                <div className="px-6 py-12 flex flex-col items-center text-center">
+                                                    <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl es-surface es-general-secondary-text">
+                                                        <Search size={18} />
+                                                    </span>
+                                                    <div className="mt-3 text-sm font-semibold es-general-text">
+                                                        {librarySearch.trim() ? `No results for “${librarySearch.trim()}”` : 'Nothing here yet'}
+                                                    </div>
+                                                    <p className="mt-1 max-w-sm text-xs leading-relaxed es-general-secondary-text">
+                                                        {hasActiveSearchFilters
+                                                            ? 'Try a different word, or clear the filters to search everything.'
+                                                            : 'Your notes, meetings and chats will show up here.'}
+                                                    </p>
+                                                </div>
+                                            )}
                                         </div>
 
-                                        {(librarySearch.trim() || recordingDateFilterStart || recordingDateFilterEnd || libraryFilter !== 'all') ? (
-                                            <button
-                                                className="border es-global-outline bg-transparent text-stone-500 hover:text-stone-700 text-[10px] uppercase font-medium px-2 py-1 rounded-md transition-colors shadow-sm inline-flex items-center gap-1"
-                                                onClick={() => {
-                                                    setLibrarySearch('');
-                                                    setRecordingDateFilterStart('');
-                                                    setRecordingDateFilterEnd('');
-                                                    setLibraryFilter('all');
-                                                }}
-                                            >
-                                                <X size={10} strokeWidth={3} />
-                                                Clear filters
-                                            </button>
-                                        ) : null}
-                                    </div>
-
-                                    <div className="flex-1 min-h-0 overflow-auto p-3">
-                                        {filteredLibraryItems.length ? (
-                                            LIBRARY_DATE_GROUPS.map((group) => {
-                                                const items = groupedLibrarySearchResults[group.key];
-                                                if (!items.length) return null;
-                                                return (
-                                                    <div key={`library-search-group-${group.key}`} className="mb-3 last:mb-0">
-                                                        <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.18em] text-stone-500">{group.label}</div>
-                                                        <div className="space-y-1">
-	                                                            {items.map((item) => {
-	                                                                const recording = item.type === 'recording' ? recordings.find((entry) => entry.id === item.id) : null;
-	                                                                const isCloudSynced = item.isCloudSynced !== false;
-	                                                                return (
-	                                                                    <button
-	                                                                        key={`library-search-result-${item.type}-${item.id}`}
-	                                                                        className="group w-full rounded-xl px-2.5 py-2 text-left es-general-item-hover transition-colors"
-	                                                                        onClick={() => {
-	                                                                            if (item.type === 'chat') {
-	                                                                                activateLibraryTab({ type: 'ask', id: item.id });
-	                                                                                setIsLibrarySearchOpen(false);
-	                                                                                return;
-	                                                                            }
-	                                                                            selectLibraryItem(item);
-	                                                                        }}
-	                                                                    >
-	                                                                        <div className="flex items-center justify-between gap-2">
-	                                                                            <div className="min-w-0 inline-flex items-center gap-2">
-	                                                                                {item.type === 'note'
-	                                                                                    ? <FileText size={14} className="text-stone-400" />
-	                                                                                    : item.type === 'recording'
-	                                                                                        ? <Mic size={14} className="text-stone-400" />
-	                                                                                        : <MessageCircle size={14} className="text-stone-400" />}
-	                                                                                <span className="truncate text-sm font-medium es-general-text">{item.title}</span>
-	                                                                            </div>
-                                                                            <div className="shrink-0 inline-flex items-center gap-1.5">
-                                                                                <span className="inline-flex h-3.5 w-3.5 items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
-                                                                                    {isCloudSynced ? (
-                                                                                        <Cloud size={12} className="text-sky-500" />
-                                                                                    ) : (
-                                                                                        <Lock size={12} className="text-stone-400" />
-                                                                                    )}
-                                                                                </span>
-                                                                                {recording ? <span className="text-[11px] text-stone-400 tabular-nums">{formatDurationMs(recording.stats?.durationMs)}</span> : null}
-                                                                            </div>
-                                                                        </div>
-                                                                        <div className="mt-1 line-clamp-1 text-xs text-stone-500">{item.preview}</div>
-                                                                    </button>
-                                                                );
-                                                            })}
-                                                        </div>
-                                                    </div>
-                                                );
-                                            })
-                                        ) : (
-                                            <div className="px-4 py-8 text-center text-sm text-stone-500">No library items match these filters.</div>
-                                        )}
+                                        <div className="px-5 h-10 shrink-0 border-t es-global-separator flex items-center gap-4 text-xs es-general-secondary-text">
+                                            <span className="inline-flex items-center gap-1.5"><Keycap size="sm">↑</Keycap><Keycap size="sm">↓</Keycap>to move</span>
+                                            <span className="inline-flex items-center gap-1.5"><Keycap size="sm">↵</Keycap>to open</span>
+                                            <span className="ml-auto tabular-nums">
+                                                {filteredLibraryItems.length === 1 ? '1 result' : `${filteredLibraryItems.length} results`}
+                                            </span>
+                                        </div>
                                     </div>
                                 </div>
-                            </div>
-	                        ) : null}
-	                    </div>
+                            );
+                        })() : null}
+                    </div>
 
                 <div className="mb-2 space-y-1.5">
                         <button
@@ -7589,7 +8323,7 @@ export default function DashboardApp() {
                             <span className="min-w-0 flex-1 truncate">
                                 Search
                             </span>
-                            <span className="opacity-0 group-hover:opacity-100 transition-opacity text-[11px] text-stone-300 font-mono tracking-wider bg-[#242424] px-1.5 py-0.5 rounded border border-[#3e3e3e] shrink-0">⌘ G</span>
+                            <span className="shrink-0 inline-flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity" aria-hidden="true"><Keycap size="sm">⌘</Keycap><Keycap size="sm">G</Keycap></span>
                         </button>
                         <button
                             data-tour-id="ask-sidebar-button"
@@ -7602,7 +8336,7 @@ export default function DashboardApp() {
                             <span className="min-w-0 flex-1 truncate">
                                 Ask
                             </span>
-                            <span className="opacity-0 group-hover:opacity-100 transition-opacity text-[11px] text-stone-300 font-mono tracking-wider bg-[#242424] px-1.5 py-0.5 rounded border border-[#3e3e3e] shrink-0">⌘ N</span>
+                            <span className="shrink-0 inline-flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity" aria-hidden="true"><Keycap size="sm">⌘</Keycap><Keycap size="sm">N</Keycap></span>
                         </button>
                     </div>
 
@@ -7765,7 +8499,7 @@ export default function DashboardApp() {
                                                             const renderPinnedRecordingRow = (rec: RecordingItem, depth: number, keySeed: string): React.ReactNode => {
                                                                 const isSelected = selectedLibraryItem?.type === 'recording' && selectedLibraryItem.id === rec.id;
                                                                 const isUnread = unreadRecordingIds.has(rec.id) && !isSelected;
-                                                                const title = (rec.title || 'Untitled recording').trim() || 'Untitled recording';
+                                                                const title = (rec.title || 'Untitled meeting').trim() || 'Untitled meeting';
                                                                 const isCloudSynced = rec.isCloudSynced !== false;
                                                                 const paddingLeft = `${10 + depth * 14}px`;
 
@@ -7779,7 +8513,7 @@ export default function DashboardApp() {
                                                                             <div className="flex items-center gap-2 min-w-0">
                                                                                 <span className="relative h-3.5 w-3.5 shrink-0">
                                                                                     <span className="absolute inset-0 inline-flex items-center justify-center transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0">
-                                                                                        <Mic size={13} className="opacity-80" />
+                                                                                        <MeetingIcon size={13} className="opacity-80" />
                                                                                     </span>
                                                                                     <span className="absolute inset-0 inline-flex items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
                                                                                         {isCloudSynced ? (
@@ -7834,7 +8568,7 @@ export default function DashboardApp() {
                                                                         <div className="flex items-center gap-2 min-w-0">
                                                                             <span className="relative h-3.5 w-3.5 shrink-0">
                                                                                 <span className="absolute inset-0 inline-flex items-center justify-center transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0">
-                                                                                    <Mic size={13} className="opacity-80" />
+                                                                                    <MeetingIcon size={13} className="opacity-80" />
                                                                                 </span>
                                                                                 <span className="absolute inset-0 inline-flex items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
                                                                                     {isCloudSynced ? (
@@ -8109,9 +8843,9 @@ export default function DashboardApp() {
                                                                             </span>
                                                                         </div>
                                                                         {sidebarMenuTarget?.kind === 'pinned' && sidebarMenuTarget.id === entry.key ? (
-                                                                            <div ref={sidebarItemMenuRef} className="absolute right-2 top-[calc(100%+4px)] z-[90] w-44 rounded-lg border es-global-outline es-general-background shadow-xl p-1" onClick={(e) => e.stopPropagation()}>
+                                                                            <div ref={sidebarItemMenuRef} className="absolute right-2 top-[calc(100%+4px)] z-[90] w-52 es-menu" onClick={(e) => e.stopPropagation()}>
                                                                                 <button
-                                                                                    className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                                    className="es-menu-item"
                                                                                     onClick={(event) => {
                                                                                         event.stopPropagation();
                                                                                         unpinSidebarEntity(entry.item);
@@ -8122,7 +8856,7 @@ export default function DashboardApp() {
                                                                                     Unpin
                                                                                 </button>
                                                                                 <button
-                                                                                    className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                                    className="es-menu-item"
                                                                                     onClick={(event) => {
                                                                                         event.stopPropagation();
                                                                                         setCustomizingFolder(folder);
@@ -8244,7 +8978,7 @@ export default function DashboardApp() {
 		                                                                        {entry.item.type === 'note'
 		                                                                            ? <FileText size={13} className="opacity-80" />
 		                                                                            : entry.item.type === 'recording'
-		                                                                                ? <Mic size={13} className="opacity-80" />
+		                                                                                ? <MeetingIcon size={13} className="opacity-80" />
 		                                                                                : <MessageCircle size={13} className="opacity-80" />}
 	                                                                    </span>
 	                                                                    {isSyncable ? (
@@ -8279,9 +9013,9 @@ export default function DashboardApp() {
 	                                                                </span>
 	                                                            </div>
                                                             {sidebarMenuTarget?.kind === 'pinned' && sidebarMenuTarget.id === entry.key ? (
-                                                                <div ref={sidebarItemMenuRef} className="absolute right-2 top-[calc(100%+4px)] z-[90] w-44 rounded-lg border es-global-outline es-general-background shadow-xl p-1">
+                                                                <div ref={sidebarItemMenuRef} className="absolute right-2 top-[calc(100%+4px)] z-[90] w-52 es-menu">
                                                                     <button
-                                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                        className="es-menu-item"
 	                                                                        onClick={(event) => {
 	                                                                            event.stopPropagation();
 	                                                                            unpinSidebarEntity(entry.item);
@@ -8292,7 +9026,7 @@ export default function DashboardApp() {
                                                                         Unpin
                                                                     </button>
                                                                     <button
-                                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                        className="es-menu-item"
                                                                         onClick={(event) => {
                                                                             event.stopPropagation();
 	                                                                            if (entry.item.type === 'note') {
@@ -8312,7 +9046,7 @@ export default function DashboardApp() {
                                                                         Rename
                                                                     </button>
                                                                     <button
-                                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                        className="es-menu-item"
                                                                         onClick={(event) => {
                                                                             event.stopPropagation();
                                                                             if (entry.item.type === 'note' || entry.item.type === 'recording' || entry.item.type === 'chat') {
@@ -8365,7 +9099,7 @@ export default function DashboardApp() {
                                                             return selectedLibraryItem?.type === item.type && selectedLibraryItem?.id === item.id;
                                                         })();
 
-                                                        const Icon = item.type === 'note' ? FileText : item.type === 'recording' ? Mic : MessageCircle;
+                                                        const Icon = item.type === 'note' ? FileText : item.type === 'recording' ? MeetingIcon : MessageCircle;
 
                                                         return (
                                                             <button
@@ -8591,9 +9325,9 @@ export default function DashboardApp() {
 	                                                                    </span>
                                                                 </div>
                                                                 {sidebarMenuTarget?.kind === 'note' && sidebarMenuTarget.id === note.id ? (
-                                                                    <div ref={sidebarItemMenuRef} className="absolute right-2 top-[calc(100%+4px)] z-[90] w-44 rounded-lg border es-global-outline es-general-background shadow-xl p-1">
+                                                                    <div ref={sidebarItemMenuRef} className="absolute right-2 top-[calc(100%+4px)] z-[90] w-52 es-menu">
                                                                         <button
-                                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                            className="es-menu-item"
                                                                             onClick={(event) => {
                                                                                 event.stopPropagation();
                                                                                 pinSidebarEntity({ type: 'note', id: note.id });
@@ -8604,7 +9338,7 @@ export default function DashboardApp() {
                                                                             Pin
                                                                         </button>
                                                                         <button
-                                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                            className="es-menu-item"
                                                                             onClick={(event) => {
                                                                                 event.stopPropagation();
                                                                                 handleMoveOrRemoveFolderAction({ type: 'note', id: note.id });
@@ -8614,7 +9348,7 @@ export default function DashboardApp() {
                                                                             {getNoteFolderIdById(note.id) ? 'Move to space' : 'Add to space'}
                                                                         </button>
                                                                         <button
-                                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                            className="es-menu-item"
                                                                             onClick={(event) => {
                                                                                 event.stopPropagation();
                                                                                 startNoteRename(note);
@@ -8625,7 +9359,7 @@ export default function DashboardApp() {
                                                                             Rename
                                                                         </button>
                                                                         <button
-                                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 inline-flex items-center gap-1.5"
+                                                                            className="es-menu-item es-menu-item-danger"
                                                                             onClick={(event) => {
                                                                                 event.stopPropagation();
                                                                                 deleteNoteById(note.id, title);
@@ -8690,7 +9424,7 @@ export default function DashboardApp() {
                                         }}
                                     >
                                         <div className="min-w-0 inline-flex items-center gap-1.5 text-xs font-semibold text-[#B0B0B0] group-hover:text-[var(--es-text)] transition-colors">
-                                            <span>Recordings</span>
+                                            <span>Meetings</span>
                                             <ChevronDown size={13} className={`opacity-0 group-hover:opacity-100 transition-all ${recordingsSectionExpanded ? '' : '-rotate-90'}`} />
                                         </div>
                                         <div className="shrink-0 inline-flex items-center gap-1.5">
@@ -8756,7 +9490,7 @@ export default function DashboardApp() {
 	                                                        {displayedRecordings.map((entry) => {
 		                                                const isSelected = selectedLibraryItem?.type === 'recording' && selectedLibraryItem.id === entry.id;
 		                                                const isUnread = unreadRecordingIds.has(entry.id) && !isSelected;
-		                                                const title = (entry.title || 'Untitled recording').trim() || 'Untitled recording';
+		                                                const title = (entry.title || 'Untitled meeting').trim() || 'Untitled meeting';
 		                                                const isCloudSynced = entry.isCloudSynced !== false;
 	                                                if (renamingRecordingId === entry.id) {
                                                     return (
@@ -8767,7 +9501,7 @@ export default function DashboardApp() {
 	                                                            <div className="flex items-center gap-2 min-w-0">
 	                                                                <span className="relative h-3.5 w-3.5 shrink-0">
 	                                                                    <span className="absolute inset-0 inline-flex items-center justify-center transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0">
-	                                                                        <Mic size={13} className="opacity-80" />
+	                                                                        <MeetingIcon size={13} className="opacity-80" />
 	                                                                    </span>
 	                                                                    <span className="absolute inset-0 inline-flex items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
 	                                                                        {isCloudSynced ? (
@@ -8823,7 +9557,7 @@ export default function DashboardApp() {
 	                                                        <div className="flex items-center gap-2 min-w-0">
 	                                                            <span className="relative h-3.5 w-3.5 shrink-0">
 	                                                                <span className="absolute inset-0 inline-flex items-center justify-center transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0">
-	                                                                    <Mic size={13} className="opacity-80" />
+	                                                                    <MeetingIcon size={13} className="opacity-80" />
 	                                                                </span>
 	                                                                <span className="absolute inset-0 inline-flex items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
 	                                                                    {isCloudSynced ? (
@@ -8853,9 +9587,9 @@ export default function DashboardApp() {
 	                                                            </span>
 	                                                        </div>
 		                                                        {sidebarMenuTarget?.kind === 'recording' && sidebarMenuTarget.id === entry.id ? (
-	                                                            <div ref={sidebarItemMenuRef} className="absolute right-2 top-[calc(100%+4px)] z-[90] w-44 rounded-lg border es-global-outline es-general-background shadow-xl p-1">
+	                                                            <div ref={sidebarItemMenuRef} className="absolute right-2 top-[calc(100%+4px)] z-[90] w-52 es-menu">
                                                                 <button
-                                                                    className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                    className="es-menu-item"
                                                                     onClick={(event) => {
                                                                         event.stopPropagation();
                                                                         pinSidebarEntity({ type: 'recording', id: entry.id });
@@ -8866,7 +9600,7 @@ export default function DashboardApp() {
                                                                     Pin
                                                                 </button>
                                                                 <button
-                                                                    className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                    className="es-menu-item"
                                                                     onClick={(event) => {
                                                                         event.stopPropagation();
                                                                         handleMoveOrRemoveFolderAction({ type: 'recording', id: entry.id });
@@ -8876,7 +9610,7 @@ export default function DashboardApp() {
                                                                     {getRecordingFolderIdById(entry.id) ? 'Move to space' : 'Add to space'}
                                                                 </button>
                                                                 <button
-                                                                    className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                    className="es-menu-item"
                                                                     onClick={(event) => {
                                                                         event.stopPropagation();
                                                                         startRecordingRename(entry);
@@ -8887,7 +9621,7 @@ export default function DashboardApp() {
 	                                                                    Rename
 	                                                                </button>
 	                                                                <button
-	                                                                    className="w-full rounded-md px-2 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 inline-flex items-center gap-1.5"
+	                                                                    className="es-menu-item es-menu-item-danger"
 	                                                                    onClick={(event) => {
 	                                                                        event.stopPropagation();
 	                                                                        void deleteRecordingWithConfirm(entry.id, title);
@@ -8945,13 +9679,7 @@ export default function DashboardApp() {
 	                                        {chatsSectionExpanded ? (
 	                                            <div className="mt-1 space-y-1">
 	                                                {(() => {
-	                                                    const chatsList = visibleSidebarChats;
-	                                                    const hasMoreChats = chatsList.length > 10;
-	                                                    const displayedChats = chatsList.slice(0, 10);
-	                                                    return (
-	                                                        <>
-	                                                            {displayedChats.length ? (
-	                                                                displayedChats.map((chat) => {
+	                                                    const renderChatRow = (chat: ChatSession, nested = false) => {
 	                                                        const isSelected = activeLibraryTabKey === `ask:${chat.id}`;
 	                                                        const isCloudSynced = chat.isCloudSynced === true;
 	                                                        const title = (chat.title || 'Untitled Chat').trim() || 'Untitled Chat';
@@ -9005,6 +9733,7 @@ export default function DashboardApp() {
                                                             <button
                                                                 key={`sidebar-chat-${chat.id}`}
                                                                 className={`group relative w-full rounded-lg px-2.5 py-1.5 text-left transition-colors ${isSelected ? 'es-sidebar-selected-item' : 'es-sidebar-item-hover es-sidebar-item-text'}`}
+                                                                style={nested ? { paddingLeft: 30 } : undefined}
                                                                 onClick={() => activateLibraryTab({ type: 'ask', id: chat.id })}
                                                                 onDoubleClick={(event) => {
                                                                     event.preventDefault();
@@ -9029,7 +9758,63 @@ export default function DashboardApp() {
                                                                 </div>
 	                                                            </button>
 	                                                        );
-	                                                    })
+	                                                    };
+	                                                    const chatsList = visibleSidebarChats;
+	                                                    // Chats whose only context is one meeting are grouped under that meeting.
+	                                                    const entries: Array<{ kind: 'chat'; chat: ChatSession } | { kind: 'meeting'; recordingId: string; chats: ChatSession[] }> = [];
+	                                                    const meetingEntryById = new Map<string, { kind: 'meeting'; recordingId: string; chats: ChatSession[] }>();
+	                                                    chatsList.forEach((chat) => {
+	                                                        const recordingId = getSoleMeetingContextId(chat);
+	                                                        if (!recordingId) {
+	                                                            entries.push({ kind: 'chat', chat });
+	                                                            return;
+	                                                        }
+	                                                        const existing = meetingEntryById.get(recordingId);
+	                                                        if (existing) {
+	                                                            existing.chats.push(chat);
+	                                                            return;
+	                                                        }
+	                                                        const entry = { kind: 'meeting' as const, recordingId, chats: [chat] };
+	                                                        meetingEntryById.set(recordingId, entry);
+	                                                        entries.push(entry);
+	                                                    });
+	                                                    const hasMoreChats = entries.length > 10;
+	                                                    const displayedEntries = entries.slice(0, 10);
+	                                                    return (
+	                                                        <>
+	                                                            {displayedEntries.length ? (
+	                                                                displayedEntries.map((entry) => {
+	                                                                    if (entry.kind === 'chat') return renderChatRow(entry.chat);
+	                                                                    const meeting = recordings.find((recording) => recording.id === entry.recordingId);
+	                                                                    const meetingTitle = (meeting?.title || '').trim() || 'Untitled meeting';
+	                                                                    const containsActiveChat = entry.chats.some((chat) => activeLibraryTabKey === `ask:${chat.id}`);
+	                                                                    const isExpanded = expandedMeetingChatGroups.has(entry.recordingId) || containsActiveChat;
+	                                                                    return (
+	                                                                        <div key={`sidebar-meeting-chats-${entry.recordingId}`}>
+	                                                                            <button
+	                                                                                type="button"
+	                                                                                className="group w-full rounded-lg px-2.5 py-1.5 text-left transition-colors es-sidebar-item-hover es-sidebar-item-text"
+	                                                                                onClick={() => toggleMeetingChatGroup(entry.recordingId)}
+	                                                                                aria-expanded={isExpanded}
+	                                                                                title={`Chats about ${meetingTitle}`}
+	                                                                            >
+	                                                                                <div className="flex items-center gap-2 min-w-0">
+	                                                                                    <span className="relative h-3.5 w-3.5 shrink-0 inline-flex items-center justify-center">
+	                                                                                        <MeetingIcon size={13} className="opacity-80 transition-opacity group-hover:opacity-0" />
+	                                                                                        <ChevronDown size={13} className={`absolute inset-0 m-auto opacity-0 transition-all group-hover:opacity-80 ${isExpanded ? '' : '-rotate-90'}`} />
+	                                                                                    </span>
+	                                                                                    <span className="truncate text-sm min-w-0 flex-1">{meetingTitle}</span>
+	                                                                                    <span className="shrink-0 text-[11px] tabular-nums opacity-60">{entry.chats.length}</span>
+	                                                                                </div>
+	                                                                            </button>
+	                                                                            {isExpanded ? (
+	                                                                                <div className="mt-0.5 space-y-0.5">
+	                                                                                    {entry.chats.map((chat) => renderChatRow(chat, true))}
+	                                                                                </div>
+	                                                                            ) : null}
+	                                                                        </div>
+	                                                                    );
+	                                                                })
 	                                                            ) : (
 	                                                                <div className="px-2.5 py-2 text-xs italic text-stone-500">
 	                                                                    No chats yet.
@@ -9352,6 +10137,10 @@ export default function DashboardApp() {
                                     ref={tabStripViewportRef}
                                     className="min-w-0 overflow-x-auto overflow-y-hidden es-tab-strip-scroll"
                                     onWheel={handleTabStripWheel}
+                                    // no-drag goes on the viewport (exactly the visible strip), not on each tab:
+                                    // Electron ignores overflow clipping, so scrolled-away tabs marked no-drag
+                                    // cut holes in the sidebar header / top bar drag area.
+                                    style={{ WebkitAppRegion: 'no-drag' } as any}
                                 >
                                     <div className="inline-flex items-end gap-0 min-w-max pr-1">
                                     {libraryTabs.length ? libraryTabs.map((tab, index) => (
@@ -9382,7 +10171,7 @@ export default function DashboardApp() {
                                                 onDragOver={handleTabDragOver}
                                                 onDragEnter={(e) => handleTabDragEnter(e, tab.key)}
                                                 onDragEnd={handleTabDragEnd}
-                                                style={{ WebkitAppRegion: 'no-drag', width: `${libraryTabUniformWidth}px` } as any}
+                                                style={{ width: `${libraryTabUniformWidth}px` }}
                                             >
                                                 {tab.isActive ? (
                                                     <span
@@ -9390,7 +10179,7 @@ export default function DashboardApp() {
                                                         aria-hidden="true"
                                                     />
                                                 ) : null}
-                                                {tab.type === 'note' ? <FileText size={12} className="shrink-0" /> : tab.type === 'ask' ? <MessageCircle size={12} className="shrink-0" /> : <Mic size={12} className="shrink-0" />}
+                                                {tab.type === 'note' ? <FileText size={12} className="shrink-0" /> : tab.type === 'ask' ? <MessageCircle size={12} className="shrink-0" /> : <MeetingIcon size={12} className="shrink-0" />}
                                                 <span className="min-w-0 flex-1 truncate leading-none">{tab.title}</span>
                                                 <button
                                                     className="relative ml-auto h-4 w-4 shrink-0 rounded-sm inline-flex items-center justify-center text-stone-500 hover:text-red-500 hover:bg-black/5 transition-colors opacity-0 group-hover:opacity-100"
@@ -9470,6 +10259,8 @@ export default function DashboardApp() {
 	                                                        renameTooltip="Rename chat"
 	                                                        isAuthenticated={notesData.isAuthenticated === true}
 	                                                        isCloudSynced={chatSession.isCloudSynced === true}
+	                                                        cloudState={chatSession.cloudState}
+	                                                        syncStatus={chatSession.syncStatus}
 	                                                        onCloudSyncToggle={() => toggleChatCloudSync(chatSession.id)}
 	                                                        cloudSyncTooltip={!notesData.isAuthenticated ? 'Sign in to enable cloud sync' : chatSession.isCloudSynced === true ? 'Pause future sync; any remote copy will remain' : 'Enable cloud sync for this chat'}
                                                             menuRef={selectedChatMenuRef}
@@ -9478,12 +10269,12 @@ export default function DashboardApp() {
                                                             menuTooltip="Chat actions"
                                                             menuContent={
                                                                 <div
-                                                                    className="absolute right-0 top-[calc(100%+6px)] z-[95] w-60 rounded-lg border es-global-outline es-general-background shadow-xl p-1.5"
+                                                                    className="absolute right-0 top-[calc(100%+6px)] z-[95] w-64 es-menu" data-fit-viewport="true"
                                                                     onClick={(event) => event.stopPropagation()}
                                                                 >
                                                                     {pinnedSidebarItems.some((entry) => entry.type === 'chat' && entry.id === chatSession.id) ? (
                                                                         <button
-                                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                            className="es-menu-item"
                                                                             onClick={(event) => {
                                                                                 event.stopPropagation();
                                                                                 unpinSidebarEntity({ type: 'chat', id: chatSession.id });
@@ -9495,7 +10286,7 @@ export default function DashboardApp() {
                                                                         </button>
                                                                     ) : (
                                                                         <button
-                                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                            className="es-menu-item"
                                                                             onClick={(event) => {
                                                                                 event.stopPropagation();
                                                                                 pinSidebarEntity({ type: 'chat', id: chatSession.id });
@@ -9507,7 +10298,7 @@ export default function DashboardApp() {
                                                                         </button>
                                                                     )}
                                                                     <button
-                                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                        className="es-menu-item"
                                                                         onClick={(event) => {
                                                                             event.stopPropagation();
                                                                             setIsSelectedChatMenuOpen(false);
@@ -9518,7 +10309,7 @@ export default function DashboardApp() {
                                                                         {chatSession.folderId ? 'Move to space' : 'Add to space'}
                                                                     </button>
                                                                     <button
-                                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                                        className="es-menu-item"
                                                                         onClick={(event) => {
                                                                             event.stopPropagation();
                                                                             setIsSelectedChatMenuOpen(false);
@@ -9528,8 +10319,22 @@ export default function DashboardApp() {
                                                                         <Pencil size={12} />
                                                                         Rename
                                                                     </button>
+                                                                    {chatSession.cloudState !== 'deletion-pending'
+                                                                        && (chatSession.cloudRemoteId || chatSession.cloudState === 'synced' || chatSession.cloudState === 'paused') ? (
+                                                                        <button
+                                                                            className="es-menu-item es-menu-item-danger"
+                                                                            onClick={(event) => {
+                                                                                event.stopPropagation();
+                                                                                setIsSelectedChatMenuOpen(false);
+                                                                                void deleteRemoteCopyForEntity('chats', chatSession, (chatSession.title || 'Untitled Chat').trim() || 'Untitled Chat', refreshChatsData);
+                                                                            }}
+                                                                        >
+                                                                            <Cloud size={12} />
+                                                                            Delete cloud copy
+                                                                        </button>
+                                                                    ) : null}
                                                                     <button
-                                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 inline-flex items-center gap-1.5"
+                                                                        className="es-menu-item es-menu-item-danger"
                                                                         onClick={(event) => {
                                                                             event.stopPropagation();
                                                                             setIsSelectedChatMenuOpen(false);
@@ -9660,36 +10465,7 @@ export default function DashboardApp() {
                                                     }}
                                                     onSelectLibraryItem={(kind, id) => selectLibraryItem({ type: kind, id })}
                                                     resolveCitationTitle={resolveCitationTitle}
-                                                    onCreateNote={(text) => {
-                                                        const now = Date.now();
-                                                        const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-                                                        let title = 'AI Response Note';
-                                                        if (lines.length > 0) {
-                                                            const cleanTitle = lines[0].replace(/[#*_`[\]]/g, '').trim();
-                                                            if (cleanTitle) {
-                                                                title = cleanTitle.length > 50 ? cleanTitle.slice(0, 50) + '...' : cleanTitle;
-                                                            }
-                                                        }
-                                                        const newNote = normalizeDashboardNote({
-                                                            id: crypto.randomUUID(),
-                                                            title,
-                                                            text: text,
-                                                            isCloudSynced: notesData.isAuthenticated === true && settings.syncSettings?.strictPrivacyMode !== true,
-                                                            colorId: settings.stickyNoteDefaultColorId,
-                                                            folderId: '',
-                                                            createdAt: now,
-                                                            lastModified: now,
-                                                            sourceRecordingIds: [],
-                                                        });
-                                                        setNotesData((previous) => ({
-                                                            ...previous,
-                                                            notes: [newNote, ...previous.notes],
-                                                        }));
-                                                        ipcRenderer.send('save-note', newNote);
-                                                        setLibraryFilter('all');
-                                                        setSelectedLibraryItem({ type: 'note', id: newNote.id });
-                                                        setActiveSection('library');
-                                                    }}
+                                                    onCreateNote={(text) => createNoteFromAskResponse(text)}
                                                     onSend={(payload?: GlobalAskSendPayload) => {
                                                         const text = String(payload?.prompt ?? globalAskDraft).trim();
                                                         if (!text || globalAskLoading) return;
@@ -9698,59 +10474,19 @@ export default function DashboardApp() {
                                                         const currentChatId = currentTabKey.substring(4);
                                                         const isNewChat = currentChatId === 'global';
                                                         const chatId = isNewChat ? crypto.randomUUID() : currentChatId;
-                                                        const historyForRequest = globalAskMessages
-                                                            .slice(-16)
-                                                            .map((entry) => ({
-                                                                role: entry.role,
-                                                                content: entry.content,
-                                                                createdAt: entry.createdAt,
-                                                            }));
                                                         const fallbackModelSelection = selectedGlobalAskModelOption?.selection || { mode: 'auto' as const };
-                                                        const resolvedContextSelections = globalAskContextOptionIds
-                                                            .map(buildGlobalAskContextSelectionFromOptionId)
-                                                            .filter((entry): entry is { kind: 'recording' | 'note' | 'folder' | 'chat'; id?: string } => !!entry);
-                                                        const contextSelection = payload?.contextSelection
-                                                            || (resolvedContextSelections.length === 1
-                                                                ? resolvedContextSelections[0]
-                                                                : resolvedContextSelections);
-                                                        const now = Date.now();
-                                                        const requestId = crypto.randomUUID();
-                                                        const assistantMessageId = `a-${requestId}`;
-                                                        const userMessage: AskMessage = { id: `u-${crypto.randomUUID()}`, role: 'user', content: text, createdAt: now };
-                                                        const streamingMessage: AskMessage = { id: assistantMessageId, role: 'assistant', content: '', createdAt: now };
-                                                        const clientMessages = [...globalAskMessages, userMessage, streamingMessage];
-                                                        const fallbackTitle = text.split('\n')[0].slice(0, 40).trim() || 'New Chat';
-                                                        const existingChat = chatsDataRef.current.chats.find((chat) => chat.id === chatId);
-                                                        const runtime: ChatRuntimeView = {
+                                                        const runtime = beginChatRun({
                                                             chatId,
-                                                            requestId,
-                                                            assistantMessageId,
-                                                            messages: clientMessages,
-                                                            draft: '',
-                                                            isLoading: true,
-                                                            progressSteps: [],
-                                                            contextOptionIds: globalAskContextOptionIds,
-                                                            lastSequence: 0,
                                                             isNewChat,
-                                                            initialTitle: isNewChat ? fallbackTitle : (existingChat?.title || 'Untitled Chat'),
-                                                            persisted: false,
-                                                        };
-                                                        chatRuntimeByIdRef.current.set(chatId, runtime);
+                                                            priorMessages: globalAskMessages,
+                                                            text,
+                                                            contextOptionIds: globalAskContextOptionIds,
+                                                            contextSelection: resolveChatContextSelection(globalAskContextOptionIds, payload?.contextSelection),
+                                                            modelSelection: payload?.modelSelection || fallbackModelSelection,
+                                                        });
                                                         showChatRuntime(runtime);
 
                                                         if (isNewChat) {
-                                                            const initialSynced = notesData.isAuthenticated === true && settings.syncSettings?.strictPrivacyMode !== true;
-                                                            const newSession: ChatSession = {
-                                                                id: chatId,
-                                                                title: fallbackTitle,
-                                                                messages: [...globalAskMessages, userMessage],
-                                                                isCloudSynced: initialSynced,
-                                                                createdAt: now,
-                                                                updatedAt: now,
-                                                                contextOptionIds: globalAskContextOptionIds,
-                                                            };
-                                                            setChatsData((previous) => ({ ...previous, chats: [...previous.chats, newSession] }));
-                                                            ipcRenderer.send('save-chat', newSession);
                                                             chatRuntimeByIdRef.current.delete('global');
                                                             setOpenLibraryTabs((previous) => previous.map((tab) => (
                                                                 tab.type === 'ask' && tab.id === 'global' ? { type: 'ask', id: chatId } : tab
@@ -9758,55 +10494,6 @@ export default function DashboardApp() {
                                                             setActiveLibraryTabKey(`ask:${chatId}`);
                                                             setActiveChatSessionId(chatId);
                                                         }
-
-                                                        const modelSel = payload?.modelSelection || fallbackModelSelection;
-                                                        const modelOverride = modelSel.mode === 'byok'
-                                                            ? modelSel.model
-                                                            : modelSel.mode === 'pro'
-                                                                ? modelSel.modelAlias
-                                                                : undefined;
-                                                        const providerOverride = modelSel.mode === 'byok' ? modelSel.provider : undefined;
-
-                                                        void ipcRenderer.invoke('chat:v2:start', {
-                                                            version: 2,
-                                                            requestId,
-                                                            assistantMessageId,
-                                                            prompt: text,
-                                                            chatHistory: historyForRequest,
-                                                            modelOverride,
-                                                            providerOverride,
-                                                            contextSelection,
-                                                            chatId,
-                                                            clientMessages,
-                                                            contextOptionIds: globalAskContextOptionIds,
-                                                            isNewChat,
-                                                            initialTitle: runtime.initialTitle,
-                                                        }).then((result: any) => {
-                                                            if (result?.accepted) return;
-                                                            const current = chatRuntimeByIdRef.current.get(chatId);
-                                                            if (!current || current.requestId !== requestId) return;
-                                                            applyChatStreamEvent({
-                                                                version: 2,
-                                                                requestId,
-                                                                chatId,
-                                                                assistantMessageId,
-                                                                sequence: current.lastSequence + 1,
-                                                                type: 'failed',
-                                                                message: result?.error || 'Chat request was not accepted.',
-                                                            });
-                                                        }).catch((error: unknown) => {
-                                                            const current = chatRuntimeByIdRef.current.get(chatId);
-                                                            if (!current || current.requestId !== requestId) return;
-                                                            applyChatStreamEvent({
-                                                                version: 2,
-                                                                requestId,
-                                                                chatId,
-                                                                assistantMessageId,
-                                                                sequence: current.lastSequence + 1,
-                                                                type: 'failed',
-                                                                message: error instanceof Error ? error.message : 'Failed to start chat.',
-                                                            });
-                                                        });
                                                     }}
                                                 />
                                             </div>
@@ -9827,6 +10514,8 @@ export default function DashboardApp() {
                                             renameTooltip="Rename note"
                                             isAuthenticated={notesData.isAuthenticated === true}
                                             isCloudSynced={selectedNote.isCloudSynced !== false}
+                                            cloudState={selectedNote.cloudState}
+                                            syncStatus={selectedNote.syncStatus}
                                             onCloudSyncToggle={toggleSelectedNoteCloudSync}
                                             cloudSyncTooltip={!notesData.isAuthenticated ? 'Sign in to enable cloud sync' : selectedNote.isCloudSynced !== false ? 'Pause future sync; any remote copy will remain' : 'Enable cloud sync for this note'}
                                             rightActions={
@@ -9845,12 +10534,12 @@ export default function DashboardApp() {
                                             menuTooltip="Note actions"
                                             menuContent={
                                                 <div
-                                                    className="absolute right-0 top-[calc(100%+6px)] z-[95] w-60 rounded-lg border es-global-outline es-general-background shadow-xl p-1.5"
+                                                    className="absolute right-0 top-[calc(100%+6px)] z-[95] w-64 es-menu" data-fit-viewport="true"
                                                     onClick={(event) => event.stopPropagation()}
                                                 >
                                                     {pinnedSidebarItems.some((entry) => entry.type === 'note' && entry.id === selectedNote.id) ? (
                                                         <button
-                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                            className="es-menu-item"
                                                             onClick={(event) => {
                                                                 event.stopPropagation();
                                                                 unpinSidebarEntity({ type: 'note', id: selectedNote.id });
@@ -9862,7 +10551,7 @@ export default function DashboardApp() {
                                                         </button>
                                                     ) : (
                                                         <button
-                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                            className="es-menu-item"
                                                             onClick={(event) => {
                                                                 event.stopPropagation();
                                                                 pinSidebarEntity({ type: 'note', id: selectedNote.id });
@@ -9874,7 +10563,7 @@ export default function DashboardApp() {
                                                         </button>
                                                     )}
                                                     <button
-                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                        className="es-menu-item"
                                                         onClick={(event) => {
                                                             event.stopPropagation();
                                                             moveSelectedNoteFromMenu();
@@ -9884,7 +10573,7 @@ export default function DashboardApp() {
                                                         {selectedNote?.folderId ? 'Move to space' : 'Add to space'}
                                                     </button>
                                                     <button
-                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                        className="es-menu-item"
                                                         onClick={(event) => {
                                                             event.stopPropagation();
                                                             renameSelectedNoteFromMenu();
@@ -9893,40 +10582,85 @@ export default function DashboardApp() {
                                                         <Pencil size={12} />
                                                         Rename
                                                     </button>
-                                                    <div className="px-2 py-1">
-                                                        <div className="text-[10px] font-semibold uppercase tracking-wider text-stone-500">Export</div>
-                                                        <div className="mt-1 flex flex-col gap-1">
-                                                            <button
-                                                                className="rounded-md px-2 py-1 text-left text-[11px] font-medium es-general-item-hover es-general-text"
-                                                                onClick={(event) => {
-                                                                    event.stopPropagation();
-                                                                    exportSelectedNoteByFormat('pdf');
-                                                                }}
+                                                    <div
+                                                        ref={noteExportItemRef}
+                                                        className="relative"
+                                                        onMouseEnter={() => openNoteExportSubmenu()}
+                                                        onMouseLeave={() => setNoteExportSubmenuPlacement(null)}
+                                                    >
+                                                        <button
+                                                            type="button"
+                                                            className={`es-menu-item ${noteExportSubmenuPlacement ? 'es-menu-item-open' : ''}`}
+                                                            aria-haspopup="menu"
+                                                            aria-expanded={!!noteExportSubmenuPlacement}
+                                                            onClick={(event) => {
+                                                                event.stopPropagation();
+                                                                if (noteExportSubmenuPlacement) setNoteExportSubmenuPlacement(null);
+                                                                else openNoteExportSubmenu();
+                                                            }}
+                                                            onKeyDown={(event) => {
+                                                                if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+                                                                    event.preventDefault();
+                                                                    openNoteExportSubmenu();
+                                                                }
+                                                            }}
+                                                        >
+                                                            <FileOutput size={12} />
+                                                            <span className="flex-1">Export</span>
+                                                            <ChevronRight size={12} className={noteExportSubmenuPlacement === 'inline' ? 'rotate-90 transition-transform' : 'transition-transform'} />
+                                                        </button>
+                                                        {noteExportSubmenuPlacement ? (
+                                                            <div
+                                                                role="menu"
+                                                                aria-label="Export as"
+                                                                className={noteExportSubmenuPlacement === 'left'
+                                                                    ? 'absolute right-full -top-1 z-[96] w-44 pr-1.5'
+                                                                    : 'pl-6'}
                                                             >
-                                                                PDF
-                                                            </button>
-                                                            <button
-                                                                className="rounded-md px-2 py-1 text-left text-[11px] font-medium es-general-item-hover es-general-text"
-                                                                onClick={(event) => {
-                                                                    event.stopPropagation();
-                                                                    exportSelectedNoteByFormat('html');
-                                                                }}
-                                                            >
-                                                                HTML
-                                                            </button>
-                                                            <button
-                                                                className="rounded-md px-2 py-1 text-left text-[11px] font-medium es-general-item-hover es-general-text"
-                                                                onClick={(event) => {
-                                                                    event.stopPropagation();
-                                                                    exportSelectedNoteByFormat('markdown');
-                                                                }}
-                                                            >
-                                                                Markdown
-                                                            </button>
-                                                        </div>
+                                                                <div className={noteExportSubmenuPlacement === 'left' ? 'es-menu' : ''}>
+                                                                    {([
+                                                                        { format: 'pdf', label: 'PDF', hint: '.pdf' },
+                                                                        { format: 'html', label: 'Web page', hint: '.html' },
+                                                                        { format: 'markdown', label: 'Markdown', hint: '.md' },
+                                                                    ] as const).map((option) => (
+                                                                        <button
+                                                                            key={`note-export-${option.format}`}
+                                                                            type="button"
+                                                                            role="menuitem"
+                                                                            className="es-menu-item"
+                                                                            onClick={(event) => {
+                                                                                event.stopPropagation();
+                                                                                setNoteExportSubmenuPlacement(null);
+                                                                                exportSelectedNoteByFormat(option.format);
+                                                                            }}
+                                                                        >
+                                                                            <span className="flex-1">{option.label}</span>
+                                                                            <span className="text-xs es-general-secondary-text">{option.hint}</span>
+                                                                        </button>
+                                                                    ))}
+                                                                </div>
+                                                            </div>
+                                                        ) : null}
                                                     </div>
+
+                                                    <div className="es-menu-separator" role="separator" />
+
+                                                    {selectedNote.cloudState !== 'deletion-pending'
+                                                        && (selectedNote.cloudRemoteId || selectedNote.cloudState === 'synced' || selectedNote.cloudState === 'paused') ? (
+                                                        <button
+                                                            className="es-menu-item es-menu-item-danger"
+                                                            onClick={(event) => {
+                                                                event.stopPropagation();
+                                                                setIsSelectedNoteMenuOpen(false);
+                                                                void deleteRemoteCopyForEntity('notes', selectedNote, (selectedNote.title || 'Untitled note').trim() || 'Untitled note', () => refreshNotesData(selectedNote.id));
+                                                            }}
+                                                        >
+                                                            <Cloud size={12} />
+                                                            Delete cloud copy
+                                                        </button>
+                                                    ) : null}
                                                     <button
-                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 inline-flex items-center gap-1.5"
+                                                        className="es-menu-item es-menu-item-danger"
                                                         onClick={(event) => {
                                                             event.stopPropagation();
                                                             setIsSelectedNoteMenuOpen(false);
@@ -9936,10 +10670,11 @@ export default function DashboardApp() {
                                                         <Trash2 size={12} />
                                                         Delete
                                                     </button>
-                                                    <div className="mt-1 border-t es-global-separator px-2 pt-1.5 pb-0.5 text-[11px] text-stone-500 space-y-0.5">
-                                                        {selectedNoteFolderName ? <div>Folder: {selectedNoteFolderName}</div> : null}
-                                                        <div>Word count: {selectedNoteWordCount.toLocaleString('en-GB')}</div>
-                                                        <div>Last edited on {selectedNoteLastEditedLabel}</div>
+                                                    <div className="es-menu-separator" role="separator" />
+                                                    <div className="es-menu-footer">
+                                                        {selectedNoteFolderName ? <div className="truncate">In {selectedNoteFolderName}</div> : null}
+                                                        <div>{selectedNoteWordCount === 1 ? '1 word' : `${selectedNoteWordCount.toLocaleString('en-GB')} words`}</div>
+                                                        <div>Edited {selectedNoteLastEditedLabel}</div>
                                                     </div>
                                                 </div>
                                             }
@@ -10015,31 +10750,34 @@ export default function DashboardApp() {
 	                                        ) : null}
 
 	                                        {selectedNoteSourceRecordings.length ? (
-	                                            <div className={`px-8 py-3 border-b es-global-separator es-general-background `}>
-	                                                <div className="mx-auto max-w-4xl flex flex-wrap items-center gap-2">
-	                                                    <span className="text-[10px] font-semibold uppercase tracking-[0.18em] text-stone-500">Sources</span>
+	                                            <div className="px-3 md:px-8 pt-5 es-general-background">
+	                                                <div className="mx-auto max-w-4xl px-4 md:px-10 flex flex-wrap items-center gap-1.5 text-xs es-general-secondary-text">
+	                                                    <span className="mr-0.5">{selectedNoteSourceRecordings.length === 1 ? 'From meeting' : 'From meetings'}</span>
 	                                                    {selectedNoteSourceRecordings.map((source) => (
-	                                                        <button
-	                                                            key={`note-source-${source.id}`}
-	                                                            className="inline-flex items-center gap-1.5 rounded-full border es-global-outline px-2.5 py-1 text-xs text-stone-600 es-general-item-hover transition-colors"
-	                                                            onClick={() => selectLibraryItem({ type: 'recording', id: source.id })}
-	                                                        >
-	                                                            <Mic size={12} />
-	                                                            <span className="max-w-[220px] truncate">{source.title || 'Untitled recording'}</span>
-	                                                        </button>
+	                                                        <HoverTooltip key={`note-source-${source.id}`} label="Open meeting">
+	                                                            <button
+	                                                                type="button"
+	                                                                className="inline-flex h-7 max-w-[280px] items-center gap-1.5 rounded-full es-surface px-2.5 es-general-text es-general-item-hover transition-colors"
+	                                                                onClick={() => selectLibraryItem({ type: 'recording', id: source.id })}
+	                                                            >
+	                                                                <MeetingIcon size={13} className="shrink-0 es-general-secondary-text" />
+	                                                                <span className="min-w-0 truncate">{(source.title || '').trim() || 'Untitled meeting'}</span>
+	                                                            </button>
+	                                                        </HoverTooltip>
 	                                                    ))}
 	                                                </div>
 	                                            </div>
 	                                        ) : null}
 
-				                                        <div className="flex-1 min-h-0 overflow-auto px-8 py-8 es-general-background">
-				                                            <div data-tour-id="note-editor" className="mx-auto max-w-4xl rounded-[28px] es-library-content-surface px-10 py-8">
-			                                                <input
+				                                        <div className="flex-1 min-h-0 overflow-auto px-3 py-6 md:px-8 md:py-8 es-general-background">
+				                                            <div data-tour-id="note-editor" className="mx-auto max-w-4xl rounded-[28px] es-library-content-surface px-4 py-4 md:px-10 md:py-8">
+			                                                <TitleTextarea
 			                                                    ref={selectedNoteTitleInputRef}
-			                                                    className="mb-6 w-full bg-transparent border-none p-0 text-4xl font-semibold tracking-tight text-stone-900 placeholder:text-stone-300 focus:outline-none focus:ring-0"
+			                                                    className="mb-6 block w-full bg-transparent border-none p-0 text-3xl md:text-4xl font-semibold tracking-tight leading-tight text-stone-900 placeholder:text-stone-300 focus:outline-none focus:ring-0"
 			                                                    value={selectedNote.title || ''}
-			                                                    onChange={(event) => saveSelectedNote({ title: event.target.value })}
+			                                                    onChange={(title) => saveSelectedNote({ title })}
 			                                                    placeholder="Untitled note"
+			                                                    aria-label="Note title"
 			                                                />
 			                                                <MarkdownEditor
 			                                                    key={selectedNote.id}
@@ -10060,19 +10798,53 @@ export default function DashboardApp() {
                                             title={buildHeaderTitleWithSpacePath({
                                                 type: 'recording',
                                                 id: selectedRecording.id,
-                                                title: (selectedRecording.title || '').trim() || 'Untitled recording',
+                                                title: (selectedRecording.title || '').trim() || 'Untitled meeting',
                                                 folderId: selectedRecording.folderId,
                                                 onRenameClick: openRecordingTitleRenamePopup,
-                                                renameTooltip: 'Rename recording',
+                                                renameTooltip: 'Rename meeting',
                                             })}
                                             onRenameClick={openRecordingTitleRenamePopup}
-                                            renameTooltip="Rename recording"
+                                            renameTooltip="Rename meeting"
                                             isAuthenticated={notesData.isAuthenticated === true}
                                             isCloudSynced={selectedRecording.isCloudSynced !== false}
+                                            cloudState={selectedRecording.cloudState}
+                                            syncStatus={selectedRecording.syncStatus}
                                             onCloudSyncToggle={() => void toggleSelectedRecordingCloudSync()}
                                             cloudSyncTooltip={!notesData.isAuthenticated ? 'Sign in to enable cloud sync' : selectedRecording.isCloudSynced !== false ? 'Pause future sync; any remote copy will remain' : 'Enable cloud sync for this recording'}
                                             rightActions={
                                                 <>
+                                                    {/* Only once this meeting has a conversation; the first question is asked from the bottom bar. */}
+                                                    {selectedMeetingChats.length > 0 || isMeetingChatOpen ? (
+                                                        <HoverTooltip label={isMeetingChatOpen ? 'Minimize meeting chat' : 'Meeting chat'}>
+                                                            <button
+                                                                type="button"
+                                                                className={`relative inline-flex h-8 items-center gap-1 rounded-lg px-2 transition-colors es-general-item-hover disabled:opacity-40 disabled:cursor-default ${isMeetingChatOpen ? 'es-general-selected-item' : 'text-[var(--general-secondary-text)]'}`}
+                                                                onClick={() => {
+                                                                    setIsMeetingChatOpen((previous) => !previous);
+                                                                }}
+                                                                aria-label={isMeetingChatOpen ? 'Minimize meeting chat' : 'Meeting chat'}
+                                                                data-meeting-chat-toggle
+                                                                aria-pressed={isMeetingChatOpen}
+                                                            >
+                                                                <MessageCircle size={15} strokeWidth={1.75} />
+                                                                {selectedMeetingChats.length > 0 ? (
+                                                                    <span className="text-[11px] font-medium">{selectedMeetingChats.length}</span>
+                                                                ) : null}
+                                                            </button>
+                                                        </HoverTooltip>
+                                                    ) : null}
+                                                    <RecordingPrivacyReceipt
+                                                        recording={selectedRecording}
+                                                        isDeletingRemote={deletingRemoteCopyKey === `recordings:${selectedRecording.id}`}
+                                                        onDeleteRemoteCopy={() => {
+                                                            void deleteRemoteCopyForEntity(
+                                                                'recordings',
+                                                                selectedRecording,
+                                                                (selectedRecording.title || 'Untitled meeting').trim() || 'Untitled meeting',
+                                                                () => refreshRecordings(selectedRecording.id),
+                                                            );
+                                                        }}
+                                                    />
                                                     <div className="inline-flex h-8 items-stretch gap-0.5 rounded-lg border es-global-outline p-0.5">
                                                         <HoverTooltip label="See transcript" disabled={recordingDetailTab === 'transcript'} className="flex items-stretch">
                                                             <button
@@ -10080,7 +10852,7 @@ export default function DashboardApp() {
                                                                 onClick={() => setRecordingDetailTab('transcript')}
                                                             >
                                                                 <AlignLeft size={12} className={recordingDetailTab === 'transcript' ? '' : 'opacity-70'} />
-                                                                {recordingDetailTab === 'transcript' && <span>Transcript</span>}
+                                                                {recordingDetailTab === 'transcript' && <span className="es-header-collapsible-label">Transcript</span>}
                                                             </button>
                                                         </HoverTooltip>
                                                         <HoverTooltip label="See summary" disabled={recordingDetailTab === 'summary'} className="flex items-stretch">
@@ -10089,20 +10861,19 @@ export default function DashboardApp() {
                                                                 onClick={() => setRecordingDetailTab('summary')}
                                                             >
                                                                 <Sparkles size={12} className={recordingDetailTab === 'summary' ? 'text-amber-500' : ''} />
-                                                                {recordingDetailTab === 'summary' && <span>Summary</span>}
+                                                                {recordingDetailTab === 'summary' && <span className="es-header-collapsible-label">Summary</span>}
                                                             </button>
                                                         </HoverTooltip>
                                                     </div>
-                                                    {recordingDetailTab === 'transcript' && recordingDraftDirty ? (
-                                                        <button
-                                                            className="bg-stone-800 hover:bg-stone-900 text-white font-medium text-xs px-3 h-8 rounded-lg disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 shadow-sm min-w-0"
-                                                            onClick={saveRecordingTranscriptDraft}
-                                                            disabled={isSavingRecordingDraft || isDeletingRecording || !!summarizingRecordingId}
-                                                        >
-                                                            <Save size={14} />
-                                                            {isSavingRecordingDraft ? 'Saving...' : 'Save Changes'}
-                                                        </button>
-                                                    ) : null}
+                                                    {/* Copies what the open tab shows: the transcript ("Name: text" turns) or the summary. */}
+                                                    <CopyTextButton
+                                                        label={recordingDetailTab === 'summary' ? 'Copy summary' : 'Copy transcript'}
+                                                        getText={() => (recordingDetailTab === 'summary'
+                                                            ? String(selectedRecording.summary || '')
+                                                            : resolveMeetingTranscriptForCopy(selectedRecording, liveTranscript))}
+                                                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[var(--general-secondary-text)] transition-colors es-general-item-hover disabled:opacity-40 disabled:cursor-default"
+                                                        iconSize={14}
+                                                    />
                                                 </>
                                             }
                                             menuRef={selectedRecordingMenuRef}
@@ -10110,15 +10881,15 @@ export default function DashboardApp() {
                                             onMenuToggle={() => {
                                                 setIsSelectedRecordingMenuOpen((previous) => !previous);
                                             }}
-                                            menuTooltip="Recording actions"
+                                            menuTooltip="Meeting actions"
                                             menuContent={
                                                 <div
-                                                    className="absolute right-0 top-[calc(100%+6px)] z-[95] w-60 rounded-lg border es-global-outline es-general-background shadow-xl p-1.5"
+                                                    className="absolute right-0 top-[calc(100%+6px)] z-[95] w-64 es-menu" data-fit-viewport="true"
                                                     onClick={(event) => event.stopPropagation()}
                                                 >
                                                     {pinnedSidebarItems.some((entry) => entry.type === 'recording' && entry.id === selectedRecording.id) ? (
                                                         <button
-                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                            className="es-menu-item"
                                                             onClick={(event) => {
                                                                 event.stopPropagation();
                                                                 unpinSidebarEntity({ type: 'recording', id: selectedRecording.id });
@@ -10130,7 +10901,7 @@ export default function DashboardApp() {
                                                         </button>
                                                     ) : (
                                                         <button
-                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                            className="es-menu-item"
                                                             onClick={(event) => {
                                                                 event.stopPropagation();
                                                                 pinSidebarEntity({ type: 'recording', id: selectedRecording.id });
@@ -10142,7 +10913,7 @@ export default function DashboardApp() {
                                                         </button>
                                                     )}
                                                     <button
-                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                        className="es-menu-item"
                                                         onClick={(event) => {
                                                             event.stopPropagation();
                                                             setIsSelectedRecordingMenuOpen(false);
@@ -10153,7 +10924,7 @@ export default function DashboardApp() {
                                                         {selectedRecording.folderId ? 'Move to space' : 'Add to space'}
                                                     </button>
                                                     <button
-                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                        className="es-menu-item"
                                                         onClick={() => {
                                                             setIsSelectedRecordingMenuOpen(false);
                                                             openRecordingTitleRenamePopup();
@@ -10163,20 +10934,25 @@ export default function DashboardApp() {
                                                         Rename
                                                     </button>
 
+                                                    <div className="es-menu-separator" role="separator" />
+
                                                     {linkedNoteForSelectedRecording ? (
                                                         <button
-                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5"
+                                                            className="es-menu-item"
                                                             onClick={() => {
                                                                 setIsSelectedRecordingMenuOpen(false);
                                                                 selectLibraryItem({ type: 'note', id: linkedNoteForSelectedRecording.id });
                                                             }}
                                                         >
-                                                            <Link2 size={12} />
-                                                            Open note
+                                                            <FileText size={12} />
+                                                            <span className="min-w-0 truncate">
+                                                                Open note
+                                                                <span className="es-general-secondary-text"> · {(linkedNoteForSelectedRecording.title || '').trim() || 'Untitled note'}</span>
+                                                            </span>
                                                         </button>
                                                     ) : (
                                                         <button
-                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5 disabled:opacity-60"
+                                                            className="es-menu-item"
                                                             onClick={() => {
                                                                 setIsSelectedRecordingMenuOpen(false);
                                                                 void createLinkedNoteForSelectedRecording();
@@ -10184,36 +10960,13 @@ export default function DashboardApp() {
                                                             disabled={isRecordingActionBusy}
                                                         >
                                                             <FileText size={12} />
-                                                            Create note
+                                                            Save as note
                                                         </button>
                                                     )}
 
-                                                    <div className="px-2 py-1">
-                                                        <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-stone-500">Link note</div>
-                                                        <select
-                                                            className="h-8 w-full rounded-md border es-global-outline bg-transparent px-2 text-xs es-general-text shadow-sm outline-none transition-colors disabled:opacity-60"
-                                                            value={selectedRecording.linkedNoteId || ''}
-                                                            onChange={(event) => {
-                                                                const noteId = event.target.value;
-                                                                if (noteId && noteId !== selectedRecording.linkedNoteId) {
-                                                                    void linkSelectedRecordingToNote(noteId);
-                                                                    setIsSelectedRecordingMenuOpen(false);
-                                                                }
-                                                            }}
-                                                            disabled={!notesData.notes.length || isRecordingActionBusy}
-                                                        >
-                                                            <option value="">Select note...</option>
-                                                            {notesData.notes.map((note) => (
-                                                                <option key={`recording-note-link-option-${note.id}`} value={note.id}>
-                                                                    {note.title || 'Untitled note'}
-                                                                </option>
-                                                            ))}
-                                                        </select>
-                                                    </div>
-
                                                     {linkedNoteForSelectedRecording ? (
                                                         <button
-                                                            className="w-full rounded-md px-2 py-1.5 text-left text-xs es-general-item-hover es-general-text inline-flex items-center gap-1.5 disabled:opacity-60"
+                                                            className="es-menu-item"
                                                             onClick={() => {
                                                                 setIsSelectedRecordingMenuOpen(false);
                                                                 void unlinkSelectedRecordingNote();
@@ -10221,12 +10974,28 @@ export default function DashboardApp() {
                                                             disabled={isRecordingActionBusy}
                                                         >
                                                             <Unlink size={12} />
-                                                            Unlink note
+                                                            Remove link to note
+                                                        </button>
+                                                    ) : null}
+
+                                                    <div className="es-menu-separator" role="separator" />
+
+                                                    {selectedRecording.cloudState !== 'deletion-pending'
+                                                        && (selectedRecording.cloudRemoteId || selectedRecording.cloudState === 'synced' || selectedRecording.cloudState === 'paused') ? (
+                                                        <button
+                                                            className="es-menu-item es-menu-item-danger"
+                                                            onClick={() => {
+                                                                setIsSelectedRecordingMenuOpen(false);
+                                                                void deleteRemoteCopyForEntity('recordings', selectedRecording, (selectedRecording.title || 'Untitled meeting').trim() || 'Untitled meeting', () => refreshRecordings(selectedRecording.id));
+                                                            }}
+                                                        >
+                                                            <Cloud size={12} />
+                                                            Delete cloud copy
                                                         </button>
                                                     ) : null}
 
                                                     <button
-                                                        className="w-full rounded-md px-2 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 inline-flex items-center gap-1.5 disabled:opacity-60"
+                                                        className="es-menu-item es-menu-item-danger"
                                                         onClick={() => {
                                                             setIsSelectedRecordingMenuOpen(false);
                                                             openDeleteRecordingModal();
@@ -10237,9 +11006,10 @@ export default function DashboardApp() {
                                                         Delete
                                                     </button>
 
-                                                    <div className="mt-1 border-t es-global-separator px-2 pt-1.5 pb-0.5 text-[11px] text-stone-500 space-y-0.5">
-                                                        <div>Recorded on {formatTimestampLabel(selectedRecording.createdAt)}</div>
-                                                        <div>Length: {formatDurationMs(selectedRecording.stats?.durationMs)}</div>
+                                                    <div className="es-menu-separator" role="separator" />
+                                                    <div className="es-menu-footer">
+                                                        <div>Recorded {formatTimestampLabel(selectedRecording.createdAt)}</div>
+                                                        <div>{formatDurationMs(selectedRecording.stats?.durationMs)} long</div>
                                                     </div>
                                                 </div>
                                             }
@@ -10255,7 +11025,7 @@ export default function DashboardApp() {
                                                     onClick={(event) => event.stopPropagation()}
                                                 >
                                                     <div className="flex items-center justify-between mb-3">
-                                                        <h3 className="text-sm font-semibold es-general-text">Rename recording</h3>
+                                                        <h3 className="text-sm font-semibold es-general-text">Rename meeting</h3>
                                                         <HoverTooltip label="Close">
                                                             <button
                                                                 className="p-1 rounded-md text-stone-400 hover:text-stone-600 es-general-item-hover transition-colors"
@@ -10279,7 +11049,7 @@ export default function DashboardApp() {
                                                                 closeRecordingTitleRenamePopup();
                                                             }
                                                         }}
-                                                        placeholder="Untitled recording"
+                                                        placeholder="Untitled meeting"
                                                     />
                                                     <div className="mt-4 flex justify-end gap-2">
                                                         <button
@@ -10324,7 +11094,7 @@ export default function DashboardApp() {
                                                     onClick={(event) => event.stopPropagation()}
                                                 >
                                                     <div className="flex items-center justify-between mb-3">
-                                                        <h3 className="text-sm font-semibold es-general-text">Delete recording?</h3>
+                                                        <h3 className="text-sm font-semibold es-general-text">Delete meeting?</h3>
                                                         <HoverTooltip label="Close" disabled={isDeletingRecording}>
                                                             <button
                                                                 className="p-1 rounded-md text-stone-400 hover:text-stone-600 es-general-item-hover transition-colors"
@@ -10336,7 +11106,10 @@ export default function DashboardApp() {
                                                         </HoverTooltip>
                                                     </div>
                                                     <p className="text-xs text-stone-600">
-                                                        This will permanently delete "{recordingDeleteTarget.title}". This action cannot be undone.
+                                                        This will permanently delete "{recordingDeleteTarget.title}"{(() => {
+                                                            const chatCount = chatsData.chats.filter((chat) => chat.contextOptionIds?.includes(`ctx:recording:${recordingDeleteTarget.id}`)).length;
+                                                            return chatCount ? ` and its ${chatCount === 1 ? 'chat' : `${chatCount} chats`}` : '';
+                                                        })()}. This action cannot be undone.
                                                     </p>
                                                     <div className="mt-4 flex justify-end gap-2">
                                                         <button
@@ -10382,7 +11155,7 @@ export default function DashboardApp() {
                                                         </HoverTooltip>
                                                     </div>
                                                     <p className="text-xs text-stone-600 leading-normal">
-                                                        Sync "{recordingToSyncToCloud.title || 'Untitled recording'}" to the cloud and make it available on your signed-in devices. Pausing sync later will stop future uploads but will not delete an existing remote copy.
+                                                        Sync "{recordingToSyncToCloud.title || 'Untitled meeting'}" to the cloud and make it available on your signed-in devices. Pausing sync later will stop future uploads but will not delete an existing remote copy.
                                                     </p>
                                                     <div className="mt-4 flex justify-end gap-2">
                                                         <button
@@ -10402,44 +11175,161 @@ export default function DashboardApp() {
                                             </div>
                                         ) : null}
 
-                                        <div className="flex-1 min-h-0 flex flex-col overflow-auto px-8 py-4">
-                                            <div className="mx-auto max-w-4xl w-full rounded-[28px] es-library-content-surface px-10 py-3 pb-6">
-                                                <input
-                                                    className="mb-4 w-full bg-transparent border-none p-0 text-4xl font-semibold tracking-tight text-stone-900 placeholder:text-stone-300 focus:outline-none focus:ring-0 leading-none"
-                                                    value={selectedRecording.title || ''}
-                                                    onChange={(event) => void updateRecordingTitle(event.target.value)}
-                                                    placeholder="Untitled recording"
+                                        <MeetingChatArea
+                                            isOpen={isMeetingChatOpen}
+                                            bar={(
+                                                <MeetingAskBar
+                                                    leading={recordModeStatus === 'capturing' && recordingMeetingId === selectedRecording.id ? (
+                                                        <MeetingRecordButton mode="stop" onClick={() => stopRecordModeCapture()} />
+                                                    ) : recordModeStatus !== 'capturing' && recordModeStatus !== 'processing' && recordModeStatus !== 'selecting' ? (
+                                                        <MeetingRecordButton
+                                                            mode="resume"
+                                                            onClick={() => { void startRecordModeCapture({ resumeRecordingId: selectedRecording.id }); }}
+                                                        />
+                                                    ) : null}
+                                                    meetingTitle={(selectedRecording.title || '').trim() || 'this meeting'}
+                                                    disabled={meetingChatIsLoading}
+                                                    onSend={(prompt) => sendMeetingChatMessage(prompt)}
+                                                    // No "action items" chips while the meeting is still going.
+                                                    suggestions={selectedRecording.liveStatus !== 'live'}
+                                                    modelOptions={globalAskModelOptions}
+                                                    selectedModelOptionId={selectedGlobalAskModelOption?.id || ''}
+                                                    onModelOptionChange={setGlobalAskModelOptionId}
+                                                    // Summarize from either tab once the meeting has ended (it opens the Summary tab).
+                                                    accessory={selectedRecording.liveStatus !== 'live' ? (
+                                                        <MeetingFloatingBadge
+                                                            icon={<Sparkles size={13} className="text-amber-500" />}
+                                                            label={summarizingRecordingId === selectedRecording.id
+                                                                ? 'Summarizing…'
+                                                                : selectedRecording.summary ? 'Regenerate summary' : 'Summarize'}
+                                                            busy={summarizingRecordingId === selectedRecording.id}
+                                                            onClick={generateRecordingSummary}
+                                                            disabled={!hasTranscriptForSummary || isDeletingRecording || !!summarizingRecordingId}
+                                                        />
+                                                    ) : null}
                                                 />
-                                                {recordingDetailTab === 'transcript' ? (
-                                                    <textarea
-                                                        ref={recordingTranscriptTextareaRef}
-                                                        className="w-full min-h-[120px] bg-transparent px-0 text-sm leading-relaxed resize-none overflow-hidden focus:outline-none focus:ring-0 focus:border-transparent es-writing-text"
-                                                        value={recordingTranscriptDraft}
-                                                        onChange={(event) => {
-                                                            const nextValue = event.target.value;
-                                                            setRecordingTranscriptDraft(nextValue);
-                                                            setRecordingDraftDirty(nextValue !== (selectedRecording.transcript || ''));
-
-                                                            event.target.style.height = 'auto';
-                                                            event.target.style.height = `${event.target.scrollHeight}px`;
+                                            )}
+                                            sheet={{
+                                                conversations: selectedMeetingChats.map((chat) => ({
+                                                    id: chat.id,
+                                                    title: chat.title,
+                                                    updatedAt: chat.updatedAt,
+                                                    messageCount: chat.messages?.length || 0,
+                                                })),
+                                                selectedConversationId: selectedMeetingChatId,
+                                                onSelectConversation: (chatId) => {
+                                                    setMeetingChatSelectionByRecordingId((previous) => ({ ...previous, [selectedRecording.id]: chatId }));
+                                                },
+                                                onNewConversation: () => {
+                                                    setMeetingChatSelectionByRecordingId((previous) => ({ ...previous, [selectedRecording.id]: '' }));
+                                                    setMeetingChatDraft('');
+                                                },
+                                                onOpenInThreads: selectedMeetingChat ? () => {
+                                                    setIsMeetingChatOpen(false);
+                                                    selectLibraryItem({ type: 'chat', id: selectedMeetingChat.id });
+                                                } : undefined,
+                                                onMinimize: () => setIsMeetingChatOpen(false),
+                                            }}
+                                            sheetBody={(
+                                                <GlobalAskTab
+                                                    key={`meeting-ask-${selectedRecording.id}-${selectedMeetingChatId || 'new'}`}
+                                                    variant="panel"
+                                                    hideContextSelector
+                                                    hideSources
+                                                    placeholder={meetingAskPlaceholder((selectedRecording.title || '').trim() || 'this meeting')}
+                                                    authState={authState}
+                                                    conversationKey={`meeting:${selectedRecording.id}:${selectedMeetingChatId || 'new'}`}
+                                                    messages={meetingChatMessages}
+                                                    draft={meetingChatDraft}
+                                                    isLoading={meetingChatIsLoading}
+                                                    progressSteps={activeMeetingRuntime?.progressSteps || []}
+                                                    modelOptions={globalAskModelOptions}
+                                                    selectedModelOptionId={globalAskModelOptionId}
+                                                    onModelOptionChange={setGlobalAskModelOptionId}
+                                                    contextOptions={globalAskContextOptions}
+                                                    selectedContextOptionIds={selectedMeetingChat?.contextOptionIds?.length ? selectedMeetingChat.contextOptionIds : [selectedMeetingContextId]}
+                                                    onContextOptionChange={() => {}}
+                                                    onDraftChange={setMeetingChatDraft}
+                                                    onCancel={() => {
+                                                        if (activeMeetingRuntime?.requestId && activeMeetingRuntime.isLoading) {
+                                                            void ipcRenderer.invoke('chat:v2:cancel', { requestId: activeMeetingRuntime.requestId });
+                                                        }
+                                                    }}
+                                                    onSelectLibraryItem={(kind, id) => selectLibraryItem({ type: kind, id })}
+                                                    resolveCitationTitle={resolveCitationTitle}
+                                                    onCreateNote={(text) => createNoteFromAskResponse(text, [selectedRecording.id])}
+                                                    onSend={(payload?: GlobalAskSendPayload) => sendMeetingChatMessage(String(payload?.prompt ?? meetingChatDraft), payload)}
+                                                    panelEmptyState={<MeetingChatEmptyState onPick={(prompt) => sendMeetingChatMessage(prompt)} />}
+                                                />
+                                            )}
+                                        >
+                                        <div className="flex-1 min-h-0 flex flex-col overflow-auto px-3 md:px-8 pt-4 pb-[var(--meeting-chat-offset)]" data-live-scroll>
+                                            <div className="mx-auto max-w-4xl w-full rounded-[28px] es-library-content-surface px-4 md:px-10 py-3 pb-6">
+                                                <TitleTextarea
+                                                    className="mb-4 block w-full bg-transparent border-none p-0 text-3xl md:text-4xl font-semibold tracking-tight leading-tight text-stone-900 placeholder:text-stone-300 focus:outline-none focus:ring-0"
+                                                    value={selectedRecording.title || ''}
+                                                    onChange={(title) => void updateRecordingTitle(title)}
+                                                    placeholder="Untitled meeting"
+                                                    aria-label="Meeting title"
+                                                />
+                                                {recordingDetailTab === 'transcript' && selectedRecording.liveStatus === 'live' ? (
+                                                    <LiveTranscriptView
+                                                        update={liveTranscript && liveTranscript.recordingId === selectedRecording.id ? liveTranscript : null}
+                                                        onRenameSpeaker={(from, to) => {
+                                                            ipcRenderer.send('live-meeting:rename-speaker', { recordingId: selectedRecording.id, from, to });
                                                         }}
-                                                        placeholder="Transcript will appear here after recording."
-                                                        spellCheck={false}
                                                     />
+                                                ) : recordingDetailTab === 'transcript' ? (
+                                                    <>
+                                                    {selectedRecording.liveStatus === 'interrupted' ? (
+                                                        <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+                                                            <p className="text-xs" style={{ color: 'var(--es-muted)' }}>
+                                                                {retryAudio.recordingId === selectedRecording.id && retryAudio.available
+                                                                    ? 'This meeting could not be transcribed. Its recording was kept, so you can try again.'
+                                                                    : 'This meeting was cut off before it finished. The transcript has what was captured live.'}
+                                                            </p>
+                                                            {retryAudio.recordingId === selectedRecording.id && retryAudio.available ? (
+                                                                <button
+                                                                    type="button"
+                                                                    className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                                                                    style={{ backgroundColor: 'color-mix(in srgb, var(--es-text) 6%, transparent)', color: 'var(--es-text)' }}
+                                                                    disabled={retryAudio.busy}
+                                                                    onClick={() => { void retryRecordingTranscription(selectedRecording.id); }}
+                                                                >
+                                                                    {retryAudio.busy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                                                                    {retryAudio.busy ? 'Transcribing...' : 'Retry transcription'}
+                                                                </button>
+                                                            ) : null}
+                                                            {retryAudio.recordingId === selectedRecording.id && retryAudio.error ? (
+                                                                <p role="alert" className="w-full text-xs" style={{ color: 'var(--es-danger, #dc2626)' }}>
+                                                                    {retryAudio.error}
+                                                                </p>
+                                                            ) : null}
+                                                        </div>
+                                                    ) : null}
+                                                    {/* Read-only: speaker names can be renamed, the words can't be edited. */}
+                                                    {savedTranscriptParagraphs.length ? (
+                                                        <SpeakerParagraphs
+                                                            paragraphs={savedTranscriptParagraphs}
+                                                            onRename={savedSpeakerParagraphs ? (from, to) => { void renameRecordingSpeaker(from, to); } : undefined}
+                                                        />
+                                                    ) : (
+                                                        <p className="text-sm" style={{ color: 'var(--es-muted)' }}>Transcript will appear here after recording.</p>
+                                                    )}
+                                                    </>
                                                 ) : (
                                                     <div className="flex flex-col">
-                                                        <div className="mb-4 flex justify-start">
-                                                            <button
-                                                                className="es-general-item-hover border es-global-outline bg-transparent font-medium text-xs px-3 py-2 rounded-lg disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 shadow-sm es-general-text"
-                                                                onClick={generateRecordingSummary}
-                                                                disabled={!hasTranscriptForSummary || isSavingRecordingDraft || isDeletingRecording || !!summarizingRecordingId}
-                                                            >
-                                                                <Sparkles size={14} />
-                                                                {summarizingRecordingId === selectedRecording.id ? 'Summarizing...' : 'Summarize'}
-                                                            </button>
-                                                        </div>
                                                         <div className="flex-1 px-0 pt-0 pb-2 text-sm leading-relaxed overflow-auto">
-                                                            {summarizingRecordingId === selectedRecording.id ? (
+                                                            {selectedRecording.liveStatus === 'live' ? (
+                                                                <div
+                                                                    className="flex items-center gap-2.5 rounded-xl px-4 py-3.5 text-[11px] font-medium uppercase tracking-wider"
+                                                                    style={{ backgroundColor: 'color-mix(in srgb, var(--es-text) 4%, transparent)', color: 'var(--es-muted)' }}
+                                                                    role="status"
+                                                                >
+                                                                    <Lightbulb size={14} aria-hidden="true" />
+                                                                    Summary will be available when the meeting ends
+                                                                </div>
+                                                            ) : summarizingRecordingId === selectedRecording.id ? (
                                                                 <RecordingSummaryAnimation streamingSummaryText={streamingSummaryText} />
                                                             ) : selectedRecording.summary ? (
                                                                 <div className="es-md-prose es-writing-text max-w-none [&>*:first-child]:mt-0 [&>*:first-child]:pt-0">
@@ -10449,7 +11339,7 @@ export default function DashboardApp() {
                                                                 </div>
                                                             ) : (
                                                                 <div className="min-h-[120px] flex items-center justify-center text-stone-400 italic">
-                                                                    No summary yet. Click summarize above to generate one.
+                                                                    No summary yet. Use Summarize below to generate one.
                                                                 </div>
                                                             )}
                                                             {recordingReviewNotices
@@ -10473,12 +11363,13 @@ export default function DashboardApp() {
                                                 )}
                                             </div>
                                         </div>
+                                        </MeetingChatArea>
                                     </>
 	                                ) : (
 	                                    <div className="h-full flex flex-col items-center justify-center text-stone-400 text-center px-8">
 	                                        <BookOpen size={64} className="text-stone-300 mb-6" />
 	                                        <h3 className="font-medium text-stone-500 mb-1">Nothing is selected</h3>
-	                                        <p className="text-sm">Select a note or recording from the sidebar, or create something new.</p>
+	                                        <p className="text-sm">Select a note or meeting from the sidebar, or create something new.</p>
 	                                        <button
 	                                            className="mt-5 px-3 py-2 rounded-lg border es-global-outline bg-transparent es-general-item-hover es-general-text text-xs font-semibold shadow-sm inline-flex items-center gap-1.5"
 	                                            onClick={() => createNewLibraryNote()}
@@ -10737,6 +11628,8 @@ export default function DashboardApp() {
                                             settings={settings}
                                             authState={authState}
                                             updateSettings={updateSettings}
+                                            shortcutsRuntime={shortcutsRuntime}
+                                            onOpenAiEngine={() => setActiveSettingsTab('ai')}
                                         />
                                     ) : activeSettingsTab === 'quickNotes' ? (
                                         <SettingsQuickNotesPage
@@ -10747,21 +11640,21 @@ export default function DashboardApp() {
                                         <SettingsRecordingsPage
                                             settings={settings}
                                             authState={authState}
-                                            proModelOptions={effectiveProModelOptions}
-                                            byokProviderCatalog={byokProviderCatalog}
                                             updateSettings={updateSettings}
+                                            shortcutsRuntime={shortcutsRuntime}
+                                            onOpenAiEngine={() => setActiveSettingsTab('ai')}
                                         />
-                                    ) : activeSettingsTab === 'chats' ? (
-                                        <SettingsChatsPage
+                                    ) : activeSettingsTab === 'dictionary' ? (
+                                        <SettingsDictionaryPage
                                             settings={settings}
-                                            authState={authState}
-                                            proModelOptions={effectiveProModelOptions}
-                                            byokProviderCatalog={byokProviderCatalog}
                                             updateSettings={updateSettings}
                                         />
+                                    ) : activeSettingsTab === 'history' ? (
+                                        <DictationHistoryPanel />
                                     ) : activeSettingsTab === 'general' ? (
                                         <SettingsGeneralPage
                                             settings={settings}
+                                            authState={authState}
                                             updateSettings={updateSettings}
                                             onReplayProductTour={replayProductTour}
                                         />
@@ -10772,12 +11665,9 @@ export default function DashboardApp() {
                                             modeLabel={modeLabel}
                                             updateSettings={updateSettings}
                                             logout={logout}
-                                        />
-                                    ) : activeSettingsTab === 'storageSync' ? (
-                                        <SettingsStorageSyncPage
-                                            settings={settings}
-                                            authState={authState}
-                                            updateSettings={updateSettings}
+                                            onOpenAIEngine={() => setActiveSettingsTab('ai')}
+                                            openPlanTable={openPlanTableRequested}
+                                            onPlanTableOpened={handlePlanTableOpened}
                                         />
                                     ) : activeSettingsTab === 'shortcuts' ? (
                                         <SettingsShortcutsPage
@@ -10787,10 +11677,9 @@ export default function DashboardApp() {
                                             updateSettings={updateSettings}
                                             refreshRuntime={refreshShortcutsRuntime}
                                         />
-                                    ) : (
-                                        <SettingsAIEnginePage
+                                    ) : activeSettingsTab === 'apiKeys' ? (
+                                        <SettingsApiKeysPage
                                             settings={settings}
-                                            authState={authState}
                                             proModelOptions={effectiveProModelOptions}
                                             byokProviderCatalog={byokProviderCatalog}
                                             keyDrafts={keyDrafts}
@@ -10800,11 +11689,16 @@ export default function DashboardApp() {
                                             clearSavedApiKeys={clearSavedApiKeys}
                                             saveCustomProvider={saveCustomProvider}
                                             removeCustomProvider={removeCustomProvider}
-                                            addCustomProviderModel={addCustomProviderModel}
                                             apiKeySaveMessage={apiKeySaveMessage}
+                                        />
+                                    ) : (
+                                        <SettingsAIEnginePage
+                                            settings={settings}
+                                            authState={authState}
+                                            proModelOptions={effectiveProModelOptions}
+                                            byokProviderCatalog={byokProviderCatalog}
                                             updateSettings={updateSettings}
-                                            sttPlan={sttPlan}
-                                            llmPlan={llmPlan}
+                                            onOpenSettingsTab={(tab) => setActiveSettingsTab(tab)}
                                         />
                                     )}
                                 </div>
@@ -10815,6 +11709,14 @@ export default function DashboardApp() {
             ) : null}
             {renderRecordingNoticeStack()}
             {renderSyncToastStack()}
+            <RecordingConsentModal
+                isOpen={isRecordingConsentModalOpen}
+                captureMode={settings.recordingCaptureMode}
+                meetingTranscriptionMode={settings.processingModes.meetingTranscription}
+                strictPrivacyMode={settings.syncSettings?.strictPrivacyMode === true}
+                onCancel={cancelRecordingConsent}
+                onAccept={() => void acceptRecordingConsent()}
+            />
             <ProductTour
                 isOpen={isProductTourOpen}
                 steps={productTourSteps}

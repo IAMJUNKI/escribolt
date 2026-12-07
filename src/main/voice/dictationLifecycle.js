@@ -166,6 +166,7 @@ function startVoiceAction(actionMode = 'transcription', options = {}, {
   setPendingVoiceActionStartTimer = () => {},
   setTimeoutFn = setTimeout,
   startVoiceActionPipelineFromContext: startPipelineFromContext = startVoiceActionPipelineFromContext,
+  onVoiceActionStarted = () => {},
 } = {}) {
   if (isRecordModeBusy()) {
     showRecordModeConflictBanner(actionMode);
@@ -233,6 +234,11 @@ function startVoiceAction(actionMode = 'transcription', options = {}, {
     speculativeStartPromise: null,
   };
   setActiveVoiceActionContext(context);
+  try {
+    onVoiceActionStarted(context);
+  } catch (error) {
+    console.warn('[dictation] onVoiceActionStarted failed:', error.message);
+  }
   if (!speculativeSession && sttSessionPlan.route.prefersBatch === false) {
     context.speculativeStartPromise = captureArmPromise.then(() => {
       if (sessionId !== getActiveSessionId()
@@ -423,6 +429,7 @@ function createDictationLifecycleController({
   disarmDictationCapture = () => {},
   hideMainWidgetWindowIfUnused = () => {},
   postToBackendVoid = () => {},
+  onVoiceActionStarted = () => {},
   logger = console,
 } = {}) {
   let fnHoldTimer = null;
@@ -524,6 +531,7 @@ function createDictationLifecycleController({
         pendingVoiceActionStartTimer = timer;
       },
       startVoiceActionPipelineFromContext: controllerStartVoiceActionPipelineFromContext,
+      onVoiceActionStarted,
     });
   }
 

@@ -278,7 +278,7 @@ async function discoverByokModels({ payload = {}, byokController } = {}) {
     }
     return {
       status: 'success',
-      ...(await byokController.discoverModels(provider)),
+      ...(await byokController.discoverModels(provider, { refresh: payload.refresh === true })),
     };
   } catch (error) {
     return {

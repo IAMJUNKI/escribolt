@@ -706,27 +706,14 @@
 
 | Function | Location | Use |
 | --- | --- | --- |
-| isMeetingPromptAutomationDeniedMessage | src/main/meeting/meetingPrompt.js | Detects macOS automation denial messages. |
-| normalizeBrowserPermissionAppName | src/main/meeting/meetingPrompt.js | Normalizes browser names for permission messages. |
-| isMeetingPromptBrowserApp | src/main/meeting/meetingPrompt.js | Checks whether an app supports meeting tab inspection. |
 | buildMeetingPromptPayload | src/main/meeting/meetingPrompt.js | Builds renderer payloads for meeting prompts. |
-| warnMeetingPromptBrowserPermission | src/main/meeting/meetingPrompt.js | Logs browser permission warnings once per browser state. |
-| meetingPromptDebug | src/main/meeting/meetingPrompt.js | Logs meeting prompt debug messages when enabled. |
-| logMeetingPromptPollDebug | src/main/meeting/meetingPrompt.js | Logs deduplicated meeting prompt poll snapshots. |
-| handleMeetingPromptDetectionError | src/main/meeting/meetingPrompt.js | Handles meeting prompt permission and poll errors. |
-| runBrowserTabSnapshot | src/main/meeting/meetingPrompt.js | Reads the active browser tab title and URL. |
-| getWindowTitleForApp | src/main/meeting/meetingPrompt.js | Reads the foreground window title for an app. |
-| runMeetingPromptAppleScript | src/main/meeting/meetingPrompt.js | Reads foreground app and meeting tab details. |
-| requestMeetingPromptPermissions | src/main/meeting/meetingPrompt.js | Checks macOS permissions required for meeting prompts. |
-| openMeetingPromptPermissionSettings | src/main/meeting/meetingPrompt.js | Opens macOS settings for meeting prompt permissions. |
-| scheduleMeetingPromptPoll | src/main/meeting/meetingPrompt.js | Schedules the next meeting prompt detection poll. |
-| pollMeetingPromptWatcher | src/main/meeting/meetingPrompt.js | Runs a meeting prompt detection poll. |
-| startMeetingPromptWatcher | src/main/meeting/meetingPrompt.js | Starts meeting prompt polling when enabled. |
-| stopMeetingPromptWatcher | src/main/meeting/meetingPrompt.js | Stops meeting prompt polling and optionally hides prompts. |
-| applyMeetingPromptWatcherState | src/main/meeting/meetingPrompt.js | Starts or stops meeting prompt polling from settings state. |
-| dismissMeetingPrompt | src/main/meeting/meetingPrompt.js | Dismisses the active meeting prompt. |
-| startRecordingFromMeetingPrompt | src/main/meeting/meetingPrompt.js | Starts record mode from a meeting prompt. |
-| createMeetingPromptController | src/main/meeting/meetingPrompt.js | Owns meeting prompt watcher state and widget sync. |
+| requestMeetingPromptPermissions | src/main/meeting/meetingPrompt.js | Checks that microphone-based meeting detection can run on this Mac. |
+| createMeetingPromptController | src/main/meeting/meetingPrompt.js | Owns the meeting prompt: watches microphone use by other apps and shows, dismisses or re-arms the prompt. |
+| getMicActivityHelperCandidates | src/main/meeting/micActivityHelper.js | Lists candidate paths for the mic activity helper binary. |
+| resolveMicActivityHelperPath | src/main/meeting/micActivityHelper.js | Finds the mic activity helper binary. |
+| parseMicActivityLine | src/main/meeting/micActivityHelper.js | Parses one JSON line from the mic activity helper. |
+| probeMicActivityHelper | src/main/meeting/micActivityHelper.js | Runs the helper once to check that detection is supported. |
+| createMicActivityWatcher | src/main/meeting/micActivityHelper.js | Keeps the helper running and reports which other apps use the microphone. |
 | handleMeetingPromptDismiss | src/main/ipc/meetingPromptIpc.js | Handles meeting prompt dismiss events. |
 | handleMeetingPromptStartRecording | src/main/ipc/meetingPromptIpc.js | Handles meeting prompt start-recording events. |
 

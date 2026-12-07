@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 
 const {
+  deleteRemoteCopyHandler,
   duplicateToCurrentAccountHandler,
   reviewLegacySyncHandler,
   setCloudPolicyHandler,
@@ -99,4 +100,94 @@ test('legacy sync review rejects unknown actions', () => {
     },
   });
   assert.equal(result.status, 'failed');
+});
+
+function remoteDeletionDependencies({ paused = false, queueFailure = false } = {}) {
+  const deps = dependencies();
+  const mutations = [];
+  let binding = {
+    accountId: 'account-a',
+    entityType: 'notes',
+    localId: 'note-1',
+    remoteId: 'remote-1',
+    policy: paused ? 'paused' : 'enabled',
+    syncState: 'synced',
+    acknowledgedVersion: 2,
+    observedVersion: 2,
+    dirtyRevision: 2,
+  };
+  deps.cloudSyncStore = {
+    getBindingForLocal: () => binding,
+    upsertBinding: (next) => {
+      binding = { ...binding, ...next };
+      return binding;
+    },
+    queueMutation: (mutation) => {
+      if (queueFailure) throw new Error('offline');
+      mutations.push(mutation);
+      return mutation.mutationId;
+    },
+  };
+  deps.notesData.notes[0] = {
+    ...deps.notesData.notes[0],
+    cloudPolicy: paused ? 'paused' : 'enabled',
+    cloudState: paused ? 'paused' : 'synced',
+    isCloudSynced: !paused,
+  };
+  deps.mutations = mutations;
+  return deps;
+}
+
+test('remote-copy deletion keeps local content and queues a delete tombstone', () => {
+  const deps = remoteDeletionDependencies();
+  const result = deleteRemoteCopyHandler({
+    entityType: 'notes',
+    localId: 'note-1',
+    expectedLocalRevision: 2,
+  }, deps);
+  assert.equal(result.status, 'success');
+  assert.equal(result.item.cloudState, 'deletion-pending');
+  assert.equal(deps.notesData.notes[0].id, 'note-1');
+  assert.equal(deps.mutations.length, 1);
+  assert.equal(deps.mutations[0].operation, 'delete');
+  assert.equal(deps.mutations[0].payload.id, 'remote-1');
+});
+
+test('paused items can still explicitly delete their existing remote copy', () => {
+  const deps = remoteDeletionDependencies({ paused: true });
+  const result = deleteRemoteCopyHandler({
+    entityType: 'notes',
+    localId: 'note-1',
+  }, deps);
+  assert.equal(result.status, 'success');
+  assert.equal(result.item.cloudState, 'deletion-pending');
+  assert.equal(deps.mutations[0].operation, 'delete');
+});
+
+test('remote deletion can use the sync binding when denormalized ownership metadata is stale', () => {
+  const deps = remoteDeletionDependencies();
+  deps.notesData.notes[0] = {
+    ...deps.notesData.notes[0],
+    syncAccountId: '',
+    cloudRemoteId: '',
+    isCloudSynced: false,
+  };
+  const result = deleteRemoteCopyHandler({
+    entityType: 'notes',
+    localId: 'note-1',
+  }, deps);
+  assert.equal(result.status, 'success');
+  assert.equal(deps.mutations[0].payload.id, 'remote-1');
+  assert.equal(deps.notesData.notes[0].id, 'note-1');
+});
+
+test('failed remote deletion leaves the local remote-copy warning and retryable state', () => {
+  const deps = remoteDeletionDependencies({ queueFailure: true });
+  const result = deleteRemoteCopyHandler({
+    entityType: 'notes',
+    localId: 'note-1',
+  }, deps);
+  assert.equal(result.status, 'failed');
+  assert.equal(deps.notesData.notes[0].cloudState, 'synced');
+  assert.equal(deps.notesData.notes[0].cloudRemoteId, 'remote-1');
 });

@@ -48,13 +48,14 @@ function resolveEffectiveSttMode(settings = {}, intent = 'transcription') {
     'local'
   );
 
-  if (location === 'local') {
+  // 'local' mode means no cloud provider is chosen, so even a workflow set to Cloud runs on this Mac.
+  if (location === 'local' || settings.mode === 'local') {
     return 'local';
   }
-  // BYOK is explicit: a missing selected-provider key must fail at the BYOK
-  // adapter boundary instead of silently routing the request through PRO.
+  // BYOK never silently routes through PRO. Without the selected provider's key,
+  // the workflow runs on this Mac, as Settings says ("Set to Cloud, but runs on this Mac for now").
   if (settings.mode === 'byok') {
-    return 'byok';
+    return shouldUseByokStt(settings) ? 'byok' : 'local';
   }
   return shouldUseByokStt(settings) ? 'byok' : 'pro';
 }

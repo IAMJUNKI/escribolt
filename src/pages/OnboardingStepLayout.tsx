@@ -1,9 +1,13 @@
 import React, { ReactNode } from 'react';
 import { ArrowLeft } from 'lucide-react';
+import '../components/onboarding/onboarding.css';
 
 export interface OnboardingStepLayoutProps {
     onBack?: () => void;
+    /** Shown between Back and the right action, such as the task list. */
+    progress?: ReactNode;
     title?: ReactNode;
+    subtitle?: ReactNode;
     rightAction?: ReactNode;
     children: ReactNode;
     footer?: ReactNode;
@@ -11,53 +15,46 @@ export interface OnboardingStepLayoutProps {
 
 export default function OnboardingStepLayout({
     onBack,
+    progress,
     title,
+    subtitle,
     rightAction,
     children,
-    footer
+    footer,
 }: OnboardingStepLayoutProps) {
     return (
-        <div className="flex-1 flex flex-col justify-between p-6 md:p-10 select-none relative z-10 font-sans overflow-hidden">
-            {/* Top Navigation Bar with Title - Back | Title | Right Action */}
-            <div className="relative z-20 flex items-start justify-between max-w-5xl mx-auto w-full px-6 pt-4 shrink-0 min-h-[3rem]">
-                <div className="w-24 shrink-0 flex items-start">
+        <div className="es-ob flex-1 min-h-0 flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between gap-4 px-8 pt-5 shrink-0">
+                <div className="w-40 shrink-0">
                     {onBack ? (
-                        <button
-                            type="button"
-                            onClick={onBack}
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100 transition-colors shrink-0 z-10 relative"
-                        >
-                            <ArrowLeft size={16} />
+                        <button type="button" onClick={onBack} className="es-ob-button es-ob-button-ghost">
+                            <ArrowLeft size={15} />
                             <span>Back</span>
                         </button>
                     ) : null}
                 </div>
+                <div className="min-w-0 flex-1 flex justify-center">{progress}</div>
+                <div className="w-40 shrink-0 flex justify-end">{rightAction}</div>
+            </div>
 
-                {/* Title centered absolutely so it doesn't stretch the flex container height */}
-                {title ? (
-                    <div className="absolute left-1/2 top-3 -translate-x-1/2 flex items-start justify-center pointer-events-none whitespace-nowrap">
-                        <h1 className="text-3xl md:text-4xl font-extrabold tracking-tight text-[#1F1F1F] dark:text-gray-100 text-center">
-                            {title}
-                        </h1>
+            <div className="flex-1 min-h-0 overflow-y-auto">
+                <div className="mx-auto flex min-h-full w-full max-w-2xl flex-col px-8 pb-24 pt-8">
+                    {title ? (
+                        <div className="text-center">
+                            <h1 className="es-ob-title">{title}</h1>
+                            {subtitle ? <p className="es-ob-lead mx-auto mt-3 max-w-xl">{subtitle}</p> : null}
+                        </div>
+                    ) : null}
+                    <div className="flex flex-1 flex-col items-center justify-center py-8">
+                        {children}
                     </div>
-                ) : null}
-
-                <div className="w-24 shrink-0 flex items-start justify-end relative z-10">
-                    {rightAction}
+                    {footer ? (
+                        <div className="flex min-h-[2.5rem] items-center justify-end">
+                            {footer}
+                        </div>
+                    ) : null}
                 </div>
             </div>
-
-            {/* Center Content Area */}
-            <div className="relative z-10 flex-1 flex flex-col items-center justify-center w-full overflow-y-auto py-4">
-                {children}
-            </div>
-
-            {/* Bottom Footer Controls */}
-            {footer ? (
-                <div className="relative z-10 flex items-center justify-end max-w-xl mx-auto w-full h-16 shrink-0 mb-6 md:mb-8">
-                    {footer}
-                </div>
-            ) : null}
         </div>
     );
 }

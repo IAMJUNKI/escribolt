@@ -9,6 +9,7 @@ from backend.main import (
     _is_safe_audio_path,
     _bootstrap_auth_token,
     normalize_pro_llm_provider_id,
+    build_whisper_vocabulary_prompt,
     normalize_whisper_language_code,
 )
 
@@ -19,6 +20,16 @@ class MainBackendTests(unittest.TestCase):
         self.assertEqual(normalize_pro_llm_provider_id(""), "escribolt")
         self.assertEqual(normalize_pro_llm_provider_id(" Escribolt "), "escribolt")
         self.assertEqual(normalize_pro_llm_provider_id("custom-provider"), "custom-provider")
+
+    def test_whisper_vocabulary_prompt_is_short_deduped_glossary(self):
+        self.assertIsNone(build_whisper_vocabulary_prompt(None))
+        self.assertIsNone(build_whisper_vocabulary_prompt(["", "  "]))
+        self.assertEqual(
+            build_whisper_vocabulary_prompt(["Okonkwo", "okonkwo", "Acme, Inc", "Escribolt"]),
+            "Glossary: Okonkwo, Acme Inc, Escribolt.",
+        )
+        long_prompt = build_whisper_vocabulary_prompt([f"Term{i:03d}" for i in range(500)])
+        self.assertLessEqual(len(long_prompt), 620)
 
     def test_whisper_language_code_normalizes_regional_codes(self):
         self.assertIsNone(normalize_whisper_language_code(None))
@@ -260,6 +271,26 @@ class SafeAudioPathEndpointTests(unittest.TestCase):
         body = resp.json()
         self.assertEqual(body.get("status"), "error")
         self.assertEqual(body.get("message"), "Audio file not found")
+
+    def test_transcribe_file_returns_the_language_whisper_used(self):
+        audio_path = os.path.join(self.tmp_root, "dictation.wav")
+        with open(audio_path, "wb") as handle:
+            handle.write(b"RIFF")
+
+        class FakeTranscriber:
+            def transcribe(self, path, language=None, initial_prompt=None, include_language=False):
+                return ("Hola a todos", "es") if include_language else "Hola a todos"
+
+        with patch.object(backend_main, "get_transcriber", return_value=FakeTranscriber()):
+            resp = self.client.post(
+                "/transcribe_file",
+                json={"audio_path": audio_path},
+                headers={"X-Escribolt-Token": "d" * 64},
+            )
+        body = resp.json()
+        self.assertEqual(body.get("status"), "success")
+        self.assertEqual(body.get("text"), "Hola a todos")
+        self.assertEqual(body.get("language"), "es")
 
     def test_path_with_traversal_rejected(self):
         evil = os.path.join(self.tmp_root, "..", "etc", "passwd")

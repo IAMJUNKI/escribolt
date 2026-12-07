@@ -25,9 +25,9 @@ export default function SettingsShortcutsPage({
     return (
         <SettingsPage
             title="Shortcuts"
-            description="Choose how voice actions are triggered globally. Changes apply immediately and persist across restarts."
+            description="Trigger voice actions from any app."
         >
-            <SettingsSection title="Voice Shortcuts">
+            <SettingsSection>
                 <ShortcutSelectRow
                     settings={settings}
                     shortcutsRuntime={shortcutsRuntime}
@@ -59,7 +59,7 @@ export default function SettingsShortcutsPage({
                     settings={settings}
                     shortcutsRuntime={shortcutsRuntime}
                     updateSettings={updateSettings}
-                    title="Record mode trigger"
+                    title="Record shortcut"
                     catalogKey="recordMode"
                     settingKey="recordModePreset"
                     runtimeKey="recordMode"

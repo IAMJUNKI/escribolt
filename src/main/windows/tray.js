@@ -61,7 +61,7 @@ function getRecentTrayEntries({
       type: 'recording',
       id: recording.id,
       kindLabel: 'Recording',
-      title: getTrayTitle(recording.title || recording.transcript, 'Untitled recording'),
+      title: getTrayTitle(recording.title || recording.transcript, 'Untitled meeting'),
       timestamp: getTrayTimestamp(recording, ['updatedAt', 'createdAt']),
     }));
 
@@ -373,6 +373,7 @@ function createTrayController({
     settings.syncSettings = {
       ...(settings.syncSettings || {}),
       autoSyncEnabled: true,
+      // Only where new content is stored; where workflows run is chosen in AI Engine.
       strictPrivacyMode: targetStorage === 'local',
     };
     persistSettings();

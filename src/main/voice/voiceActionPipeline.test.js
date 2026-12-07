@@ -41,3 +41,130 @@ test('streaming transcript still falls back to provisional text when no finals e
     'partial live text',
   );
 });
+
+const {
+  createDictationPasteController,
+  createExpectedDictationCancelError,
+  runVoiceActionPipeline,
+} = require('./voiceActionPipeline');
+
+const LIFECYCLE = {
+  IDLE: 'idle', ARMING: 'arming', RECORDING: 'recording', STOPPING: 'stopping', PROCESSING: 'processing',
+};
+
+function batchPipelineDeps(overrides = {}) {
+  let isRecording = true;
+  let lifecycle = LIFECYCLE.RECORDING;
+  const outcomes = [];
+  const deps = {
+    getActiveSessionId: () => 's1',
+    getIsRecording: () => isRecording,
+    setIsRecording: (value) => { isRecording = value; },
+    getDictationLifecycleState: () => lifecycle,
+    setDictationLifecycleState: (value) => { lifecycle = value; },
+    dictationLifecycleStates: LIFECYCLE,
+    getSttRoutingPreview: () => ({ route: { prefersBatch: true } }),
+    getMainWindow: () => ({ webContents: { send: () => {} } }),
+    postToBackendAsync: async () => ({ status: 'success', audio_file: '/tmp/dictation.wav' }),
+    transcribeAudioPathWithRouting: async () => ({
+      text: 'so um the deploy failed',
+      route: { provider: 'local', mode: 'local', language: 'auto' },
+    }),
+    pasteDictationTranscript: async () => ({ status: 'success' }),
+    onDictationOutcome: (outcome) => outcomes.push(outcome),
+    logger: { log: () => {}, warn: () => {}, error: () => {} },
+    ...overrides,
+  };
+  return { deps, outcomes };
+}
+
+test('batch dictation reports the raw transcript, route and paste result to history', async () => {
+  const { deps, outcomes } = batchPipelineDeps();
+  await runVoiceActionPipeline({ sessionId: 's1', actionMode: 'transcription' }, deps);
+  assert.equal(outcomes.length, 1);
+  assert.deepEqual(outcomes[0], {
+    sessionId: 's1',
+    actionMode: 'transcription',
+    status: 'completed',
+    rawText: 'so um the deploy failed',
+    route: { provider: 'local', mode: 'local', language: 'auto' },
+    deliveryResult: { status: 'success' },
+  });
+});
+
+test('quick-note captures are reported to history too', async () => {
+  const notes = [];
+  const { deps, outcomes } = batchPipelineDeps({ handleQuickNoteCompletion: (text) => notes.push(text) });
+  await runVoiceActionPipeline({ sessionId: 's1', actionMode: 'quick-note' }, deps);
+  assert.deepEqual(notes, ['so um the deploy failed']);
+  assert.equal(outcomes[0].status, 'completed');
+  assert.equal(outcomes[0].actionMode, 'quick-note');
+});
+
+test('failed dictations are reported with the banner message; intentional cancels are not failures', async () => {
+  const failing = batchPipelineDeps({
+    transcribeAudioPathWithRouting: async () => { throw new Error('socket hang up'); },
+    getDictationFailureBannerMessage: () => 'Transcription failed. Check your connection.',
+  });
+  await runVoiceActionPipeline({ sessionId: 's1', actionMode: 'transcription' }, failing.deps);
+  assert.deepEqual(failing.outcomes, [{
+    sessionId: 's1',
+    actionMode: 'transcription',
+    status: 'failed',
+    error: 'Transcription failed. Check your connection.',
+    // The recording goes with the failure so it can be transcribed again.
+    audioPath: '/tmp/dictation.wav',
+  }]);
+
+  const cancelled = batchPipelineDeps({
+    postToBackendAsync: async () => { throw createExpectedDictationCancelError('released', 'DICTATION_NO_AUDIO'); },
+  });
+  await runVoiceActionPipeline({ sessionId: 's1', actionMode: 'transcription' }, cancelled.deps);
+  assert.deepEqual(cancelled.outcomes, [{ sessionId: 's1', actionMode: 'transcription', status: 'cancelled' }]);
+});
+
+test('paste-last can be seeded and cleared', async () => {
+  const pasted = [];
+  const controller = createDictationPasteController({
+    postToBackendAsync: async (_path, body) => { pasted.push(body.text); return { status: 'success' }; },
+  });
+  controller.setLastDictationTranscript('from history');
+  assert.equal(controller.getLastDictationTranscript(), 'from history');
+  controller.pasteLastDictationTranscript();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(pasted, ['from history']);
+  controller.setLastDictationTranscript('');
+  assert.equal(controller.getLastDictationTranscript(), '');
+});
+
+const { transcribeAudioPathWithRouting } = require('./voiceActionPipeline');
+
+test('local transcription reports the language Whisper detected', async () => {
+  const result = await transcribeAudioPathWithRouting('/tmp/dictation.wav', { includeRoute: true }, {
+    getSttRoutingPreview: () => ({ adapter: { id: 'local' }, route: { provider: 'local', mode: 'local', transport: 'local' } }),
+    resolveDeepgramBatchLanguage: () => null,
+    resolveLocalWhisperLanguageForSettings: () => null,
+    resolveDefaultNova3Language: () => 'en',
+    sttRouter: { getAdapterForRoute: () => ({}) },
+    shouldAllowLocalSttFallback: () => false,
+    isRoutePlanLocal: () => true,
+    postToBackendAsync: async () => ({ status: 'success', text: 'Hola a todos', language: 'es' }),
+    logger: { log: () => {}, warn: () => {} },
+  });
+  assert.equal(result.text, 'Hola a todos');
+  assert.equal(result.route.language, 'auto');
+  assert.equal(result.route.detectedLanguage, 'es');
+});
+
+test('a failed dictation with no widget window still reports the real error', async () => {
+  const failing = batchPipelineDeps({
+    transcribeAudioPathWithRouting: async () => { throw new Error('socket hang up'); },
+    getDictationFailureBannerMessage: () => 'Transcription failed. Check your connection.',
+  });
+  const banners = [];
+  failing.deps.getMainWindow = () => null;
+  failing.deps.showMainWidgetErrorBanner = (message) => banners.push(message);
+  await runVoiceActionPipeline({ sessionId: 's1', actionMode: 'transcription' }, failing.deps);
+  assert.equal(failing.outcomes[0].status, 'failed');
+  assert.deepEqual(banners, ['Transcription failed. Check your connection.']);
+});

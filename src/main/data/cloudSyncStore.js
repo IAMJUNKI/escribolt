@@ -71,6 +71,12 @@ function createCloudSyncStore({ openLocalStateDb, now = Date.now, randomUUID = c
     `).get(account, type, id));
   }
 
+  function removeBinding(entityType, localId) {
+    const type = requireEntityType(entityType);
+    const local = requireIdentifier(localId, 'localId');
+    getDb().prepare('DELETE FROM cloud_bindings WHERE entity_type = ? AND local_id = ?').run(type, local);
+  }
+
   function upsertBinding({
     accountId,
     entityType,
@@ -343,6 +349,7 @@ function createCloudSyncStore({ openLocalStateDb, now = Date.now, randomUUID = c
     getLegacySyncReviewStatus,
     markLegacySyncReviewReviewed,
     listOutbox,
+    removeBinding,
     observeRemoteVersion,
     queueMutation,
     rebasePendingMutations,

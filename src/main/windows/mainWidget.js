@@ -64,10 +64,23 @@ function createMainWidgetWindow({
       webSecurity: true,
       devTools: isDev,
       additionalArguments: ['--escribolt-surface=widget'],
+      // The widget is hidden between dictations. With throttling on, Chromium
+      // keeps treating the renderer as hidden for a moment after showInactive(),
+      // so the mic meter's requestAnimationFrame loop starts late and the bars
+      // stay flat while the user is already speaking.
+      backgroundThrottling: false,
     },
   });
 
   win.setIgnoreMouseEvents(true, { forward: true });
+  if (isDev) {
+    // Surface the widget's mic-meter timing in the dev terminal.
+    win.webContents.on('console-message', (_event, _level, message) => {
+      if (typeof message === 'string' && message.startsWith('[widget-meter]')) {
+        console.log(message);
+      }
+    });
+  }
   win.webContents.on('did-finish-load', () => {
     win.webContents.send('set-theme', selectedTheme);
   });
@@ -127,6 +140,30 @@ function createMainWidgetController({
     const display = getDisplayNearestPoint(cursor);
     const position = getCenteredMainWidgetPosition(mainWindow.getBounds(), display.workArea);
     mainWindow.setPosition(position.x, position.y);
+  }
+
+  // The widget keeps wherever the user left it, so it can be sitting on a
+  // display the user is not looking at. Bring it to the display with the cursor
+  // before showing something there, but leave it alone if it is already in use.
+  function moveMainWidgetToActiveDisplay() {
+    const mainWindow = getMainWindow();
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return false;
+    }
+    if (getRecordModeWidgetVisible() || getDictationLifecycleState() !== idleLifecycleState) {
+      return false;
+    }
+    const bounds = mainWindow.getBounds();
+    const widgetDisplay = getDisplayNearestPoint({
+      x: Math.round(bounds.x + bounds.width / 2),
+      y: Math.round(bounds.y + bounds.height / 2),
+    });
+    const cursorDisplay = getDisplayNearestPoint(getCursorScreenPoint());
+    if (!widgetDisplay || !cursorDisplay || widgetDisplay.id === cursorDisplay.id) {
+      return false;
+    }
+    positionMainWidget(mainWindow);
+    return true;
   }
 
   function clampMainWidgetBoundsToVisibleWorkArea(bounds) {
@@ -190,6 +227,7 @@ function createMainWidgetController({
   return {
     clampMainWidgetBoundsToVisibleWorkArea,
     hideMainWidgetWindowIfUnused,
+    moveMainWidgetToActiveDisplay,
     positionMainWidget,
     setPromoBannerPending,
     setPromoBannerRenderedState,

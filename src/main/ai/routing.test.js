@@ -72,3 +72,55 @@ test('PRO route reports authentication unavailability', () => {
   assert.equal(route.mode, 'pro');
   assert.equal(route.available, false);
 });
+
+test('Community managed routing is limited to Hercules', () => {
+  const route = resolveFeatureRoute({
+    feature: 'chat',
+    settings: settings('pro'),
+    authState: { isLoggedIn: true, plan: 'free' },
+    explicitSelection: { mode: 'pro', modelAlias: 'zeus' },
+  });
+  assert.equal(route.mode, 'pro');
+  assert.equal(route.modelId, 'hercules');
+});
+
+test('Founder managed routing can use the selected model', () => {
+  const route = resolveFeatureRoute({
+    feature: 'chat',
+    settings: settings('pro'),
+    authState: { isLoggedIn: true, plan: 'pro' },
+    explicitSelection: { mode: 'pro', modelAlias: 'zeus' },
+  });
+  assert.equal(route.mode, 'pro');
+  assert.equal(route.modelId, 'zeus');
+});
+
+test('device-only storage does not change where a workflow runs', () => {
+  const deviceOnly = settings('pro', 'cloud');
+  deviceOnly.syncSettings = { strictPrivacyMode: true };
+  const route = resolveFeatureRoute({
+    feature: 'chat',
+    settings: deviceOnly,
+    authState: { isLoggedIn: true },
+  });
+  assert.equal(route.mode, 'pro');
+});
+
+test('without a cloud provider (local mode) a workflow set to Cloud resolves to this Mac everywhere', () => {
+  const { getEffectiveProcessingMode, resolveFeatureRoute } = require('./routing');
+  const processingModes = { dictation: 'cloud', meetingTranscription: 'cloud', aiActions: 'cloud', summaries: 'cloud' };
+  assert.equal(getEffectiveProcessingMode({ feature: 'aiActions', processingModes, mode: 'local' }), 'local');
+  assert.equal(getEffectiveProcessingMode({ feature: 'aiActions', processingModes, mode: 'pro' }), 'pro');
+  // With your own keys but no key for this workflow, it runs on this Mac (not PRO).
+  const noKeys = { sttProvider: 'deepgram', apiKeys: {} };
+  assert.equal(getEffectiveProcessingMode({ feature: 'meetingTranscription', processingModes, mode: 'byok', aiEngine: noKeys }), 'local');
+  const deepgramKey = { sttProvider: 'deepgram', apiKeys: { deepgram: { present: true } } };
+  assert.equal(getEffectiveProcessingMode({ feature: 'meetingTranscription', processingModes, mode: 'byok', aiEngine: deepgramKey }), 'byok');
+  const route = resolveFeatureRoute({
+    feature: 'chat',
+    settings: { mode: 'local', processingModes, aiEngine: {} },
+    authState: { isLoggedIn: true, plan: 'pro' },
+  });
+  assert.equal(route.mode, 'local');
+  assert.equal(route.available, true);
+});

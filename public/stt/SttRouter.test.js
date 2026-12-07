@@ -65,7 +65,7 @@ test('record transcription cloud setting uses BYOK when the selected STT provide
     dictation: 'local',
     meetingTranscription: 'cloud',
     aiActions: 'local',
-  }, 'local');
+  }, 'byok');
   settings.aiEngine.apiKeys.deepgram.present = true;
 
   const router = createRouter(settings);
@@ -78,7 +78,7 @@ test('record transcription cloud setting uses BYOK when the selected STT provide
   assert.equal(plan.route.provider, 'deepgram');
 });
 
-test('BYOK transcription does not silently fall back to PRO when its key is missing', () => {
+test('BYOK transcription without its key runs on this Mac, never through PRO', () => {
   const settings = createSettings({
     dictation: 'cloud',
     meetingTranscription: 'cloud',
@@ -86,14 +86,16 @@ test('BYOK transcription does not silently fall back to PRO when its key is miss
   }, 'byok');
 
   const router = createRouter(settings);
-  const plan = router.createSessionPlan({
-    intent: 'record',
-    preferBatch: true,
-  });
+  const meeting = router.createSessionPlan({ intent: 'record', preferBatch: true });
+  assert.equal(meeting.route.mode, 'local');
+  assert.equal(meeting.route.provider, 'local');
+  assert.equal(router.createSessionPlan({ intent: 'transcription' }).route.mode, 'local');
 
-  assert.equal(plan.route.mode, 'byok');
-  assert.equal(plan.route.provider, 'deepgram');
-  assert.equal(plan.route.model, 'nova-3');
+  settings.aiEngine.apiKeys.deepgram.present = true;
+  const withKey = router.createSessionPlan({ intent: 'record', preferBatch: true });
+  assert.equal(withKey.route.mode, 'byok');
+  assert.equal(withKey.route.provider, 'deepgram');
+  assert.equal(withKey.route.model, 'nova-3');
 });
 
 test('BYOK transcription preserves a custom model ID for OpenAI and Groq', () => {
@@ -114,12 +116,25 @@ test('BYOK transcription preserves a custom model ID for OpenAI and Groq', () =>
   assert.equal(plan.route.model, 'custom-whisper-model');
 });
 
-test('record transcription honors cloud setting without a global cloud mode', () => {
+test('without a cloud provider (local mode) cloud transcription stays on this Mac, even with a saved key', () => {
+  const settings = createSettings({
+    dictation: 'cloud',
+    meetingTranscription: 'cloud',
+    aiActions: 'local',
+  }, 'local');
+  settings.aiEngine.apiKeys.deepgram.present = true;
+  const router = createRouter(settings);
+
+  assert.equal(router.createSessionPlan({ intent: 'record', preferBatch: true }).route.mode, 'local');
+  assert.equal(router.createSessionPlan({ intent: 'transcription' }).route.mode, 'local');
+});
+
+test('record transcription uses Escribolt PRO when PRO is the cloud provider', () => {
   const router = createRouter(createSettings({
     dictation: 'local',
     meetingTranscription: 'cloud',
     aiActions: 'local',
-  }, 'local'));
+  }, 'pro'));
 
   const plan = router.createSessionPlan({
     intent: 'record',

@@ -67,8 +67,9 @@ function resolveLlmProcessingLocation(settings = {}, intent = 'agent') {
 }
 
 class LlmRouter {
-  constructor({ getSettings }) {
+  constructor({ getSettings, getAuthState = () => ({}) }) {
     this.getSettings = getSettings;
+    this.getAuthState = getAuthState;
     this.localAdapter = new LocalLlmAdapter();
     this.byokAdapters = {
       openai: new HttpLlmAdapter('openai'),
@@ -87,14 +88,14 @@ class LlmRouter {
     const preferredProvider = providerOverride
       || (summaryIntent ? aiEngine.summaryProvider : aiEngine.llmProvider)
       || 'openai';
-    const cloudRequested = resolveLlmProcessingLocation(settings, intent) !== 'local';
+    // 'local' mode means no cloud provider is chosen, so even a workflow set to Cloud runs on this Mac.
+    const cloudRequested = settings.mode !== 'local' && resolveLlmProcessingLocation(settings, intent) !== 'local';
     const preferredProviderId = normalizeByokProvider(aiEngine, preferredProvider);
-    const selectedProviderHasKey = hasByokKey(aiEngine, preferredProviderId);
     const mode = !cloudRequested
       ? 'local'
       : (settings.mode === 'byok'
         ? 'byok'
-        : (selectedProviderHasKey ? 'byok' : 'pro'));
+        : 'pro');
 
     if (mode === 'local') {
       return {
@@ -110,9 +111,10 @@ class LlmRouter {
     }
 
     if (mode === 'pro') {
-      const modelAlias = normalizeProModelAlias(
-        summaryIntent ? aiEngine.summaryModel : aiEngine.llmModel
-      );
+      const authState = this.getAuthState ? (this.getAuthState() || {}) : {};
+      const modelAlias = authState.plan === 'pro'
+        ? normalizeProModelAlias(summaryIntent ? aiEngine.summaryModel : aiEngine.llmModel)
+        : 'hercules';
       return {
         intent,
         mode,

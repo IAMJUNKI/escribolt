@@ -54,20 +54,29 @@ async function startRecordModeSession(payload = {}, {
     const session = requestedEngine === 'native-helper'
       ? await createNativeRecordModeSession({
         captureMic: payload.captureMic !== false,
+        recordingConsentAt: payload.recordingConsentAt,
+        resumeRecordingId: typeof payload.resumeRecordingId === 'string' ? payload.resumeRecordingId : '',
       })
-      : createElectronRecordModeSession();
+      : createElectronRecordModeSession({
+        captureMic: payload.captureMic === true,
+        recordingConsentAt: payload.recordingConsentAt,
+        resumeRecordingId: typeof payload.resumeRecordingId === 'string' ? payload.resumeRecordingId : '',
+      });
 
     return {
       status: 'success',
       sessionId: session.sessionId,
       startedAt: session.startedAt,
       captureEngine: session.captureEngine,
+      liveTranscript: session.liveTranscript === true,
+      liveRecordingId: session.liveRecordingId || '',
     };
   } catch (error) {
     setRecordModeStartPending(false);
     return {
       status: 'error',
       message: error.message,
+      ...(error.code ? { code: error.code } : {}),
     };
   }
 }
