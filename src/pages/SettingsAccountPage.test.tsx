@@ -132,7 +132,7 @@ test('opens Manage plan and routes existing subscribers to Stripe billing manage
 
     fireEvent.click((await screen.findAllByText('Manage plan'))[0]);
     expect(await screen.findByText('Manage your Escribolt plan')).toBeTruthy();
-    expect(screen.getByText(/€12\/mo yearly/)).toBeTruthy();
+    expect(screen.getByText(/€12\/mo if billed yearly/)).toBeTruthy();
     expect(screen.getByText('Change to Founder')).toBeTruthy();
     expect(screen.getByText('Manage billing')).toBeTruthy();
     fireEvent.click(screen.getByText('Change to Founder'));
@@ -163,6 +163,14 @@ test('opens Stripe Checkout for a selected paid plan from a free account', async
     fireEvent.click(await screen.findByText('Subscribe to Pioneer'));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('billing:open-checkout', {
         tier: 'standard',
+        plan: 'monthly',
+        currency: 'eur',
+    }));
+
+    fireEvent.click(screen.getByRole('radio', { name: /Yearly/ }));
+    fireEvent.click(await screen.findByText('Subscribe to Founder'));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('billing:open-checkout', {
+        tier: 'pro',
         plan: 'annual',
         currency: 'eur',
     }));

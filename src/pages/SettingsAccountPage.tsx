@@ -17,7 +17,8 @@ const planComparison = [
         id: 'standard',
         name: 'Pioneer',
         price: '€15',
-        annualPrice: '€12/mo yearly',
+        annualPrice: '€12',
+        annualTotal: '€144',
         cadence: 'monthly',
         description: 'Managed cloud processing for regular professional use.',
         features: ['15 hours cloud transcription/month', '3,000 cloud AI actions/month', 'Hercules model and cloud sync'],
@@ -26,7 +27,8 @@ const planComparison = [
         id: 'pro',
         name: 'Founder',
         price: '€30',
-        annualPrice: '€24/mo yearly',
+        annualPrice: '€24',
+        annualTotal: '€288',
         cadence: 'monthly',
         description: 'Higher cloud limits and the full reasoning model lineup.',
         features: ['50 hours cloud transcription/month', 'Unlimited cloud AI actions', 'Hercules, Atlas, and Zeus models'],
@@ -54,6 +56,7 @@ const SURFACE_STRONG = 'color-mix(in srgb, var(--general-text) 9%, transparent)'
 const INVERTED = { backgroundColor: 'var(--general-text)', color: 'var(--general-background)' };
 
 type IncludedTab = 'community' | 'account';
+type BillingInterval = 'monthly' | 'annual';
 
 type SubscriptionState = {
     plan?: 'free' | 'standard' | 'pro' | string;
@@ -138,6 +141,7 @@ export default function SettingsAccountPage({
     const [isPlanTableOpen, setIsPlanTableOpen] = useState(false);
     const [isOpeningPlanCheckout, setIsOpeningPlanCheckout] = useState(false);
     const [planCheckoutMessage, setPlanCheckoutMessage] = useState('');
+    const [billingInterval, setBillingInterval] = useState<BillingInterval>('monthly');
     const [includedTab, setIncludedTab] = useState<IncludedTab | null>(null);
 
     useEffect(() => {
@@ -253,7 +257,7 @@ export default function SettingsAccountPage({
         try {
             const result = await ipcRenderer.invoke('billing:open-checkout', {
                 tier,
-                plan: 'annual',
+                plan: billingInterval,
                 currency: 'eur',
             });
             if (!result || result.status !== 'success') {
@@ -599,7 +603,34 @@ export default function SettingsAccountPage({
                             </button>
                         </div>
 
-                        <div className="mt-5 grid gap-3 md:grid-cols-3">
+                        <div
+                            className="mt-5 inline-flex rounded-full p-1"
+                            style={{ backgroundColor: SURFACE }}
+                            role="radiogroup"
+                            aria-label="Billing interval"
+                        >
+                            {([
+                                { id: 'monthly', label: 'Monthly' },
+                                { id: 'annual', label: 'Yearly · save 20%' },
+                            ] as const).map((option) => {
+                                const selected = billingInterval === option.id;
+                                return (
+                                    <button
+                                        key={option.id}
+                                        type="button"
+                                        role="radio"
+                                        aria-checked={selected}
+                                        className="rounded-full px-4 py-1.5 text-xs font-medium transition-colors"
+                                        style={selected ? INVERTED : undefined}
+                                        onClick={() => setBillingInterval(option.id)}
+                                    >
+                                        <span className={selected ? undefined : 'es-general-secondary-text'}>{option.label}</span>
+                                    </button>
+                                );
+                            })}
+                        </div>
+
+                        <div className="mt-4 grid gap-3 md:grid-cols-3">
                             {planComparison.map((plan) => {
                                 const isCurrent = plan.id === 'free'
                                     ? !isSubscribed
@@ -622,11 +653,15 @@ export default function SettingsAccountPage({
                                         ) : null}
                                         <div className="text-[15px] font-semibold es-general-text">{plan.name}</div>
                                         <div className="mt-2 flex items-baseline gap-1">
-                                            <span className="text-3xl font-semibold tracking-tight es-general-text">{plan.price}</span>
+                                            <span className="text-3xl font-semibold tracking-tight es-general-text">
+                                                {'annualPrice' in plan && billingInterval === 'annual' ? plan.annualPrice : plan.price}
+                                            </span>
                                             {plan.id !== 'free' ? <span className="text-xs es-general-secondary-text">/ month</span> : null}
                                         </div>
                                         {'annualPrice' in plan
-                                            ? <div className="mt-1 text-xs font-medium" style={{ color: ACCENT }}>{plan.annualPrice} when billed annually</div>
+                                            ? billingInterval === 'annual'
+                                                ? <div className="mt-1 text-xs font-medium" style={{ color: ACCENT }}>{plan.annualTotal} billed yearly</div>
+                                                : <div className="mt-1 text-xs es-general-secondary-text">Billed monthly · {plan.annualPrice}/mo if billed yearly</div>
                                             : <div className="mt-1 text-xs es-general-secondary-text">No card required</div>}
                                         <p className="mt-3 min-h-[42px] text-xs leading-relaxed es-general-secondary-text">{plan.description}</p>
                                         <ul className="mt-4 space-y-2 text-[13px] es-general-text">
