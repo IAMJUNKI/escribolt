@@ -200,17 +200,20 @@ test('with your own keys, Cloud needs that workflow\'s key; signed in with no pr
 
 test('models are changed right in the row: speech, chat and summary pickers', () => {
     const { onOpenSettingsTab, updateSettings } = renderPage(byokSettings);
-    fireEvent.click(screen.getByRole('button', { name: 'Change speech-to-text model' }));
+    fireEvent.click(within(workflowRow('dictation')).getByRole('button', { name: 'Change speech-to-text model' }));
     expandProvider('OpenAI');
     fireEvent.click(within(screen.getByRole('region', { name: 'OpenAI' })).getByRole('button', { name: /Whisper/ }));
     expect(updateSettings).toHaveBeenCalledWith({ aiEngine: { sttProvider: 'openai', sttModel: 'whisper-1', sttTranscriptionMode: 'prerecorded' } });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Change speech-to-text model' }));
+    fireEvent.click(within(workflowRow('dictation')).getByRole('button', { name: 'Change speech-to-text model' }));
     fireEvent.click(within(screen.getByRole('region', { name: 'Providers without a key' })).getByRole('button', { name: /Groq/ }));
     expect(onOpenSettingsTab).toHaveBeenCalledWith('apiKeys');
 
-    // Meetings share the Dictation speech model, so only Dictation has a Change button for it.
-    expect(within(workflowRow('meetingTranscription')).queryByRole('button', { name: /Change/ })).toBeNull();
+    // Meetings share the Dictation speech model, and with your own keys their row offers the same picker.
+    fireEvent.click(within(workflowRow('meetingTranscription')).getByRole('button', { name: 'Change speech-to-text model' }));
+    expandProvider('OpenAI');
+    fireEvent.click(within(screen.getByRole('region', { name: 'OpenAI' })).getByRole('button', { name: /Whisper/ }));
+    expect(updateSettings).toHaveBeenLastCalledWith({ aiEngine: { sttProvider: 'openai', sttModel: 'whisper-1', sttTranscriptionMode: 'prerecorded' } });
     expect(screen.getByText('Uses your Deepgram key. Same speech model as Dictation.')).toBeTruthy();
 });
 
@@ -218,7 +221,8 @@ test('with Escribolt PRO the speech model is fixed and the chat model offers the
     const pro = { ...settings, mode: 'pro', processingModes: { dictation: 'cloud', meetingTranscription: 'cloud', aiActions: 'cloud', summaries: 'cloud' }, syncSettings: { strictPrivacyMode: false, cloudProcessingOptIns: {} } };
     const { updateSettings } = renderPage(pro, { authState: { ...authState, isLoggedIn: true, plan: 'pro' } });
     expect(within(workflowRow('dictation')).queryByRole('button', { name: /Change/ })).toBeNull();
-    expect(within(workflowRow('dictation')).getByText('Deepgram')).toBeTruthy();
+    expect(within(workflowRow('dictation')).queryByText(/Deepgram|Nova-3/)).toBeNull();
+    expect(within(workflowRow('meetingTranscription')).queryByText(/Deepgram|Nova-3/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Change chat model' }));
     fireEvent.click(screen.getByRole('button', { name: /Atlas/ }));
     expect(updateSettings).toHaveBeenCalledWith({ aiEngine: { llmModel: 'atlas' } });

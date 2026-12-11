@@ -2192,6 +2192,8 @@ const dictationPasteController = createDictationPasteController({
   sanitizeVoiceActionTranscript,
   postToBackendAsync,
   showMainWidgetErrorBanner,
+  isAccessibilityTrusted: () => process.platform !== 'darwin'
+    || systemPreferences.isTrustedAccessibilityClient(false),
   logger: console,
 });
 const {

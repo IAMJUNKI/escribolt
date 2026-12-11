@@ -1,7 +1,7 @@
 import React from 'react';
 import { Cloud, KeyRound, Laptop, Sparkles } from 'lucide-react';
 import type { AppMode, AuthState, UiSettings } from '../types';
-import { SpeechModelPicker, WorkflowModelPicker, getSpeechModelSummary } from '../components/SettingsModelControls';
+import { SpeechModelPicker, WorkflowModelPicker } from '../components/SettingsModelControls';
 import { SettingsPage, SettingsSection, SettingsRow } from '../components/SettingsLayout';
 import { SegmentedButton } from '../components/SpeechLanguageControls';
 import { useProcessingSettings, type ProcessingFeature } from '../components/SettingsWorkflowControls';
@@ -55,7 +55,6 @@ export default function SettingsAIEnginePage({
     const openApiKeys = onOpenSettingsTab ? () => onOpenSettingsTab('apiKeys') : undefined;
     const currentCloudOption = CLOUD_PROVIDER_OPTIONS.find((option) => option.id === settings.mode);
     const processing = useProcessingSettings({ settings, authState, updateSettings });
-    const speech = getSpeechModelSummary(settings);
 
     const handleModeChange = async (nextMode: AppMode) => {
         setModePickerMessage('');
@@ -125,22 +124,18 @@ export default function SettingsAIEnginePage({
 
     /**
      * The model shown left of a row's toggle. In the cloud it is a clickable pill that opens the
-     * picker; on this Mac (or the Meetings row, which shares Dictation's speech model) it is plain text.
+     * picker; on this Mac it is plain text. Cloud speech rows show the picker only with your own keys.
      */
     const renderModel = (feature: ProcessingFeature, runsInCloud: boolean) => {
         const isSpeech = feature === 'dictation' || feature === 'meetingTranscription';
-        const plain = (provider: string, model?: string) => (
-            <span className="min-w-0 truncate text-sm es-general-text">
-                {provider}
-                {model ? <span className="es-general-secondary-text"> · {model}</span> : null}
-            </span>
-        );
         if (!runsInCloud) return <span className="truncate text-sm es-general-secondary-text">{isSpeech ? 'Whisper' : localModelLabel}</span>;
         if (isSpeech) {
-            if (isByokMode && feature === 'dictation') {
+            // With Escribolt PRO the speech model is fixed, so there is nothing to show. With your own keys,
+            // Dictation and Meetings share one speech model, and both rows show the same picker.
+            if (isByokMode) {
                 return <SpeechModelPicker settings={settings} updateSettings={updateSettings} onOpenApiKeys={openApiKeys} />;
             }
-            return isByokMode ? plain(speech.providerLabel, speech.modelLabel) : plain('Deepgram', 'Nova-3');
+            return null;
         }
         return (
             <WorkflowModelPicker

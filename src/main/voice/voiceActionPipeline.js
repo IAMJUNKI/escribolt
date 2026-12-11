@@ -130,6 +130,9 @@ function createDictationPasteController({
   sanitizeVoiceActionTranscript = (text) => ({ text: String(text || '').trim() }),
   postToBackendAsync = async () => ({ status: 'success' }),
   showMainWidgetErrorBanner = () => {},
+  // macOS drops synthetic Cmd+V without reporting it when Accessibility is off,
+  // so the backend would answer "success" while nothing reaches the focused app.
+  isAccessibilityTrusted = () => true,
   logger = console,
 } = {}) {
   let lastDictationTranscript = '';
@@ -145,6 +148,20 @@ function createDictationPasteController({
     }
     if (remember) {
       lastDictationTranscript = cleanText;
+    }
+    let trusted = true;
+    try {
+      trusted = isAccessibilityTrusted() !== false;
+    } catch (error) {
+      logger.warn('[dictation] Accessibility check failed:', error.message);
+    }
+    if (!trusted) {
+      return {
+        status: 'error',
+        code: 'ACCESSIBILITY_DENIED',
+        message: 'Escribolt needs Accessibility access to paste. Turn it on in System Settings → Privacy & Security → Accessibility.',
+        text: cleanText,
+      };
     }
     return postToBackendAsync('/paste_text', { text: cleanText });
   }

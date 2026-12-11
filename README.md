@@ -1,30 +1,98 @@
 # Escribolt
 
-Open-source, local-first voice dictation, bot-free meeting recording, and AI note intelligence for macOS.
+Open-source, local-first dictation and bot-free meeting recording for macOS, with AI chat over your notes. Runs offline on Apple Silicon or with your own API keys.
 
-[Website](https://escribolt.com) · [Documentation](https://docs.escribolt.com) · [Pricing](https://escribolt.com/pricing) · [Blog & Guides](https://escribolt.com/blog)
+[![Latest release](https://img.shields.io/github/v/release/IAMJUNKI/escribolt?label=release)](https://github.com/IAMJUNKI/escribolt/releases/latest)
+[![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue)](./LICENSE)
+[![Platform: macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-black?logo=apple)](https://docs.escribolt.com/getting-started/requirements)
+[![Downloads](https://img.shields.io/github/downloads/IAMJUNKI/escribolt/total)](https://github.com/IAMJUNKI/escribolt/releases)
 
-Escribolt is a desktop app built with Electron, React, and a local Python backend. Run 100% offline on Apple Silicon with on-device Whisper and local Qwen, bring your own API keys (BYOK with 0% markup), or opt into managed cloud sync and transcription.
+**[⬇ Download for macOS (Apple Silicon)](https://github.com/IAMJUNKI/escribolt/releases/latest/download/Escribolt-arm64.dmg)** · [Website](https://escribolt.com) · [Documentation](https://docs.escribolt.com) · [Pricing](https://escribolt.com/pricing) · [Blog & Guides](https://escribolt.com/blog)
+
+<p align="center"><img src="docs/demo.gif" alt="Holding fn to dictate a coding prompt into an AI coding agent with Escribolt" width="720"></p>
+
+## Why Escribolt
+
+- **Open source (AGPL-3.0).** Read the code that handles your microphone and meetings.
+- **Runs fully on your Mac.** Whisper Large v3 Turbo and a quantized Qwen 2.5 model run locally through MLX. After a one-time model download, no account, API key, or internet connection is needed.
+- **No meeting bot.** Records your mic and macOS system audio directly, so nobody sees a bot join Zoom, Meet, Teams, or Slack Huddles.
+- **Bring your own keys, 0% markup.** Use OpenAI, Anthropic, Gemini, Groq, Deepgram, xAI, or any OpenAI-compatible server and pay your provider directly.
+- **Free without an account.** Local and BYOK use are free forever. Paid plans only add managed cloud processing and sync.
 
 ## Features
 
-- **[Background Dictation](https://escribolt.com/dictation):** Hold `fn` (or press `fn + space` hands-free) to type at your active cursor in any Mac app, with custom Dictionary words, automatic text replacements, and Dictation History.
-- **[Bot-Free Meeting Recording](https://escribolt.com/recording):** Capture microphone and macOS system audio across Zoom, Google Meet, Microsoft Teams, or Slack Huddles without adding a meeting bot, plus offline audio/video file import.
-- **[Ask & Cited Chats](https://escribolt.com/chats):** Query your notes, recordings, and folders with `@` mentions and get answers with numbered, clickable citations.
-- **Three Privacy Modes:** Free [Local Mode](https://docs.escribolt.com/privacy/local-mode) (offline on-device), free [BYOK Mode](https://docs.escribolt.com/privacy/byok-mode) (OpenAI, Anthropic, Gemini, Groq, Deepgram, xAI, or custom OpenAI-compatible servers), and optional [PRO Mode](https://docs.escribolt.com/privacy/pro-mode).
-- **Quick Notes & Exports:** Capture fleeting thoughts with `Command+Control+N` and export clean Markdown to Obsidian, Apple Notes, HTML, or PDF.
-- **Companion CLI & Native macOS Helpers:** Swift helpers for global `fn` key handling and macOS system audio loopback.
+### [Dictation in any app](https://escribolt.com/dictation)
+
+Hold `fn` (or press `fn + space` hands-free) and talk; the text appears at your cursor in any Mac app, from Slack to Cursor to the terminal. Add your own jargon to the Dictionary and set replacements so names and technical terms come out right, and find past dictations in History.
+
+<p align="center"><img src="docs/images/settings-dictionary.webp" alt="Dictionary settings with custom words like Kubernetes and replacements like post gress to PostgreSQL" width="640"></p>
+
+### [Bot-free meeting recording](https://escribolt.com/recording)
+
+Escribolt notices when Zoom, Google Meet, Microsoft Teams, or a Slack Huddle starts using your mic and offers to record. It captures your microphone and the Mac's system audio directly, so no bot joins the call. You can also import audio or video files.
+
+<p align="center"><img src="docs/images/meeting-prompt.webp" alt="Meeting detected popup for Zoom with a Start recording button" width="420"></p>
+
+When the meeting ends you get a transcript and a summary with decisions, action items, and open questions.
+
+<p align="center"><img src="docs/images/meeting-summary.webp" alt="A meeting summary with a snapshot, decisions, an action items table, and open questions" width="720"></p>
+
+### [Ask, with citations](https://escribolt.com/chats)
+
+Ask questions across your notes, meetings, and folders, and use `@` mentions to pick the context. Every answer cites its sources with numbered links back to the exact note or meeting.
+
+<p align="center"><img src="docs/images/ask-citations.webp" alt="Ask answering a question about launch risks with numbered citations and a Sources row" width="720"></p>
+
+### Also included
+
+- **Quick Notes:** capture a thought with `Command+Control+N` in a sticky note.
+- **Exports:** clean Markdown to Obsidian, Apple Notes, HTML, or PDF.
+- **Companion CLI & native macOS helpers:** Swift helpers for the global `fn` key and system audio loopback.
+
+## Where Your Data Goes
+
+Each workflow (dictation, meetings, chats, summaries) can run **On this Mac** or in the **Cloud**, and you choose per workflow in Settings > AI Engine.
+
+<p align="center"><img src="docs/images/settings-ai-engine.webp" alt="AI Engine settings with an On this Mac or Cloud switch for each workflow and your own API keys as the cloud provider" width="640"></p>
+
+| | On this Mac | Your own keys (BYOK) | Escribolt PRO |
+| --- | --- | --- | --- |
+| **Speech-to-text** | Local Whisper. Audio never leaves the Mac. | Sent straight to your provider (Deepgram, OpenAI, or Groq). | Deepgram Nova-3 through Escribolt. Audio is not kept after processing. |
+| **Summaries & chats** | Local Qwen model. | Sent straight to your LLM provider, with only the context you select. | Escribolt's managed models. Not kept after delivery. |
+| **Cost** | Free | Free (your provider bills you) | Paid plan or free starter credits |
+
+API keys are encrypted in the macOS Keychain and sent only to their own provider. Escribolt records audio only, never video or your screen. Full details: [Where Your Data Goes](https://docs.escribolt.com/privacy/data-flow).
+
+## Requirements & Known Limitations
+
+- **macOS 13.5 or later on Apple Silicon** (M1 or newer). Intel Macs are not supported.
+- Running on this Mac downloads two models the first time each is used, about **4.5 GB** in total:
+
+  | Model | Used for | Download |
+  | --- | --- | --- |
+  | Whisper Large v3 Turbo (4-bit, MLX) | Speech-to-text: dictation and meeting transcripts | ~0.45 GB |
+  | Qwen 2.5 7B Instruct (4-bit, MLX) | AI: summaries and Ask chats | ~4 GB |
+
+  Dictation-only use needs just the Whisper model. Using your own keys or PRO for a workflow skips that workflow's download.
+- When running on this Mac, transcripts appear after the meeting ends (no live transcript) and speakers are labelled *You* and *Them* rather than numbered.
 
 ## Documentation & Guides
 
 - [Quick Start & macOS Permissions](https://docs.escribolt.com/getting-started/quick-start)
 - [Where Your Data Goes (Privacy & Data Flow)](https://docs.escribolt.com/privacy/data-flow)
+- [Plans & Usage](https://docs.escribolt.com/privacy/plans-usage)
 - [Voice Coding on Mac (Cursor, Claude Code & Terminal)](https://escribolt.com/blog/voice-coding-mac-cursor-claude-code-terminal)
 - [Open-Source Mac Dictation with Whisper and BYOK](https://escribolt.com/blog/open-source-mac-dictation-whisper-byok)
 - [Bot-Free Meeting Recording on Mac](https://escribolt.com/blog/bot-free-meeting-recording-zoom-meet-teams-mac)
 - [Offline Voice AI on Apple Silicon](https://escribolt.com/blog/offline-voice-ai-apple-silicon-whisper-local-llm)
 
-## Requirements
+---
+
+## Building from Source
+
+You only need this section to develop Escribolt. To use the app, [download the DMG](https://github.com/IAMJUNKI/escribolt/releases/latest/download/Escribolt-arm64.dmg).
+
+### Development Requirements
 
 - macOS on Apple Silicon.
 - Xcode Command Line Tools.
@@ -38,7 +106,7 @@ Install Xcode Command Line Tools with:
 xcode-select --install
 ```
 
-## Getting Started
+### Getting Started
 
 Clone the repository and install JavaScript dependencies:
 
@@ -70,7 +138,7 @@ ESCRIBOLT_BACKEND_URL=https://api.escribolt.com
 
 Local notes, local capture, and local development workflows can run without server credentials. Cloud account, billing, and managed AI features require a compatible backend service.
 
-## Development
+### Development
 
 Start the desktop app in development mode:
 
@@ -97,12 +165,12 @@ npm run build:mac-fn-key-helper
 npm run build:mac-loopback-helper
 ```
 
-## Tests
+### Tests
 
 Run the focused Node test suite:
 
 ```bash
-node --test public/meetingDetection.test.js public/sttFallbackPolicy.test.js public/stt/SttRouter.test.js public/llm/LlmRouter.test.js
+npm run test:node
 ```
 
 Run the React production build:
@@ -118,7 +186,7 @@ venv/bin/python -m pip install pytest
 venv/bin/python -m pytest backend
 ```
 
-## Project Structure
+### Project Structure
 
 ```text
 backend/        Local Python backend for transcription, recording, and model workflows
@@ -129,7 +197,7 @@ src/            React renderer app
 scripts/        Development helper scripts
 ```
 
-## Configuration
+### Configuration
 
 Runtime defaults live in [.env.example](./.env.example). Copy it to `.env` for local development and change values there. Do not commit `.env` or local credentials.
 
@@ -147,7 +215,7 @@ Before opening a pull request, run:
 
 ```bash
 npm run build
-node --test public/meetingDetection.test.js public/sttFallbackPolicy.test.js public/stt/SttRouter.test.js public/llm/LlmRouter.test.js
+npm run test:node
 ```
 
 By contributing, you agree to the contributor terms in [CONTRIBUTING.md](./CONTRIBUTING.md).

@@ -137,6 +137,19 @@ test('paste-last can be seeded and cleared', async () => {
   assert.equal(controller.getLastDictationTranscript(), '');
 });
 
+test('paste reports missing Accessibility access instead of a silent success', async () => {
+  const pasted = [];
+  const controller = createDictationPasteController({
+    postToBackendAsync: async (_path, body) => { pasted.push(body.text); return { status: 'success' }; },
+    isAccessibilityTrusted: () => false,
+  });
+  const result = await controller.pasteDictationTranscript('hello there');
+  assert.equal(result.status, 'error');
+  assert.equal(result.code, 'ACCESSIBILITY_DENIED');
+  assert.deepEqual(pasted, []);
+  assert.equal(controller.getLastDictationTranscript(), 'hello there');
+});
+
 const { transcribeAudioPathWithRouting } = require('./voiceActionPipeline');
 
 test('local transcription reports the language Whisper detected', async () => {
