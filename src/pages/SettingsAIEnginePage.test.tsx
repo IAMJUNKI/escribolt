@@ -149,7 +149,7 @@ test('one table: each workflow row has its Cloud / On this Mac toggle and, in th
 
     expect(within(workflowRow('aiActions')).getByRole('button', { name: 'Change chat model' })).toBeTruthy();
     // Summaries use Team Gateway, which has no key yet, so they run on this Mac and say what is missing.
-    expect(within(workflowRow('summaries')).getByText('Qwen')).toBeTruthy();
+    expect(within(workflowRow('summaries')).getByText('Qwen 2.5')).toBeTruthy();
     expect(screen.getByText(/Set to Cloud, but runs on this Mac for now\. Add a Team Gateway key in AI Engine/)).toBeTruthy();
     expect(screen.getByText('Uses your Deepgram key.')).toBeTruthy();
 });
@@ -228,6 +228,13 @@ test('with Escribolt PRO the speech model is fixed and the chat model offers the
     expect(updateSettings).toHaveBeenCalledWith({ aiEngine: { llmModel: 'atlas' } });
 });
 
+test('on this Mac, the model name opens On-device models, where it is chosen', () => {
+    const { onOpenSettingsTab } = renderPage({ ...settings, localSttModel: 'parakeet-v3' });
+    fireEvent.click(within(workflowRow('dictation')).getByRole('button', { name: 'Parakeet' }));
+    expect(onOpenSettingsTab).toHaveBeenCalledWith('localModels');
+    expect(screen.queryByText('On-device models')).toBeNull();
+});
+
 test('a workflow set to Cloud with no cloud provider is shown as running on this Mac', () => {
     renderPage({
         ...settings,
@@ -235,7 +242,7 @@ test('a workflow set to Cloud with no cloud provider is shown as running on this
         syncSettings: { strictPrivacyMode: false, cloudProcessingOptIns: {} },
     });
     expect(toggle('aiActions', 'Cloud').getAttribute('aria-pressed')).toBe('true');
-    expect(within(workflowRow('aiActions')).getByText('Qwen')).toBeTruthy();
+    expect(within(workflowRow('aiActions')).getByText('Qwen 2.5')).toBeTruthy();
     expect(screen.getByText(/Set to Cloud, but runs on this Mac for now\. Choose a cloud provider above\./)).toBeTruthy();
 });
 

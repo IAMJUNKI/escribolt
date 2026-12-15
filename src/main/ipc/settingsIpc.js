@@ -9,6 +9,7 @@ const {
   normalizeLlmProviderId,
 } = require('../data/byokStore');
 const { isCustomProviderId } = require('../../../public/llm/providerRegistry');
+const { LOCAL_STT_MODELS } = require('../ai/localModelCatalog');
 const {
   PROCESSING_MODE_DEFAULTS,
   PROCESSING_MODE_KEYS,
@@ -298,6 +299,13 @@ function updateUiSettings({
     const modelDef = models.find((model) => model.id === patch.model);
     if (modelDef) {
       postToBackendVoid('/set_model', { model_path: modelDef.path });
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'localSttModel')) {
+    const sttModel = LOCAL_STT_MODELS.find((model) => model.id === patch.localSttModel);
+    if (sttModel && settings.localSttModel !== sttModel.id) {
+      settings.localSttModel = sttModel.id;
+      postToBackendVoid('/set_stt_model', { model_path: sttModel.path });
     }
   }
   if (patch.shortcuts && typeof patch.shortcuts === 'object') {

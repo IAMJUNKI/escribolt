@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlignLeft, Lightbulb, BookOpen, Cloud, Ear, FileText, KeyRound, Keyboard, Lock, Mic, Search, Settings, Sparkles, Trash2, User, Plus, X, ExternalLink, ChevronDown, PanelLeft, PanelLeftInactive, SlidersHorizontal, Loader2, MessageCircle, Send, Upload, Unlink, Folder as FolderGlyph, FolderPlus, MoreHorizontal, Pin, PinOff, Pencil, RefreshCw, SpellCheck, History as HistoryIcon } from 'lucide-react';
+import { AlignLeft, Lightbulb, BookOpen, Cloud, Ear, FileText, HardDrive, KeyRound, Keyboard, Lock, Mic, Search, Settings, Sparkles, Trash2, User, Plus, X, ExternalLink, ChevronDown, PanelLeft, PanelLeftInactive, SlidersHorizontal, Loader2, MessageCircle, Send, Upload, Unlink, Folder as FolderGlyph, FolderPlus, MoreHorizontal, Pin, PinOff, Pencil, RefreshCw, SpellCheck, History as HistoryIcon } from 'lucide-react';
 import {
     Briefcase, Building, Clipboard, Calendar, LayoutList, Award, Trophy, Target, Star, Bookmark, Tag,
     Code, Terminal, Cpu, Database, Globe, Wifi, Key, Shield, Unlock, PenTool, Paintbrush,
@@ -39,8 +39,11 @@ import type {
     ProgressStep,
 } from './components/GlobalAskTab';
 import { formatDurationCompactMs, formatDurationMs, formatTimestampLabel, formatTimeCompact } from './utils/format';
+import { localLlmShortLabel } from './utils/localModels';
 import SettingsGeneralPage from './pages/SettingsGeneralPage';
 import SettingsAIEnginePage from './pages/SettingsAIEnginePage';
+import SettingsLocalModelsPage from './pages/SettingsLocalModelsPage';
+import LocalModelDownloadsWidget from './components/LocalModelDownloadsWidget';
 import SettingsApiKeysPage from './pages/SettingsApiKeysPage';
 import SettingsAccountPage from './pages/SettingsAccountPage';
 import SettingsDictationPage from './pages/SettingsDictationPage';
@@ -952,7 +955,7 @@ function resolveMeetingTranscriptForCopy(
     return String(recording.transcript || '');
 }
 
-const SETTINGS_TAB_KEYS = ['general', 'account', 'dictation', 'recordings', 'dictionary', 'history', 'quickNotes', 'ai', 'apiKeys', 'shortcuts'] as const;
+const SETTINGS_TAB_KEYS = ['general', 'account', 'dictation', 'recordings', 'dictionary', 'history', 'quickNotes', 'ai', 'localModels', 'apiKeys', 'shortcuts'] as const;
 type SettingsTabKey = typeof SETTINGS_TAB_KEYS[number];
 type SettingsTabMeta = {
     key: SettingsTabKey;
@@ -1826,6 +1829,13 @@ export default function DashboardApp() {
                 visible: showAiEngineInSettings,
             },
             {
+                // The models behind workflows set to On this Mac.
+                key: 'localModels',
+                label: 'On-device models',
+                icon: HardDrive,
+                visible: showAiEngineInSettings,
+            },
+            {
                 // Only relevant when the cloud provider is your own API keys.
                 key: 'apiKeys',
                 label: 'API Keys',
@@ -1843,7 +1853,7 @@ export default function DashboardApp() {
         return tabs.filter((tab) => tab.visible);
     }, [showAiEngineInSettings, isByokSettingsMode]);
     useEffect(() => {
-        if (!showAiEngineInSettings && (activeSettingsTab === 'ai' || activeSettingsTab === 'apiKeys')) {
+        if (!showAiEngineInSettings && (activeSettingsTab === 'ai' || activeSettingsTab === 'apiKeys' || activeSettingsTab === 'localModels')) {
             setActiveSettingsTab('general');
         } else if (!isByokSettingsMode && activeSettingsTab === 'apiKeys') {
             setActiveSettingsTab('ai');
@@ -3194,7 +3204,7 @@ export default function DashboardApp() {
     }, [authState.isLoggedIn, authState.plan, settings.mode, settings.aiEngine.llmModel, settings.aiEngine.summaryModel, updateSettings]);
 
     const globalAskModelOptions = useMemo<GlobalAskModelOption[]>(() => {
-        const localModelLabel = settings.model === 'gemma' ? 'Gemma' : 'Qwen';
+        const localModelLabel = localLlmShortLabel(settings.model);
         const selectedAskProvider = settings.aiEngine.llmProvider;
         const effectiveAskMode = settings.processingModes.aiActions === 'local'
             ? 'local'
@@ -4198,15 +4208,18 @@ export default function DashboardApp() {
         setMeetingChatDraft('');
     }, [selectedRecording?.id]);
 
-    const sendMeetingChatMessage = (prompt: string, payload?: GlobalAskSendPayload) => {
+    // `startNewChat`: the ask bar on the meeting page always starts a fresh thread;
+    // only the open chat sheet's composer continues the selected one.
+    const sendMeetingChatMessage = (prompt: string, payload?: GlobalAskSendPayload, options: { startNewChat?: boolean } = {}) => {
         if (!selectedRecording || !selectedMeetingContextId) return;
         const text = String(prompt || '').trim();
         if (!text || meetingChatIsLoading) return;
-        const isNewChat = !selectedMeetingChat;
-        const chatId = isNewChat ? crypto.randomUUID() : selectedMeetingChat.id;
-        const contextOptionIds = isNewChat
-            ? [selectedMeetingContextId]
-            : (selectedMeetingChat.contextOptionIds?.length ? selectedMeetingChat.contextOptionIds : [selectedMeetingContextId]);
+        const continuedChat = options.startNewChat ? null : selectedMeetingChat;
+        const isNewChat = !continuedChat;
+        const chatId = continuedChat ? continuedChat.id : crypto.randomUUID();
+        const contextOptionIds = continuedChat?.contextOptionIds?.length
+            ? continuedChat.contextOptionIds
+            : [selectedMeetingContextId];
         const fallbackModelSelection = selectedGlobalAskModelOption?.selection || { mode: 'auto' as const };
 
         meetingChatIdRef.current = chatId;
@@ -4214,7 +4227,7 @@ export default function DashboardApp() {
         const runtime = beginChatRun({
             chatId,
             isNewChat,
-            priorMessages: meetingChatMessages,
+            priorMessages: isNewChat ? [] : meetingChatMessages,
             text,
             contextOptionIds,
             contextSelection: resolveChatContextSelection(contextOptionIds, payload?.contextSelection),
@@ -7444,8 +7457,8 @@ export default function DashboardApp() {
 	        { key: 'cloud', label: 'Cloud', icon: Cloud },
 	    ];
 
+        // Sync messages, with on-device model downloads under them in the same corner.
         const renderSyncToastStack = () => (
-            syncToasts.length ? (
                 <div className="fixed bottom-5 right-5 z-[170] flex w-[min(360px,calc(100vw-2rem))] flex-col gap-2 pointer-events-none">
                     {syncToasts.map((toast) => {
                         const isError = toast.level === 'error';
@@ -7499,8 +7512,15 @@ export default function DashboardApp() {
                             </div>
                         );
                     })}
+                    <LocalModelDownloadsWidget
+                        hidden={isSettingsModalOpen && activeSettingsTab === 'localModels'}
+                        onUse={(model) => updateSettings(model.kind === 'llm' ? { model: model.id } : { localSttModel: model.id })}
+                        onOpenModels={() => {
+                            setActiveSettingsTab('localModels');
+                            setIsSettingsModalOpen(true);
+                        }}
+                    />
                 </div>
-            ) : null
         );
 
         const renderRecordingNoticeStack = () => {
@@ -11189,7 +11209,7 @@ export default function DashboardApp() {
                                                     ) : null}
                                                     meetingTitle={(selectedRecording.title || '').trim() || 'this meeting'}
                                                     disabled={meetingChatIsLoading}
-                                                    onSend={(prompt) => sendMeetingChatMessage(prompt)}
+                                                    onSend={(prompt) => sendMeetingChatMessage(prompt, undefined, { startNewChat: true })}
                                                     // No "action items" chips while the meeting is still going.
                                                     suggestions={selectedRecording.liveStatus !== 'live'}
                                                     modelOptions={globalAskModelOptions}
@@ -11648,6 +11668,7 @@ export default function DashboardApp() {
                                         <SettingsDictionaryPage
                                             settings={settings}
                                             updateSettings={updateSettings}
+                                            onOpenLocalModels={() => setActiveSettingsTab('localModels')}
                                         />
                                     ) : activeSettingsTab === 'history' ? (
                                         <DictationHistoryPanel />
@@ -11677,6 +11698,8 @@ export default function DashboardApp() {
                                             updateSettings={updateSettings}
                                             refreshRuntime={refreshShortcutsRuntime}
                                         />
+                                    ) : activeSettingsTab === 'localModels' ? (
+                                        <SettingsLocalModelsPage settings={settings} updateSettings={updateSettings} />
                                     ) : activeSettingsTab === 'apiKeys' ? (
                                         <SettingsApiKeysPage
                                             settings={settings}

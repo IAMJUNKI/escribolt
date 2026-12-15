@@ -30,6 +30,14 @@ const {
 } = require('../voice/sttConfig');
 const { toSlug } = require('../utils/format');
 const {
+  DEFAULT_LOCAL_LLM_MODEL_ID,
+  DEFAULT_LOCAL_STT_MODEL_ID,
+  LEGACY_LOCAL_LLM_MODEL_ID,
+  LOCAL_LLM_MODEL_IDS,
+  LOCAL_STT_MODEL_IDS,
+  RETIRED_LOCAL_LLM_MODEL_IDS,
+} = require('../ai/localModelCatalog');
+const {
   deriveDictionaryVocabulary,
   normalizeSpeechDictionary,
 } = require('../voice/speechDictionary');
@@ -150,7 +158,8 @@ function createDefaultSettings({
 } = {}) {
   return {
     mode: 'local',
-    model: 'qwen',
+    model: DEFAULT_LOCAL_LLM_MODEL_ID,
+    localSttModel: DEFAULT_LOCAL_STT_MODEL_ID,
     theme: 'system',
     onboardingCompleted: false,
     productTourVersionSeen: 0,
@@ -224,8 +233,13 @@ function createUserSettingsSchema({
     },
     model: {
       type: 'string',
-      enum: ['qwen', 'gemma'],
+      enum: LOCAL_LLM_MODEL_IDS,
       default: defaultSettings.model,
+    },
+    localSttModel: {
+      type: 'string',
+      enum: LOCAL_STT_MODEL_IDS,
+      default: defaultSettings.localSttModel,
     },
     theme: {
       type: 'string',
@@ -855,6 +869,7 @@ function buildUiSettingsSnapshot({
       ? settings.stickyNoteDefaultColorId
       : defaultSettings.stickyNoteDefaultColorId,
     model: settings.model,
+    localSttModel: settings.localSttModel,
     aiEngine: {
       ...(settings.aiEngine || {}),
       apiKeys: byokMeta,
@@ -931,8 +946,17 @@ function mergeSettings(existing, {
     hasStoredProcessingModes ? existing.processingModes : {},
     'local',
   );
-  if (!['qwen', 'gemma'].includes(merged.model)) {
-    merged.model = defaultSettings.model;
+  // Settings saved before a choice existed keep Qwen 2.5, already on this Mac:
+  // switching would start a multi-GB download unasked. A retired model (Gemma)
+  // moves to the current default.
+  const isExistingInstall = !!(existing && Object.keys(existing).length > 0);
+  if (RETIRED_LOCAL_LLM_MODEL_IDS.includes(merged.model)) {
+    merged.model = DEFAULT_LOCAL_LLM_MODEL_ID;
+  } else if (!LOCAL_LLM_MODEL_IDS.includes(merged.model)) {
+    merged.model = isExistingInstall ? LEGACY_LOCAL_LLM_MODEL_ID : defaultSettings.model;
+  }
+  if (!LOCAL_STT_MODEL_IDS.includes(merged.localSttModel)) {
+    merged.localSttModel = DEFAULT_LOCAL_STT_MODEL_ID;
   }
   merged.theme = normalizeThemePreference(merged.theme);
   if (typeof merged.onboardingCompleted !== 'boolean') {

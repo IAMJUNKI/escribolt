@@ -6,6 +6,8 @@ export type HoverTooltipProps = {
     shortcut?: string;
     disabled?: boolean;
     className?: string;
+    /** Wrap a long label (e.g. a list) at 280px instead of keeping it on one line. */
+    multiline?: boolean;
     children: React.ReactNode;
 };
 
@@ -34,7 +36,7 @@ function readCssVarValue(styles: CSSStyleDeclaration, name: string, fallback: st
     return value || fallback;
 }
 
-export default function HoverTooltip({ label, shortcut, disabled, className, children }: HoverTooltipProps) {
+export default function HoverTooltip({ label, shortcut, disabled, className, multiline = false, children }: HoverTooltipProps) {
     const [isVisible, setIsVisible] = useState(false);
     const [isSuppressed, setIsSuppressed] = useState(false);
     const [renderBelow, setRenderBelow] = useState(false);
@@ -178,7 +180,7 @@ export default function HoverTooltip({ label, shortcut, disabled, className, chi
                         }}
                     >
                         <span
-                            className="flex items-center gap-2 px-2.5 py-1 rounded-md text-[11px] whitespace-nowrap"
+                            className={`flex items-center gap-2 px-2.5 py-1 rounded-md text-[11px] ${multiline ? 'w-max max-w-[280px] whitespace-normal leading-relaxed' : 'whitespace-nowrap'}`}
                             style={{
                                 backgroundColor: palette.background,
                                 border: `1px solid ${palette.border}`,

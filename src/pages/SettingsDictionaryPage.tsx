@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRight, ArrowRightLeft, ArrowUpDown, Check, CaseSensitive, ChevronDown, Eraser, Pencil, Plus, Search, Trash2, Upload, X } from 'lucide-react';
+import { AlertTriangle, ArrowRight, ArrowRightLeft, ArrowUpDown, Check, CaseSensitive, ChevronDown, Eraser, Pencil, Plus, Search, Trash2, Upload, X } from 'lucide-react';
 import type { UiSettings } from '../types';
 import { SettingsPage } from '../components/SettingsLayout';
 import { BUILT_IN_FILLER_WORDS } from '../utils/fillerWords';
@@ -22,6 +22,22 @@ import {
 export interface SettingsDictionaryPageProps {
     settings: UiSettings;
     updateSettings: (patch: Record<string, any>) => Promise<void>;
+    /** Opens Settings > On-device models. */
+    onOpenLocalModels?: () => void;
+}
+
+/**
+ * Parakeet takes no word hints, so Words do nothing for Dictation or Meetings that
+ * run on this Mac with it. Replacements are applied afterwards and still work.
+ */
+function wordsIgnoredOnThisMac(settings: UiSettings): string | null {
+    if (settings.localSttModel !== 'parakeet-v3') return null;
+    const modes = settings.processingModes || ({} as UiSettings['processingModes']);
+    const local = (feature: 'dictation' | 'meetingTranscription') => settings.mode === 'local' || modes[feature] === 'local';
+    if (local('dictation') && local('meetingTranscription')) return 'Dictation and Meetings';
+    if (local('dictation')) return 'Dictation';
+    if (local('meetingTranscription')) return 'Meetings';
+    return null;
 }
 
 type DictionaryFilter = 'all' | 'words' | 'replacements';
@@ -59,7 +75,7 @@ function matchesSearch(entry: DictionaryEntry, query: string): boolean {
     return `${entry.term} ${entry.heardAs || ''}`.toLowerCase().includes(query);
 }
 
-export default function SettingsDictionaryPage({ settings, updateSettings }: SettingsDictionaryPageProps) {
+export default function SettingsDictionaryPage({ settings, updateSettings, onOpenLocalModels }: SettingsDictionaryPageProps) {
     const entries = React.useMemo(
         () => normalizeDictionaryEntries(settings.aiEngine.sttDictionary),
         [settings.aiEngine.sttDictionary],
@@ -317,6 +333,19 @@ export default function SettingsDictionaryPage({ settings, updateSettings }: Set
                 )}
             >
                 <div className="space-y-6">
+                    {wordsIgnoredOnThisMac(settings) ? (
+                        <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-relaxed es-general-text" role="note">
+                            <AlertTriangle size={14} className="mt-px shrink-0 text-amber-600" />
+                            <span>
+                                {wordsIgnoredOnThisMac(settings)} on this Mac {wordsIgnoredOnThisMac(settings)!.includes(' and ') ? 'use' : 'uses'} Parakeet, which ignores Words. Replacements still apply.{' '}
+                                {onOpenLocalModels ? (
+                                    <button type="button" className="font-medium underline underline-offset-2" onClick={onOpenLocalModels}>
+                                        Switch to Whisper
+                                    </button>
+                                ) : 'Switch to Whisper in On-device models'} to use them.
+                            </span>
+                        </div>
+                    ) : null}
                     <div>
                         <div className="grid gap-3 sm:grid-cols-2">
                             {addCard('word')}

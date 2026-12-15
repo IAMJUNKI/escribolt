@@ -78,7 +78,7 @@ export default function ModelStatusPanel({ status, onRetry, retrying = false }: 
 }
 
 /** A small ring: filled to the percent, or spinning when there's no percent. */
-function ProgressRing({ percent }: { percent: number | null }) {
+export function ProgressRing({ percent }: { percent: number | null }) {
     const r = 8;
     const circumference = 2 * Math.PI * r;
     const known = percent !== null;

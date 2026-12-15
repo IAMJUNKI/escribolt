@@ -195,3 +195,35 @@ test('once, device-only storage stops holding Cloud workflows back: those that n
   const cloudStorage = mergeSettings({ ...legacy, syncSettings: { strictPrivacyMode: false, cloudProcessingOptIns: {} } }, mergeOptions(defaults));
   assert.equal(cloudStorage.processingModes.aiActions, 'cloud');
 });
+
+test('a new install starts on Qwen 3.5 and Whisper', () => {
+  const defaults = createDefaultSettings({ openAiAgentModel: 'gpt-5-nano', defaultSyncIntervalMs: 300000 });
+  const merged = mergeSettings({}, mergeOptions(defaults));
+  assert.equal(merged.model, 'qwen35');
+  assert.equal(merged.localSttModel, 'whisper-turbo');
+});
+
+test('an existing install keeps Qwen 2.5, already on the Mac', () => {
+  const defaults = createDefaultSettings({ openAiAgentModel: 'gpt-5-nano', defaultSyncIntervalMs: 300000 });
+  const merged = mergeSettings({ model: 'qwen', onboardingCompleted: true }, mergeOptions(defaults));
+  assert.equal(merged.model, 'qwen');
+  assert.equal(merged.localSttModel, 'whisper-turbo');
+});
+
+test('a saved Gemma choice moves to Qwen 3.5, since Gemma is no longer offered', () => {
+  const defaults = createDefaultSettings({ openAiAgentModel: 'gpt-5-nano', defaultSyncIntervalMs: 300000 });
+  const merged = mergeSettings({ model: 'gemma', onboardingCompleted: true }, mergeOptions(defaults));
+  assert.equal(merged.model, 'qwen35');
+});
+
+test('a saved model choice survives later merges, and an unknown one is repaired', () => {
+  const defaults = createDefaultSettings({ openAiAgentModel: 'gpt-5-nano', defaultSyncIntervalMs: 300000 });
+  const options = mergeOptions(defaults);
+  const chosen = mergeSettings({ model: 'qwen35', localSttModel: 'parakeet-v3' }, options);
+  assert.equal(chosen.model, 'qwen35');
+  assert.equal(chosen.localSttModel, 'parakeet-v3');
+  assert.equal(mergeSettings(chosen, options).localSttModel, 'parakeet-v3');
+  const repaired = mergeSettings({ model: 'llama', localSttModel: 'nope' }, options);
+  assert.equal(repaired.model, 'qwen');
+  assert.equal(repaired.localSttModel, 'whisper-turbo');
+});

@@ -1,6 +1,7 @@
 import React from 'react';
 import type { UiSettings } from '../types';
 import { ModelPickerModal, ModelPickerTrigger, type ModelPickerGroup } from './SettingsModelPicker';
+import { localLlmShortLabel } from '../utils/localModels';
 
 type ProviderCatalog = Record<string, Array<{ id: string; label?: string }>>;
 type ProModelOption = { id: string; label: string; helperText?: string };
@@ -131,7 +132,7 @@ export function getWorkflowModelSummary(
         return { mode: 'byok', providerId, providerLabel: getProviderLabel(settings, providerId), modelId, modelLabel, hasKey: hasProviderKey(settings, providerId) };
     }
     if (isWorkflowLocal || settings.mode === 'local') {
-        const label = settings.model === 'gemma' ? 'Gemma' : 'Qwen';
+        const label = localLlmShortLabel(settings.model);
         return {
             mode: 'local',
             providerId: 'local',

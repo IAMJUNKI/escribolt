@@ -140,7 +140,7 @@ test('with Escribolt PRO the picker offers only the managed models, even while t
     expect(updateSettings).toHaveBeenCalledWith({ aiEngine: { summaryModel: 'atlas' } });
 
     const localSummary = getWorkflowModelSummary('summary', { ...settings, mode: 'local', processingModes: { summaries: 'local' } } as any);
-    expect(localSummary).toMatchObject({ mode: 'local', providerLabel: 'On this Mac', modelLabel: 'Qwen' });
+    expect(localSummary).toMatchObject({ mode: 'local', providerLabel: 'On this Mac', modelLabel: 'Qwen 2.5' });
 });
 
 test('the speech picker sets provider, model and transcription mode together, and links to API Keys for missing keys', () => {

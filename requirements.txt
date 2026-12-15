@@ -4,10 +4,15 @@ python-multipart
 sounddevice==0.5.5
 numpy==2.3.5
 hf_transfer==0.1.9
-transformers>=4.49.0,<5.0.0
+# mlx-lm 0.31 (Qwen3.5 support) needs transformers 5. mlx-audio-plus is installed
+# with --no-deps; its Whisper/Parakeet code does not import transformers.
+transformers>=5.0.0,<6.0.0
 librosa==0.11.0
 pyloudnorm>=0.1.1
-mlx-lm
+mlx==0.30.6
+mlx-lm==0.31.2
+# Parakeet (mlx_audio.stt.models.parakeet) reads its config with dacite.
+dacite
 pyautogui
 keyboard
 pynput

@@ -138,6 +138,10 @@ const {
   createByokController,
 } = require('./ai/byokController');
 const {
+  LOCAL_LLM_MODELS,
+  getLocalSttModel,
+} = require('./ai/localModelCatalog');
+const {
   runByokAnthropicCompletion,
   runByokGeminiCompletion,
 } = require('./ai/providerCompletions');
@@ -2116,10 +2120,8 @@ const {
   shouldRunSync,
 } = syncOperationsController;
 // --- Models ---
-const MODELS = [
-  { label: 'Qwen 2.5 7B (Fast)', id: 'qwen', path: 'mlx-community/Qwen2.5-7B-Instruct-4bit' },
-  { label: 'Gemma 3 12B (Quality)', id: 'gemma', path: 'mlx-community/gemma-3-12b-it-qat-4bit' },
-];
+// Local AI models, chosen in Settings > On-device models (see ai/localModelCatalog.js).
+const MODELS = LOCAL_LLM_MODELS.map(({ label, id, path }) => ({ label, id, path }));
 
 // --- Themes ---
 const THEMES = [
@@ -2174,6 +2176,7 @@ const backendClientController = createBackendClientController({
   waitMs,
   getModels: () => MODELS,
   getSelectedModel: () => selectedModel,
+  getSelectedSttModelPath: () => getLocalSttModel(settings && settings.localSttModel).path,
   getActiveSessionId: () => activeSessionId,
 });
 const {
@@ -2530,6 +2533,7 @@ app.whenReady().then(async () => {
   });
   registerMainIpcHandlers({
     ipcMain,
+    postToBackendAsync,
     userSettingsStore,
     notesData,
     recordingsData,

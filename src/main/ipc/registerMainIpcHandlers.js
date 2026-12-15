@@ -38,6 +38,9 @@ const {
   registerRuntimeIpc,
 } = require('./runtimeIpc');
 const {
+  registerLocalModelsIpc,
+} = require('./localModelsIpc');
+const {
   registerSettingsIpc,
 } = require('./settingsIpc');
 const {
@@ -61,6 +64,7 @@ const {
 
 function registerMainIpcHandlers({
   ipcMain,
+  postToBackendAsync,
   userSettingsStore,
   notesData,
   recordingsData,
@@ -574,6 +578,12 @@ function registerMainIpcHandlers({
     getSettings,
     getAuthState,
     listByokKeyStatus,
+  });
+
+  registerLocalModelsIpc({
+    ipcMain,
+    getSettings,
+    postToBackendAsync,
   });
 
   registerRuntimeIpc({

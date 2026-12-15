@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 # Runtime tuning
 LOCAL_STT_ENGINE = "mlx-audio-plus"
 LOCAL_STT_MODEL = os.getenv("ESCRIBOLT_LOCAL_STT_MODEL", "mlx-community/whisper-large-v3-turbo-4bit")
+DEFAULT_LOCAL_LLM_MODEL = "mlx-community/Qwen3.5-4B-MLX-4bit"
 WHISPER_LANGUAGE_ALIASES = {
     "zh-hans": "zh",
     "zh-hant": "zh",
@@ -115,7 +116,7 @@ _local_llm_status = {
     "warming": False,
     "message": "Local AI model has not been loaded in this app session yet.",
     "stage": "idle",
-    "model": "mlx-community/Qwen2.5-7B-Instruct-4bit",
+    "model": DEFAULT_LOCAL_LLM_MODEL,
     "runtimeImported": False,
     "modelLoaded": False,
     "startedAt": None,
@@ -226,12 +227,21 @@ def end_model_activity():
     mark_model_activity()
 
 
+_local_stt_model_path = LOCAL_STT_MODEL
+_local_model_manager = None
+
+
+def get_local_stt_model_path():
+    """The speech model chosen in Settings (or ESCRIBOLT_LOCAL_STT_MODEL until the app sends one)."""
+    return _local_stt_model_path
+
+
 def get_transcriber():
     global transcriber
     if transcriber is None:
         from .transcriber import Transcriber
         print("[main] Initializing shared Transcriber runtime...")
-        transcriber = Transcriber(model_path=LOCAL_STT_MODEL)
+        transcriber = Transcriber(model_path=get_local_stt_model_path())
     return transcriber
 
 
@@ -274,7 +284,7 @@ def get_local_stt_runtime_status():
 
     status.update(flags)
     status["engine"] = status.get("engine") or LOCAL_STT_ENGINE
-    status["model"] = LOCAL_STT_MODEL
+    status["model"] = get_local_stt_model_path()
     if status.get("status") != "error" and flags["modelLoaded"]:
         status["status"] = "ready"
         status["available"] = True
@@ -305,7 +315,7 @@ def _run_local_stt_warmup():
             message=message,
             stage=stage,
             engine=LOCAL_STT_ENGINE,
-            model=LOCAL_STT_MODEL,
+            model=get_local_stt_model_path(),
             warmupRan=False,
             durationMs=elapsed_ms,
             # Only the download stage has byte progress; other stages clear it.
@@ -322,6 +332,10 @@ def _run_local_stt_warmup():
             raise RuntimeError("Local transcriber does not support warm-up")
         warm(on_status=report_warmup_status)
         duration_ms = round((time.monotonic() - started) * 1000.0, 2)
+        if runtime is not transcriber:
+            # The speech model was switched during warm-up; /set_stt_model already reset the status.
+            print("[runtime-local-stt] warmup finished for a speech model that is no longer selected")
+            return
         flags = _transcriber_runtime_flags()
         _set_local_stt_status(
             status="ready",
@@ -331,7 +345,7 @@ def _run_local_stt_warmup():
             stage="ready",
             progress=None,
             engine=flags["engine"],
-            model=LOCAL_STT_MODEL,
+            model=get_local_stt_model_path(),
             warmupRan=flags["warmupRan"],
             completedAt=round(time.time(), 3),
             durationMs=duration_ms,
@@ -348,7 +362,7 @@ def _run_local_stt_warmup():
             stage="error",
             progress=None,
             engine=LOCAL_STT_ENGINE,
-            model=LOCAL_STT_MODEL,
+            model=get_local_stt_model_path(),
             warmupRan=False,
             completedAt=round(time.time(), 3),
             durationMs=duration_ms,
@@ -370,7 +384,7 @@ def start_local_stt_warmup(background=True):
                 **dict(_local_stt_status),
                 **_transcriber_runtime_flags(),
                 "engine": LOCAL_STT_ENGINE,
-                "model": LOCAL_STT_MODEL,
+                "model": get_local_stt_model_path(),
             }
         _local_stt_status.update(
             status="warming",
@@ -379,7 +393,7 @@ def start_local_stt_warmup(background=True):
             message="Preparing local speech for this app session. If the model is already installed, this usually takes 10-40 seconds while MLX loads weights and runs a warm-up pass.",
             stage="starting",
             engine=LOCAL_STT_ENGINE,
-            model=LOCAL_STT_MODEL,
+            model=get_local_stt_model_path(),
             warmupRan=False,
             startedAt=round(time.time(), 3),
             completedAt=None,
@@ -409,7 +423,7 @@ def get_enhancer():
 def get_local_llm_model_path():
     if enhancer is not None and getattr(enhancer, "model_path", None):
         return enhancer.model_path
-    return _local_llm_status.get("model") or "mlx-community/Qwen2.5-7B-Instruct-4bit"
+    return _local_llm_status.get("model") or DEFAULT_LOCAL_LLM_MODEL
 
 
 def _enhancer_runtime_flags():
@@ -1049,6 +1063,93 @@ def set_model(req: ModelRequest):
     )
     # Model will load lazily on first local completion request
     return {"status": "ok", "model": req.model_path}
+
+
+@app.post("/set_stt_model")
+def set_stt_model(req: ModelRequest):
+    """Switch the local speech model (Whisper or Parakeet). It loads on the next transcription or warm-up."""
+    global transcriber, _local_stt_model_path
+    model_path = str(req.model_path or "").strip()
+    if not model_path:
+        return {"status": "error", "message": "model_path is required"}
+    if model_path == _local_stt_model_path:
+        return {"status": "ok", "model": model_path, "changed": False}
+
+    print(f"Switching speech model to: {model_path}")
+    previous = transcriber
+    _local_stt_model_path = model_path
+    transcriber = None
+    if previous is not None and hasattr(previous, "release_resources"):
+        try:
+            # Waits for a transcription in flight to finish; that one keeps the old model.
+            previous.release_resources()
+        except Exception as error:
+            print(f"[main] Failed to release previous speech model: {error}")
+    _set_local_stt_status(
+        status="idle",
+        available=False,
+        warming=False,
+        message="Local speech runtime has not been loaded in this app session yet.",
+        stage="idle",
+        model=model_path,
+        warmupRan=False,
+        startedAt=None,
+        completedAt=None,
+        durationMs=None,
+        progress=None,
+    )
+    return {"status": "ok", "model": model_path, "changed": True}
+
+
+def _active_local_model_paths():
+    return [path for path in (get_local_llm_model_path(), get_local_stt_model_path()) if path]
+
+
+def get_local_model_manager():
+    global _local_model_manager
+    if _local_model_manager is None:
+        from .local_models import LocalModelManager
+        _local_model_manager = LocalModelManager()
+    return _local_model_manager
+
+
+class LocalModelIdRequest(BaseModel):
+    id: str
+
+
+@app.get("/runtime/local-models")
+@app.post("/runtime/local-models")
+def list_local_models():
+    return {
+        "status": "ok",
+        "models": get_local_model_manager().list_models(active_paths=_active_local_model_paths()),
+        "activeLlm": get_local_llm_model_path(),
+        "activeStt": get_local_stt_model_path(),
+    }
+
+
+@app.post("/runtime/local-models/download")
+def download_local_model(req: LocalModelIdRequest):
+    return get_local_model_manager().start_download(req.id)
+
+
+@app.post("/runtime/local-models/cancel")
+def cancel_local_model_download(req: LocalModelIdRequest):
+    """Stop a model download and delete the files it left."""
+    try:
+        return get_local_model_manager().cancel_download(req.id, active_paths=_active_local_model_paths())
+    except OSError as error:
+        return {"status": "error", "message": f"Stopped the download, but could not delete its files: {error}"}
+
+
+@app.post("/runtime/local-models/delete")
+def delete_local_model(req: LocalModelIdRequest):
+    if _active_model_jobs > 0:
+        return {"status": "error", "message": "A model is working right now. Try again in a moment."}
+    try:
+        return get_local_model_manager().delete(req.id, active_paths=_active_local_model_paths())
+    except OSError as error:
+        return {"status": "error", "message": f"Could not remove the model: {error}"}
 
 
 class TranscribeRequest(BaseModel):

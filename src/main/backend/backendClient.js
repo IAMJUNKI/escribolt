@@ -160,6 +160,8 @@ async function postToBackendRawWithRecovery(urlPath, body, options = {}, {
   isPackaged = false,
   readyTimeoutMs = 30000,
   restartReadyTimeoutMs = 60000,
+  // A restarted backend starts on its default models; this sends the saved ones again.
+  afterRestart = async () => {},
   logger = console,
 } = {}) {
   const shouldEnsureReady = options.ensureReady !== false;
@@ -176,6 +178,11 @@ async function postToBackendRawWithRecovery(urlPath, body, options = {}, {
         restart: isPackaged,
         timeoutMs: restartReadyTimeoutMs,
       });
+      try {
+        await afterRestart();
+      } catch (syncError) {
+        logger.warn('Could not restore model choices after the backend restarted:', syncError.message);
+      }
       return await requestRaw(urlPath, body);
     }
     throw error;
@@ -432,18 +439,20 @@ function disarmDictationCapture({
 function syncSettingsToBackend({
   models = [],
   selectedModel,
+  sttModelPath = null,
   postToBackendAsync: postBackendAsync,
   logger = console,
 } = {}) {
+  const post = (urlPath, body) => postBackendAsync(urlPath, body).catch((error) => {
+    logger.error(`Backend ${urlPath} error:`, error.message);
+    return null;
+  });
   const model = models.find((candidate) => candidate.id === selectedModel);
-  if (model) {
-    return postBackendAsync('/set_model', { model_path: model.path })
-      .catch((error) => {
-        logger.error('Backend /set_model error:', error.message);
-        return null;
-      });
-  }
-  return Promise.resolve(null);
+  const requests = [];
+  if (model) requests.push(post('/set_model', { model_path: model.path }));
+  if (sttModelPath) requests.push(post('/set_stt_model', { model_path: sttModelPath }));
+  if (!requests.length) return Promise.resolve(null);
+  return Promise.all(requests).then((results) => results[0]);
 }
 
 function createBackendClientController({
@@ -461,6 +470,7 @@ function createBackendClientController({
   waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   getModels = () => [],
   getSelectedModel = () => null,
+  getSelectedSttModelPath = () => null,
   getActiveSessionId = () => null,
   logger = console,
 } = {}) {
@@ -506,6 +516,14 @@ function createBackendClientController({
       isPackaged,
       readyTimeoutMs: backendReadyTimeoutMs,
       restartReadyTimeoutMs: backendRestartReadyTimeoutMs,
+      // Straight requests, without recovery, so a failing restart can't loop.
+      afterRestart: () => syncSettingsToBackend({
+        models: getModels(),
+        selectedModel: getSelectedModel(),
+        sttModelPath: getSelectedSttModelPath(),
+        postToBackendAsync: controllerRequestBackendPostRaw,
+        logger,
+      }),
       logger,
     });
   }
@@ -556,6 +574,7 @@ function createBackendClientController({
     return syncSettingsToBackend({
       models: getModels(),
       selectedModel: getSelectedModel(),
+      sttModelPath: getSelectedSttModelPath(),
       postToBackendAsync: controllerPostToBackendAsync,
       logger,
     });

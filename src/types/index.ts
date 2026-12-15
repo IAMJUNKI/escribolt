@@ -68,7 +68,10 @@ export interface UiSettings {
     recordingConsentGranted?: boolean;
     stickyNoteDefaultPlacement: StickyNoteDefaultPlacement;
     stickyNoteDefaultColorId: StickyNoteColorId;
-    model: 'qwen' | 'gemma';
+    /** On-device AI model (see src/utils/localModels.ts). */
+    model: 'qwen35' | 'qwen';
+    /** On-device speech model. */
+    localSttModel?: 'parakeet-v3' | 'whisper-turbo';
     aiEngine: {
         sttProvider: SttProvider;
         sttModel: string;

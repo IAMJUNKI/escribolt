@@ -2,9 +2,60 @@ import gc
 import importlib
 import os
 
-# Gemma 3 12B QAT 4-bit — best quality that fits M4 16GB alongside Whisper
-# DEFAULT_MODEL = "mlx-community/gemma-3-12b-it-qat-4bit"
-DEFAULT_MODEL = "mlx-community/Qwen2.5-7B-Instruct-4bit"
+# The app sends the model chosen in Settings through /set_model; this is only the
+# fallback until it does. Choices live in backend/local_models.py.
+DEFAULT_MODEL = "mlx-community/Qwen3.5-4B-MLX-4bit"
+
+# Approximate first-download sizes, for the setup message.
+MODEL_DOWNLOAD_SIZES = {
+    "qwen3.5-4b": "about 3 GB",
+    "qwen2.5-7b": "about 4 GB",
+}
+
+THINK_OPEN = "<think>"
+THINK_CLOSE = "</think>"
+
+
+def strip_think_blocks(chunks):
+    """Drop a leading <think>...</think> block from a stream of text chunks.
+
+    Qwen3.5 is asked not to think (enable_thinking=False), but a model that
+    thinks anyway must not paste its reasoning into the user's text.
+    """
+    buffer = ""
+    state = "start"  # start -> (thinking ->) passthrough
+    for chunk in chunks:
+        if state == "passthrough":
+            yield chunk
+            continue
+        buffer += chunk
+        if state == "start":
+            stripped = buffer.lstrip()
+            if not stripped:
+                continue
+            if THINK_OPEN.startswith(stripped) and len(stripped) < len(THINK_OPEN):
+                continue  # could still become "<think>"
+            if stripped.startswith(THINK_OPEN):
+                state = "thinking"
+                buffer = stripped[len(THINK_OPEN):]
+            else:
+                state = "passthrough"
+                yield buffer
+                buffer = ""
+                continue
+        if state == "thinking":
+            end = buffer.find(THINK_CLOSE)
+            if end < 0:
+                # Keep only what could hold the start of "</think>".
+                buffer = buffer[-len(THINK_CLOSE):]
+                continue
+            rest = buffer[end + len(THINK_CLOSE):].lstrip()
+            state = "passthrough"
+            buffer = ""
+            if rest:
+                yield rest
+    if state == "start" and buffer.strip():
+        yield buffer
 
 class Enhancer:
     def __init__(self, model_path=DEFAULT_MODEL):
@@ -42,11 +93,18 @@ class Enhancer:
 
     def _model_display_name(self):
         normalized = str(self.model_path or "").lower()
+        if "qwen3.5" in normalized:
+            return "Qwen 3.5"
         if "qwen" in normalized:
             return "Qwen"
-        if "gemma" in normalized:
-            return "Gemma"
         return "the local AI model"
+
+    def _model_download_size(self):
+        normalized = str(self.model_path or "").lower()
+        for key, size in MODEL_DOWNLOAD_SIZES.items():
+            if key in normalized:
+                return size
+        return None
 
     def is_model_loaded(self):
         return self.model is not None and self.tokenizer is not None
@@ -72,9 +130,9 @@ class Enhancer:
             model_name = self._model_display_name()
             if cached:
                 loading_message = f"Loading cached {model_name} model. This can take a moment."
-            elif model_name == "Qwen":
+            elif self._model_download_size():
                 loading_message = (
-                    "Downloading Qwen (about 4 GB) for first-time setup. "
+                    f"Downloading {model_name} ({self._model_download_size()}) for first-time setup. "
                     "This can take several minutes. Keep Escribolt open and connected to the internet."
                 )
             else:
@@ -94,22 +152,25 @@ class Enhancer:
             self.load_model(on_status=on_status)
             self._ensure_stream_runtime()
 
+            # enable_thinking=False turns off Qwen3.5's reasoning; templates without it ignore it.
             prompt_text = self.tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
+                messages, tokenize=False, add_generation_prompt=True, enable_thinking=False,
             )
 
-            # Stream generation
-            for response in self._stream_generate_fn(
-                self.model,
-                self.tokenizer,
-                prompt=prompt_text,
-                max_tokens=max_tokens,
-            ):
-                text = response.text if hasattr(response, 'text') else str(response)
-                # Filter out special tokens or chat boundaries
-                if '<|' in text or 'im_end' in text or 'im_start' in text or '<|im_end|>' in text:
-                    continue
-                yield text
+            def raw_chunks():
+                for response in self._stream_generate_fn(
+                    self.model,
+                    self.tokenizer,
+                    prompt=prompt_text,
+                    max_tokens=max_tokens,
+                ):
+                    text = response.text if hasattr(response, 'text') else str(response)
+                    # Filter out special tokens or chat boundaries
+                    if '<|' in text or 'im_end' in text or 'im_start' in text or '<|im_end|>' in text:
+                        continue
+                    yield text
+
+            yield from strip_think_blocks(raw_chunks())
 
         except Exception as e:
             print(f"Local stream completion error: {e}")

@@ -69,7 +69,7 @@ export function formatMegabytes(bytes: number): string {
     return mb >= 100 ? `${Math.round(mb)} MB` : `${mb.toFixed(1)} MB`;
 }
 
-function formatTimeLeft(seconds: number | null): string | null {
+export function formatTimeLeft(seconds: number | null): string | null {
     if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return null;
     if (seconds < 50) return 'less than a minute left';
     const minutes = Math.round(seconds / 60);
@@ -77,7 +77,7 @@ function formatTimeLeft(seconds: number | null): string | null {
 }
 
 /** Download speed from the last ~12 seconds of samples, as seconds left. */
-function useSecondsLeft(progress: ModelDownloadProgress | null, active: boolean): number | null {
+export function useSecondsLeft(progress: ModelDownloadProgress | null, active: boolean): number | null {
     const samples = useRef<Array<{ t: number; bytes: number }>>([]);
     const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
     const downloaded = progress?.downloadedBytes ?? null;

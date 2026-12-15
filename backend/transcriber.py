@@ -1,4 +1,5 @@
 import fnmatch
+import functools
 import gc
 import importlib
 import json
@@ -47,6 +48,16 @@ MODEL_DOWNLOAD_PATTERNS = (
     "*.yaml",
 )
 MODEL_DOWNLOAD_PROGRESS_INTERVAL_SECONDS = 0.5
+# Parakeet attends over the whole input, so long recordings are decoded in
+# overlapping windows. On a 3-minute Spanish/English test, 30 s windows kept
+# 465 words where 120 s windows kept 281 and one pass kept 193 (Whisper: 694).
+# The speech model types the app bundles. mlx_audio works out a model's type by
+# listing the folders in mlx_audio/stt/models, but the packaged app keeps that
+# code in an archive: only folders that ship data files (Whisper's) exist on
+# disk, so Parakeet would fail with "Model type None not supported".
+BUNDLED_STT_MODEL_TYPES = ("whisper", "parakeet")
+PARAKEET_CHUNK_SECONDS = 30.0
+PARAKEET_OVERLAP_SECONDS = 5.0
 
 REPETITION_MAX_PHRASE_WORDS = 8
 REPETITION_MIN_REPEATS_SINGLE_WORD = 5
@@ -94,6 +105,65 @@ def collapse_repetition_loops(text):
     if not changed:
         return text
     return " ".join(out)
+
+
+# Whisper always encodes 30 s windows. Plain dictation decodes without
+# timestamps (much faster), but then Whisper can only advance a whole window, so
+# longer audio is cut beforehand at its quietest moment instead of mid-word.
+WHISPER_SAMPLE_RATE = 16000
+WHISPER_WINDOW_SECONDS = 30.0
+SILENCE_SPLIT_MIN_CHUNK_SECONDS = 10.0
+SILENCE_SPLIT_FRAME_SECONDS = 0.03
+SILENCE_SPLIT_SMOOTH_SECONDS = 0.3
+SILENCE_SPLIT_TIE_RATIO = 1.15
+# mlx_audio Whisper generate() defaults, repeated where Escribolt decodes a window itself.
+WHISPER_FALLBACK_TEMPERATURES = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+WHISPER_SHORT_FALLBACK_TEMPERATURES = (0.0, 0.5, 1.0)  # windows under 2 s
+WHISPER_COMPRESSION_RATIO_THRESHOLD = 2.4
+WHISPER_LOGPROB_THRESHOLD = -1.0
+WHISPER_NO_SPEECH_THRESHOLD = 0.6
+
+
+def find_silence_split_points(
+    audio,
+    sample_rate=WHISPER_SAMPLE_RATE,
+    max_chunk_seconds=WHISPER_WINDOW_SECONDS,
+    min_chunk_seconds=SILENCE_SPLIT_MIN_CHUNK_SECONDS,
+):
+    """Sample offsets that cut `audio` into chunks no longer than max_chunk_seconds.
+
+    Each cut is at the quietest moment (smoothed RMS) between min_chunk_seconds and
+    max_chunk_seconds after the previous cut. Among moments nearly as quiet as the
+    quietest, the latest wins, so chunks stay long and there are fewer of them.
+    """
+    import numpy as np
+
+    total = int(len(audio))
+    max_len = int(max_chunk_seconds * sample_rate)
+    if total <= max_len:
+        return []
+
+    frame = max(1, int(SILENCE_SPLIT_FRAME_SECONDS * sample_rate))
+    n_frames = total // frame
+    frames = np.asarray(audio[: n_frames * frame], dtype=np.float32).reshape(n_frames, frame)
+    energy = np.sqrt(np.mean(np.square(frames), axis=1))
+    width = max(1, int(round(SILENCE_SPLIT_SMOOTH_SECONDS / SILENCE_SPLIT_FRAME_SECONDS)))
+    smooth = np.convolve(energy, np.ones(width) / width, mode="same")
+
+    cuts = []
+    pos = 0
+    while total - pos > max_len:
+        lo = (pos + int(min_chunk_seconds * sample_rate)) // frame
+        hi = (pos + max_len) // frame
+        window = smooth[lo:hi]
+        if window.size == 0:
+            cut = pos + max_len
+        else:
+            quiet = np.nonzero(window <= window.min() * SILENCE_SPLIT_TIE_RATIO + 1e-7)[0]
+            cut = min((lo + int(quiet[-1])) * frame + frame // 2, pos + max_len)
+        cuts.append(cut)
+        pos = cut
+    return cuts
 
 
 class Transcriber:
@@ -184,6 +254,9 @@ class Transcriber:
     def _is_whisper_model(self):
         return "whisper" in str(self.model_path or "").lower()
 
+    def _is_parakeet_model(self):
+        return "parakeet" in str(self.model_path or "").lower()
+
     def _use_direct_cached_whisper_loader(self):
         return os.environ.get("ESCRIBOLT_USE_DIRECT_WHISPER_CACHE", "0") == "1"
 
@@ -207,6 +280,42 @@ class Transcriber:
         except ImportError:
             import whisper_timing  # backend/ on sys.path instead of the package
         whisper_timing.install_whisper_timing()
+
+    @staticmethod
+    def _install_tokenizer_cache():
+        """Cache mlx_audio's Whisper tiktoken encoding between calls.
+
+        Upstream rebuilds it from the ~50k-line vocab file twice per generate()
+        call, about 0.25 s per dictation on an M4. The encoding is immutable.
+        """
+        try:
+            tokenizer_module = importlib.import_module("mlx_audio.stt.models.whisper.tokenizer")
+        except Exception as error:
+            print(f"[transcriber] tokenizer cache skipped: {error}")
+            return
+        original = getattr(tokenizer_module, "get_encoding", None)
+        if not callable(original) or getattr(original, "_escribolt_cached", False):
+            return
+        cached = functools.lru_cache(maxsize=4)(original)
+        cached._escribolt_cached = True
+        tokenizer_module.get_encoding = cached
+
+    @staticmethod
+    def _install_bundled_model_types(stt_utils):
+        """Let mlx_audio find every bundled model type, even with no folder on disk."""
+        original = getattr(stt_utils, "get_available_models", None)
+        if not callable(original) or getattr(original, "_escribolt_bundled", False):
+            return
+
+        def get_available_models():
+            try:
+                found = list(original())
+            except Exception:
+                found = []
+            return found + [name for name in BUNDLED_STT_MODEL_TYPES if name not in found]
+
+        get_available_models._escribolt_bundled = True
+        stt_utils.get_available_models = get_available_models
 
     @staticmethod
     def _install_resample_fallback(stt_utils):
@@ -312,6 +421,8 @@ class Transcriber:
                 self._install_whisper_timing()
                 self._mlx_audio_stt_utils = importlib.import_module("mlx_audio.stt.utils")
                 self._install_resample_fallback(self._mlx_audio_stt_utils)
+                self._install_bundled_model_types(self._mlx_audio_stt_utils)
+                self._install_tokenizer_cache()
                 self._runtime_failure = None
             except Exception as error:
                 self._mark_runtime_failure(error)
@@ -373,7 +484,11 @@ class Transcriber:
         return total or None
 
     def _model_cache_blobs_dir(self, hub):
-        constants = getattr(hub, "constants", None)
+        # huggingface_hub 1.x+ no longer exposes `constants` as a package attribute.
+        try:
+            constants = importlib.import_module("huggingface_hub.constants")
+        except ImportError:
+            constants = getattr(hub, "constants", None)
         cache_root = getattr(constants, "HF_HUB_CACHE", None)
         if not cache_root:
             return None
@@ -631,11 +746,151 @@ class Transcriber:
             })
         return segments
 
+    @staticmethod
+    def _read_long_audio_for_splitting(audio_path):
+        """Mono 16 kHz samples when the file is longer than one Whisper window.
+
+        Returns (samples, True) for long audio, (None, True) for audio that fits in
+        one window, and (None, False) when the file can't be inspected, so the
+        caller keeps Whisper's own timestamp-based windowing.
+        """
+        try:
+            import soundfile as sf
+
+            info = sf.info(audio_path)
+            if info.samplerate != WHISPER_SAMPLE_RATE:
+                return None, False
+            if info.frames <= int(WHISPER_WINDOW_SECONDS * WHISPER_SAMPLE_RATE):
+                return None, True
+            data, _ = sf.read(audio_path, dtype="float32", always_2d=True)
+            return data.mean(axis=1).astype("float32", copy=False), True
+        except Exception as error:
+            print(f"[transcriber] silence split skipped: {error}")
+            return None, False
+
+    def _generate_plain_text(self, generate, audio_path, kwargs):
+        """Transcribe for text only, skipping Whisper timestamps when it's safe.
+
+        With timestamps Whisper decodes an extra 30 s window for the last fraction
+        of a second after the final timestamp, and that near-empty window often
+        triggers temperature fallback (hallucinated retries): 1.4 s+ per
+        dictation on an M4. Without them it can only jump whole windows, so audio
+        longer than one window is first cut at silences and decoded chunk by chunk.
+        With no language set, the first window detects it in the same encoder
+        pass it decodes with (see _detect_and_decode_one_window).
+        """
+        samples, can_skip_timestamps = self._read_long_audio_for_splitting(audio_path)
+        if not can_skip_timestamps:
+            return generate(audio_path, **kwargs)
+
+        fast_kwargs = {**kwargs, "without_timestamps": True}
+        model = getattr(generate, "__self__", None)
+
+        def decode_window(audio):
+            if "language" not in fast_kwargs and self._can_decode_windows_directly(model):
+                try:
+                    return self._detect_and_decode_one_window(model, audio, fast_kwargs.get("initial_prompt"))
+                except Exception as error:
+                    print(f"[transcriber] single-pass language detection skipped: {type(error).__name__}: {error}")
+            return generate(audio, **fast_kwargs)
+
+        if samples is None:
+            return decode_window(audio_path)
+
+        bounds = [0, *find_silence_split_points(samples), len(samples)]
+        texts = []
+        language = None
+        for start, end in zip(bounds, bounds[1:]):
+            chunk_result = decode_window(samples[start:end])
+            text = chunk_result.get("text") if isinstance(chunk_result, dict) else getattr(chunk_result, "text", chunk_result)
+            if isinstance(text, str) and text.strip():
+                texts.append(text.strip())
+            language = language or self._extract_language(chunk_result)
+            if language and "language" not in fast_kwargs:
+                # Detect once; every chunk is the same speaker and recording.
+                fast_kwargs["language"] = language
+        return {"text": " ".join(texts), "language": language}
+
+    @staticmethod
+    def _can_decode_windows_directly(model):
+        return (
+            callable(getattr(model, "decode", None))
+            and getattr(model, "is_multilingual", False) is True
+            and getattr(model, "dims", None) is not None
+        )
+
+    @staticmethod
+    def _encode_whisper_prompt(model, text):
+        tokenizer_module = importlib.import_module("mlx_audio.stt.models.whisper.tokenizer")
+        tokenizer = tokenizer_module.get_tokenizer(
+            model.is_multilingual,
+            num_languages=model.num_languages,
+            model_path=getattr(model, "_model_path", None),
+        )
+        return tokenizer.encode(" " + text.strip())
+
+    def _detect_and_decode_one_window(self, model, audio, initial_prompt=None):
+        """Detect the language and transcribe one <=30 s window with a single encoder pass.
+
+        mlx_audio's generate() runs the encoder once to detect the language, discards
+        it, then runs it again to decode the same window: about 1 s extra per
+        auto-detect dictation on an M4. Whisper's decoder can detect the language
+        from the features it decodes with, so this calls model.decode() directly
+        and repeats what generate() does around it for one window without
+        timestamps: the vocabulary prompt, temperature fallback and silence skip.
+        """
+        audio_module = importlib.import_module("mlx_audio.stt.models.whisper.audio")
+        decoding_module = importlib.import_module("mlx_audio.stt.models.whisper.decoding")
+        n_frames = audio_module.N_FRAMES
+
+        mel = audio_module.log_mel_spectrogram(audio, n_mels=model.dims.n_mels, padding=audio_module.N_SAMPLES)
+        content_frames = mel.shape[-2] - n_frames
+        # The window padded with real silence, as generate() detects the language on.
+        # (generate() decodes a copy padded with zeros instead; detecting on that one
+        # flipped a Spanish test recording to Galician, which was 52/46 either way.)
+        segment = mel[:n_frames].astype(model.dtype)
+        duration = content_frames * audio_module.HOP_LENGTH / audio_module.SAMPLE_RATE
+
+        prompt = self._encode_whisper_prompt(model, initial_prompt) if initial_prompt else None
+        temperatures = WHISPER_FALLBACK_TEMPERATURES if duration >= 2.0 else WHISPER_SHORT_FALLBACK_TEMPERATURES
+        language = None
+        result = None
+        for temperature in temperatures:
+            options = decoding_module.DecodingOptions(
+                language=language,
+                temperature=temperature,
+                without_timestamps=True,
+                prompt=prompt,
+            )
+            result = model.decode(segment, options)
+            # Retries keep the language the first attempt detected, like generate().
+            language = language or result.language
+            needs_fallback = (
+                result.compression_ratio > WHISPER_COMPRESSION_RATIO_THRESHOLD
+                or result.avg_logprob < WHISPER_LOGPROB_THRESHOLD
+            )
+            if result.no_speech_prob > WHISPER_NO_SPEECH_THRESHOLD:
+                needs_fallback = False  # silence
+            if not needs_fallback:
+                break
+
+        is_silence = (
+            result.no_speech_prob > WHISPER_NO_SPEECH_THRESHOLD
+            and result.avg_logprob <= WHISPER_LOGPROB_THRESHOLD
+        )
+        return {"text": "" if is_silence else result.text, "language": result.language}
+
     def _transcribe_audio(self, audio_path, language=None, warmup=False, on_status=None, initial_prompt=None, with_segments=False, include_language=False):
         model = self._ensure_model(on_status=on_status)
         generate = getattr(model, "generate", None)
         if not callable(generate):
             raise TranscriberRuntimeError("mlx_audio STT model.generate is unavailable")
+
+        if self._is_parakeet_model():
+            return self._transcribe_parakeet(
+                generate, audio_path, warmup=warmup, on_status=on_status,
+                with_segments=with_segments, include_language=include_language,
+            )
 
         kwargs = {"verbose": False}
         if not warmup:
@@ -656,7 +911,10 @@ class Transcriber:
             )
         transcribe_audio_path, cleanup_audio_path = self._preprocess_audio_for_whisper(audio_path, warmup=warmup)
         try:
-            result = generate(transcribe_audio_path, **kwargs)
+            if with_segments or warmup:
+                result = generate(transcribe_audio_path, **kwargs)
+            else:
+                result = self._generate_plain_text(generate, transcribe_audio_path, kwargs)
         finally:
             if cleanup_audio_path:
                 try:
@@ -679,6 +937,64 @@ class Transcriber:
         if include_language:
             return self._extract_text(result), self._extract_language(result)
         return self._extract_text(result)
+
+    @staticmethod
+    def _parakeet_segments(result):
+        """Parakeet sentences in the shape Whisper segments use, with words rebuilt from subword tokens."""
+        segments = []
+        for sentence in getattr(result, "sentences", None) or []:
+            words = []
+            current = None
+            for token in getattr(sentence, "tokens", None) or []:
+                piece = str(getattr(token, "text", "") or "")
+                if not piece:
+                    continue
+                start = float(getattr(token, "start", 0.0))
+                end = float(getattr(token, "end", start))
+                if current is None or piece.startswith(" "):
+                    if current is not None:
+                        words.append(current)
+                    current = {"word": piece, "start": start, "end": end}
+                else:
+                    current["word"] += piece
+                    current["end"] = end
+            if current is not None:
+                words.append(current)
+            segments.append({
+                "start": float(getattr(sentence, "start", 0.0)),
+                "end": float(getattr(sentence, "end", 0.0)),
+                "text": collapse_repetition_loops(str(getattr(sentence, "text", "")).strip()),
+                "words": words,
+            })
+        return segments
+
+    def _transcribe_parakeet(self, generate, audio_path, warmup=False, on_status=None, with_segments=False, include_language=False):
+        """Parakeet detects the language itself and takes no vocabulary prompt; it reports no language."""
+        if warmup:
+            self._emit_status(
+                on_status,
+                "dummy-inference",
+                "Running silent warm-up transcription to compile MLX kernels.",
+            )
+        result = generate(
+            audio_path,
+            chunk_duration=PARAKEET_CHUNK_SECONDS,
+            overlap_duration=PARAKEET_OVERLAP_SECONDS,
+            verbose=False,
+        )
+        self._runtime_failure = None
+        self._model_ready = True
+        if warmup:
+            self._warmup_ran = True
+            self._emit_status(on_status, "warmup-complete", "Silent warm-up transcription completed.")
+        text = self._extract_text(result)
+        if with_segments and include_language:
+            return text, self._parakeet_segments(result), None
+        if with_segments:
+            return text, self._parakeet_segments(result)
+        if include_language:
+            return text, None
+        return text
 
     def is_runtime_imported(self):
         return self._mlx_audio_stt_utils is not None

@@ -6,9 +6,10 @@ import { SettingsPage, SettingsSection, SettingsRow } from '../components/Settin
 import { SegmentedButton } from '../components/SpeechLanguageControls';
 import { useProcessingSettings, type ProcessingFeature } from '../components/SettingsWorkflowControls';
 import Modal from '../components/Modal';
+import { localLlmShortLabel, localSttShortLabel } from '../utils/localModels';
 import { ipcRenderer } from '../electronBridge';
 
-export type SettingsTabTarget = 'apiKeys';
+export type SettingsTabTarget = 'apiKeys' | 'localModels';
 
 export interface SettingsAIEnginePageProps {
     settings: UiSettings;
@@ -16,7 +17,7 @@ export interface SettingsAIEnginePageProps {
     proModelOptions: Array<{ id: string; label: string; helperText?: string }>;
     byokProviderCatalog?: Record<string, Array<{ id: string; label?: string }>>;
     updateSettings: (patch: Record<string, any>) => Promise<void>;
-    /** Opens another Settings tab (API Keys). */
+    /** Opens another Settings tab (API Keys, On-device models). */
     onOpenSettingsTab?: (tab: SettingsTabTarget) => void;
 }
 
@@ -103,7 +104,8 @@ export default function SettingsAIEnginePage({
         }
     };
 
-    const localModelLabel = settings.model === 'gemma' ? 'Gemma' : 'Qwen';
+    const localModelLabel = localLlmShortLabel(settings.model);
+    const localSpeechLabel = localSttShortLabel(settings.localSttModel);
 
     /** Where a workflow runs right now, and the description under its row. */
     const describeWorkflow = (workflow: typeof WORKFLOWS[number]) => {
@@ -128,7 +130,21 @@ export default function SettingsAIEnginePage({
      */
     const renderModel = (feature: ProcessingFeature, runsInCloud: boolean) => {
         const isSpeech = feature === 'dictation' || feature === 'meetingTranscription';
-        if (!runsInCloud) return <span className="truncate text-sm es-general-secondary-text">{isSpeech ? 'Whisper' : localModelLabel}</span>;
+        if (!runsInCloud) {
+            const label = isSpeech ? localSpeechLabel : localModelLabel;
+            if (!onOpenSettingsTab) return <span className="truncate text-sm es-general-secondary-text">{label}</span>;
+            // The on-device model's name opens On-device models, where it is chosen.
+            return (
+                <button
+                    type="button"
+                    className="truncate rounded-full px-2 py-1 text-sm es-general-secondary-text es-general-item-hover hover:underline"
+                    title="Change in On-device models"
+                    onClick={() => onOpenSettingsTab('localModels')}
+                >
+                    {label}
+                </button>
+            );
+        }
         if (isSpeech) {
             // With Escribolt PRO the speech model is fixed, so there is nothing to show. With your own keys,
             // Dictation and Meetings share one speech model, and both rows show the same picker.
@@ -213,6 +229,7 @@ export default function SettingsAIEnginePage({
                         <div className="pb-2 text-xs es-general-secondary-text" role="status">{processing.message}</div>
                     ) : null}
                 </SettingsSection>
+
 
                 <Modal
                     open={showByokPermissionModal}

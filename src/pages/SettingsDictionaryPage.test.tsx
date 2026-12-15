@@ -239,3 +239,37 @@ describe('SettingsDictionaryPage', () => {
         expect(screen.getByRole('button', { name: 'Add replacement' })).toBeTruthy();
     });
 });
+
+describe('with Parakeet on this Mac', () => {
+    const local = { dictation: 'local', meetingTranscription: 'cloud', aiActions: 'local', summaries: 'local' };
+
+    test('the page says Words are ignored, and links to switch models', () => {
+        const onOpenLocalModels = jest.fn();
+        render(
+            <SettingsDictionaryPage
+                settings={{ mode: 'pro', localSttModel: 'parakeet-v3', processingModes: local, aiEngine: { sttDictionary: [] } } as any}
+                updateSettings={jest.fn()}
+                onOpenLocalModels={onOpenLocalModels}
+            />,
+        );
+        const note = screen.getByRole('note');
+        expect(note.textContent).toContain('Dictation on this Mac uses Parakeet, which ignores Words. Replacements still apply.');
+        fireEvent.click(within(note).getByRole('button', { name: 'Switch to Whisper' }));
+        expect(onOpenLocalModels).toHaveBeenCalled();
+    });
+
+    test('nothing is said with Whisper, or when speech runs in the cloud', () => {
+        const { unmount } = render(
+            <SettingsDictionaryPage settings={{ mode: 'pro', localSttModel: 'whisper-turbo', processingModes: local, aiEngine: { sttDictionary: [] } } as any} updateSettings={jest.fn()} />,
+        );
+        expect(screen.queryByRole('note')).toBeNull();
+        unmount();
+        render(
+            <SettingsDictionaryPage
+                settings={{ mode: 'pro', localSttModel: 'parakeet-v3', processingModes: { ...local, dictation: 'cloud' }, aiEngine: { sttDictionary: [] } } as any}
+                updateSettings={jest.fn()}
+            />,
+        );
+        expect(screen.queryByRole('note')).toBeNull();
+    });
+});

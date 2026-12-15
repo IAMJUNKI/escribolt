@@ -15,6 +15,7 @@ from backend.transcriber import (
     Transcriber,
     TranscriberRuntimeError,
     collapse_repetition_loops,
+    find_silence_split_points,
 )
 
 
@@ -43,6 +44,34 @@ class FakeUtilsModule:
     def load_model(self, model_path):
         self.load_calls.append(model_path)
         return self.model
+
+
+class FakeWhisperModel(FakeSttModule):
+    """A multilingual Whisper the transcriber can call decode() on for one window."""
+
+    is_multilingual = True
+    num_languages = 100
+
+    def __init__(self, decode_results=(), **kwargs):
+        super().__init__(**kwargs)
+        import mlx.core as mx
+
+        self.dims = types.SimpleNamespace(n_mels=128)
+        self.dtype = mx.float16
+        self.decode_results = list(decode_results)
+        self.decode_options = []
+
+    def decode(self, segment, options):
+        self.decode_segment_shape = tuple(segment.shape)
+        self.decode_options.append(options)
+        return self.decode_results.pop(0)
+
+
+def decoding_result(text="Hola a todos.", language="es", avg_logprob=-0.2, no_speech_prob=0.01, compression_ratio=1.2):
+    return types.SimpleNamespace(
+        text=text, language=language, avg_logprob=avg_logprob,
+        no_speech_prob=no_speech_prob, compression_ratio=compression_ratio,
+    )
 
 
 class TranscriberTests(unittest.TestCase):
@@ -494,6 +523,176 @@ class RepetitionLoopTests(unittest.TestCase):
         self.assertEqual(text, "hola tiempo")
         self.assertIs(fake_model.calls[0]["condition_on_previous_text"], False)
 
+    def _speech_like(self, seconds, silences=(), sample_rate=16000):
+        """Noise at speech level, with true silence over each (start, end) range in seconds."""
+        rng = np.random.default_rng(0)
+        audio = (rng.standard_normal(int(seconds * sample_rate)) * 0.1).astype("float32")
+        for start, end in silences:
+            audio[int(start * sample_rate):int(end * sample_rate)] = 0.0
+        return audio
+
+    def _run_plain_transcribe(self, audio, on_call=None, sample_rate=16000):
+        fake_model = FakeSttModule(result={"text": " Hi all. ", "language": "en"}, on_call=on_call)
+        fake_utils = FakeUtilsModule(fake_model)
+
+        def import_module(name):
+            if name == "mlx_audio.stt.utils":
+                return fake_utils
+            raise ImportError(name)
+
+        with patch("backend.transcriber.importlib.import_module", side_effect=import_module):
+            transcriber = Transcriber(model_path=LOCAL_STT_MODEL)
+            with tempfile.NamedTemporaryFile(suffix=".wav") as audio_file:
+                sf.write(audio_file.name, audio, sample_rate)
+                text = transcriber.transcribe(audio_file.name)
+                transcriber.transcribe_with_segments(audio_file.name)
+        return text, fake_model.calls
+
+    def test_silence_split_cuts_at_the_quiet_gaps(self):
+        audio = self._speech_like(70, silences=[(22.0, 22.6), (49.0, 49.5)])
+        cuts = find_silence_split_points(audio)
+        self.assertEqual(len(cuts), 2)
+        self.assertTrue(22.0 * 16000 <= cuts[0] <= 22.6 * 16000, cuts[0] / 16000)
+        self.assertTrue(49.0 * 16000 <= cuts[1] <= 49.5 * 16000, cuts[1] / 16000)
+
+    def test_silence_split_keeps_every_chunk_within_one_window(self):
+        audio = self._speech_like(95)  # no pauses at all
+        bounds = [0, *find_silence_split_points(audio), len(audio)]
+        self.assertGreaterEqual(len(bounds), 5)
+        for start, end in zip(bounds, bounds[1:]):
+            self.assertLessEqual(end - start, 30 * 16000)
+            self.assertGreater(end - start, 0)
+
+    def test_silence_split_leaves_short_audio_whole(self):
+        self.assertEqual(find_silence_split_points(self._speech_like(30)), [])
+
+    def test_short_plain_transcribe_skips_timestamps_and_segments_keep_them(self):
+        text, calls = self._run_plain_transcribe(self._speech_like(8))
+
+        self.assertEqual(text, "Hi all.")
+        plain_call, segments_call = calls
+        self.assertIsInstance(plain_call["audio"], str)
+        self.assertIs(plain_call["without_timestamps"], True)
+        self.assertNotIn("word_timestamps", plain_call)
+        self.assertNotIn("without_timestamps", segments_call)
+        self.assertTrue(segments_call["word_timestamps"])
+
+    def test_long_plain_transcribe_decodes_silence_split_chunks(self):
+        replies = iter([{"text": " First part.", "language": "es"}, {"text": " second part. ", "language": "es"}])
+        audio = self._speech_like(45, silences=[(25.0, 25.5)])
+        text, calls = self._run_plain_transcribe(audio, on_call=lambda call: next(replies, {"text": "", "segments": []}))
+
+        self.assertEqual(text, "First part. second part.")
+        first, second = calls[0], calls[1]
+        self.assertTrue(25.0 * 16000 <= len(first["audio"]) <= 25.5 * 16000)
+        self.assertEqual(len(first["audio"]) + len(second["audio"]), len(audio))
+        self.assertTrue(first["without_timestamps"] and second["without_timestamps"])
+        self.assertNotIn("language", first)
+        self.assertEqual(second["language"], "es")
+
+    def test_plain_transcribe_keeps_timestamps_when_audio_cannot_be_inspected(self):
+        fake_model = FakeSttModule(result={"text": "hello"})
+        fake_utils = FakeUtilsModule(fake_model)
+
+        def import_module(name):
+            if name == "mlx_audio.stt.utils":
+                return fake_utils
+            raise ImportError(name)
+
+        with patch("backend.transcriber.importlib.import_module", side_effect=import_module):
+            transcriber = Transcriber(model_path=LOCAL_STT_MODEL)
+            with tempfile.NamedTemporaryFile(suffix=".wav") as audio_file:
+                transcriber.transcribe(audio_file.name)  # empty file: unreadable
+
+        self.assertNotIn("without_timestamps", fake_model.calls[0])
+        self.assertIsInstance(fake_model.calls[0]["audio"], str)
+
+    def _run_with_whisper(self, model, audio, **transcribe_kwargs):
+        fake_utils = FakeUtilsModule(model)
+
+        def import_module(name):
+            if name == "mlx_audio.stt.utils":
+                return fake_utils
+            raise ImportError(name)
+
+        with patch("backend.transcriber.importlib.import_module", side_effect=import_module):
+            transcriber = Transcriber(model_path=LOCAL_STT_MODEL)
+            with tempfile.NamedTemporaryFile(suffix=".wav") as audio_file:
+                sf.write(audio_file.name, audio, 16000)
+                return transcriber.transcribe(audio_file.name, **transcribe_kwargs)
+
+    def test_auto_language_dictation_detects_and_decodes_in_one_pass(self):
+        model = FakeWhisperModel()
+        single_pass = {"text": "Hola a todos.", "language": "es"}
+        with patch.object(Transcriber, "_detect_and_decode_one_window", return_value=single_pass) as one_window:
+            text, language = self._run_with_whisper(model, self._speech_like(8), include_language=True)
+
+        self.assertEqual((text, language), ("Hola a todos.", "es"))
+        one_window.assert_called_once()
+        self.assertEqual(model.calls, [])
+
+    def test_dictation_with_a_set_language_keeps_using_generate(self):
+        model = FakeWhisperModel()
+        with patch.object(Transcriber, "_detect_and_decode_one_window") as one_window:
+            text = self._run_with_whisper(model, self._speech_like(8), language="en")
+
+        self.assertEqual(text, "hello world")
+        one_window.assert_not_called()
+        self.assertEqual(model.calls[0]["language"], "en")
+        self.assertIs(model.calls[0]["without_timestamps"], True)
+
+    def test_long_auto_language_dictation_detects_on_the_first_chunk_only(self):
+        model = FakeWhisperModel(result={"text": " segunda parte.", "language": "es"})
+        single_pass = {"text": "Primera parte.", "language": "es"}
+        audio = self._speech_like(45, silences=[(25.0, 25.5)])
+        with patch.object(Transcriber, "_detect_and_decode_one_window", return_value=single_pass) as one_window:
+            text = self._run_with_whisper(model, audio)
+
+        self.assertEqual(text, "Primera parte. segunda parte.")
+        one_window.assert_called_once()
+        self.assertEqual(len(model.calls), 1)
+        self.assertEqual(model.calls[0]["language"], "es")
+
+    def test_single_pass_failure_falls_back_to_generate(self):
+        model = FakeWhisperModel()
+        with patch.object(Transcriber, "_detect_and_decode_one_window", side_effect=RuntimeError("boom")):
+            text = self._run_with_whisper(model, self._speech_like(8))
+
+        self.assertEqual(text, "hello world")
+        self.assertIs(model.calls[0]["without_timestamps"], True)
+        self.assertNotIn("language", model.calls[0])
+
+    def test_one_window_retries_warmer_and_keeps_the_detected_language(self):
+        model = FakeWhisperModel(decode_results=[
+            decoding_result(text="ruido", avg_logprob=-1.6),
+            decoding_result(text="Hola a todos."),
+        ])
+        result = Transcriber()._detect_and_decode_one_window(model, self._speech_like(8))
+
+        self.assertEqual(result, {"text": "Hola a todos.", "language": "es"})
+        first, second = model.decode_options
+        self.assertIsNone(first.language)
+        self.assertEqual(second.language, "es")
+        self.assertEqual((first.temperature, second.temperature), (0.0, 0.2))
+        self.assertTrue(first.without_timestamps and second.without_timestamps)
+        self.assertEqual(model.decode_segment_shape, (3000, 128))
+
+    def test_one_window_returns_no_text_for_silence(self):
+        model = FakeWhisperModel(decode_results=[
+            decoding_result(text="Gracias.", language="en", avg_logprob=-1.2, no_speech_prob=0.9),
+        ])
+        result = Transcriber()._detect_and_decode_one_window(model, np.zeros(16000 * 3, dtype="float32"))
+
+        self.assertEqual(result, {"text": "", "language": "en"})
+        self.assertEqual(len(model.decode_options), 1)
+
+    def test_one_window_passes_the_vocabulary_prompt_as_tokens(self):
+        model = FakeWhisperModel(decode_results=[decoding_result()])
+        with patch.object(Transcriber, "_encode_whisper_prompt", return_value=[11, 22]) as encode:
+            Transcriber()._detect_and_decode_one_window(model, self._speech_like(8), "Glossary: Okonkwo.")
+
+        encode.assert_called_once_with(model, "Glossary: Okonkwo.")
+        self.assertEqual(model.decode_options[0].prompt, [11, 22])
 
 if __name__ == "__main__":
     unittest.main()
