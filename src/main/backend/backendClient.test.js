@@ -49,3 +49,39 @@ test('a failed resync does not stop the retry', async () => {
   });
   assert.equal(result, 'ok');
 });
+
+test('the local summary stream reports the model loading to onProgress, separately from the text', async () => {
+  const { EventEmitter } = require('node:events');
+  const { runLocalStreamingPromptCompletion } = require('./backendClient');
+  const lines = [
+    'data: {"event":"progress","step":"model-setup","stage":"loading-model","message":"Loading","estimatedMs":3500}',
+    'data: {"event":"progress","step":"model-setup","stage":"model-loaded","message":"Local AI model is ready."}',
+    'data: {"event":"chunk","text":"Summary"}',
+    'data: {"event":"done"}',
+  ];
+  const httpModule = {
+    request(_options, onResponse) {
+      const request = new EventEmitter();
+      request.write = () => {};
+      request.end = () => setImmediate(() => {
+        const response = new EventEmitter();
+        onResponse(response);
+        response.emit('data', `${lines.join('\n')}\n`);
+        response.emit('end');
+      });
+      return request;
+    },
+  };
+  const progress = [];
+  const chunks = [];
+  const text = await runLocalStreamingPromptCompletion({
+    prompt: 'Summarize', onChunk: (chunk) => chunks.push(chunk), onProgress: (event) => progress.push(event),
+    httpModule, logger: quietLogger,
+  });
+  assert.equal(text, 'Summary');
+  assert.deepEqual(chunks, ['Summary']);
+  assert.deepEqual(progress, [
+    { step: 'model-setup', stage: 'loading-model', message: 'Loading', estimatedMs: 3500 },
+    { step: 'model-setup', stage: 'model-loaded', message: 'Local AI model is ready.' },
+  ]);
+});

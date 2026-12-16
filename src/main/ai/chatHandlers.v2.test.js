@@ -255,3 +255,32 @@ test('stopping a BYOK chat aborts the provider request', async () => {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(events.at(-1).type, 'cancelled');
 });
+
+test('a local model loading after an idle unload reaches the chat with its estimate and start time', async () => {
+  const httpModule = createStreamingHttp([
+    'data: {"event":"progress","step":"model-setup","stage":"loading-model","message":"Loading cached Qwen 3.5 model.","estimatedMs":4000}',
+    'data: {"event":"progress","step":"model-setup","stage":"model-loaded","message":"Local AI model is ready."}',
+    'data: {"event":"chunk","text":"Hi"}',
+    'data: {"event":"done"}',
+  ]);
+  const ipcMain = registerWithHttp(httpModule);
+  const events = [];
+  const sender = { send: (channel, payload) => events.push({ channel, payload }), isDestroyed: () => false };
+  const before = Date.now();
+  ipcMain.handlers.get('chat:v2:start')({ sender }, {
+    requestId: 'request-load', chatId: 'chat-load', assistantMessageId: 'assistant-load',
+    prompt: 'Question', chatHistory: [], clientMessages: [],
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const modelSetup = events
+    .filter((entry) => entry.channel === 'chat:v2:event' && entry.payload.step === 'model-setup')
+    .map((entry) => entry.payload);
+  assert.equal(modelSetup.length, 2);
+  assert.equal(modelSetup[0].estimatedMs, 4000);
+  assert.ok(modelSetup[0].startedAt >= before && modelSetup[0].startedAt <= Date.now());
+  // Once loaded, the step carries no estimate, so the countdown goes away.
+  assert.equal(modelSetup[1].estimatedMs, undefined);
+  assert.equal(modelSetup[1].message, 'Local AI model is ready.');
+});

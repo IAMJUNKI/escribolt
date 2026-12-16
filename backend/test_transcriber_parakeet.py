@@ -98,6 +98,130 @@ class ParakeetTranscriberTests(unittest.TestCase):
         self.assertEqual(len(model.calls), 1)
 
 
+class IdleUnloadTests(unittest.TestCase):
+    def setUp(self):
+        self.loads = 0
+        model = FakeParakeetModel(make_result())
+        test = self
+
+        class CountingUtils:
+            def load_model(self, _path):
+                test.loads += 1
+                return model
+
+        utils = CountingUtils()
+
+        def import_module(name):
+            if name == "mlx_audio.stt.utils":
+                return utils
+            raise ImportError(name)
+
+        patcher = patch("backend.transcriber.importlib.import_module", side_effect=import_module)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.transcriber = Transcriber(model_path=PARAKEET_MODEL)
+        self.transcriber._resolve_model_load_path = lambda: (PARAKEET_MODEL, True)
+
+    def test_preload_loads_only_when_the_model_is_not_in_memory(self):
+        self.assertTrue(self.transcriber.preload())
+        self.assertFalse(self.transcriber.preload())
+        self.assertEqual(self.loads, 1)
+        self.assertTrue(self.transcriber.has_model_in_memory())
+
+    def test_unloaded_model_comes_back_on_preload_or_transcription(self):
+        self.transcriber.preload()
+        self.assertTrue(self.transcriber.release_resources())
+        self.assertFalse(self.transcriber.has_model_in_memory())
+        self.assertFalse(self.transcriber.release_resources())  # nothing left to release
+
+        self.assertTrue(self.transcriber.preload())
+        self.transcriber.release_resources()
+        with tempfile.NamedTemporaryFile(suffix=".wav") as audio:
+            self.assertEqual(self.transcriber.transcribe(audio.name), "Hola equipo. Nos vemos.")
+        self.assertEqual(self.loads, 3)
+
+
+class FakeMlxCore:
+    """Records the wired-limit and cache calls the transcriber makes around the model."""
+
+    def __init__(self, events):
+        self.events = events
+        self.metal = types.SimpleNamespace(is_available=lambda: True)
+
+    def device_info(self):
+        return {"max_recommended_working_set_size": 12_000}
+
+    def set_wired_limit(self, limit):
+        self.events.append(("set_wired_limit", limit))
+        return 0
+
+    def synchronize(self):
+        self.events.append(("synchronize",))
+
+    def clear_cache(self):
+        self.events.append(("clear_cache",))
+
+
+class ModelMemoryTests(unittest.TestCase):
+    """Memory is wired only while the model runs, and MLX's buffer cache is freed after every call."""
+
+    def _transcriber(self, model, events):
+        utils = FakeUtils(model)
+        mx = FakeMlxCore(events)
+
+        def import_module(name):
+            if name == "mlx_audio.stt.utils":
+                return utils
+            if name == "mlx.core":
+                return mx
+            raise ImportError(name)
+
+        patcher = patch("backend.transcriber.importlib.import_module", side_effect=import_module)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        transcriber = Transcriber(model_path=PARAKEET_MODEL)
+        transcriber._resolve_model_load_path = lambda: (PARAKEET_MODEL, True)
+        return transcriber
+
+    def test_memory_is_wired_during_the_call_and_the_cache_freed_after(self):
+        events = []
+        model = FakeParakeetModel(make_result())
+        original_generate = model.generate
+        model.generate = lambda *args, **kwargs: (events.append(("generate",)), original_generate(*args, **kwargs))[1]
+        transcriber = self._transcriber(model, events)
+        with tempfile.NamedTemporaryFile(suffix=".wav") as audio:
+            self.assertEqual(transcriber.transcribe(audio.name), "Hola equipo. Nos vemos.")
+
+        self.assertEqual(events, [
+            ("set_wired_limit", 12_000),
+            ("generate",),
+            ("synchronize",),
+            ("set_wired_limit", 0),
+            ("clear_cache",),
+        ])
+
+    def test_warm_up_frees_the_cache_too(self):
+        events = []
+        transcriber = self._transcriber(FakeParakeetModel(types.SimpleNamespace(text="", sentences=[])), events)
+        transcriber.warm()
+        self.assertEqual(events[-1], ("clear_cache",))
+
+    def test_limit_is_restored_and_cache_freed_when_the_model_fails(self):
+        events = []
+        model = FakeParakeetModel(make_result())
+
+        def failing_generate(*_args, **_kwargs):
+            raise ValueError("decode failed")
+
+        model.generate = failing_generate
+        transcriber = self._transcriber(model, events)
+        with tempfile.NamedTemporaryFile(suffix=".wav") as audio:
+            with self.assertRaises(Exception):
+                transcriber.transcribe(audio.name)
+
+        self.assertEqual(events[-3:], [("synchronize",), ("set_wired_limit", 0), ("clear_cache",)])
+
+
 if __name__ == "__main__":
     unittest.main()
 

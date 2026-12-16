@@ -1,6 +1,7 @@
 import gc
 import importlib
 import os
+import time
 
 # The app sends the model chosen in Settings through /set_model; this is only the
 # fallback until it does. Choices live in backend/local_models.py.
@@ -57,6 +58,14 @@ def strip_think_blocks(chunks):
     if state == "start" and buffer.strip():
         yield buffer
 
+# Measured on an M4: Qwen 3.5 4B (2.3 GB of weights) loads in 3.2-4.6 s from disk,
+# about 550 MB/s. Used for the first load; later loads use the last measured time.
+LOAD_BYTES_PER_SECOND = 550 * 2**20
+MIN_LOAD_ESTIMATE_MS = 1000
+# Seconds the last load of each model took. Kept per process, across Enhancer instances.
+_last_load_seconds = {}
+
+
 class Enhancer:
     def __init__(self, model_path=DEFAULT_MODEL):
         self.model_path = model_path
@@ -66,9 +75,44 @@ class Enhancer:
         self._generate_fn = None
         self._stream_generate_fn = None
 
-    def _emit_status(self, on_status, stage, message):
-        if callable(on_status):
+    def _emit_status(self, on_status, stage, message, details=None):
+        if not callable(on_status):
+            return
+        if details is None:
             on_status(stage, message)
+        else:
+            on_status(stage, message, details)
+
+    def _cached_weights_bytes(self):
+        """Size of the model's weight files on disk, or None when they are not there."""
+        model_dir = self.model_path if os.path.isdir(str(self.model_path)) else None
+        if model_dir is None:
+            try:
+                hub = importlib.import_module("huggingface_hub")
+                cached_config = hub.try_to_load_from_cache(self.model_path, "config.json")
+            except Exception:
+                return None
+            if not isinstance(cached_config, str) or not os.path.exists(cached_config):
+                return None
+            model_dir = os.path.dirname(cached_config)
+        total = 0
+        for name in os.listdir(model_dir):
+            if name.endswith(".safetensors"):
+                try:
+                    total += os.path.getsize(os.path.join(model_dir, name))
+                except OSError:
+                    pass
+        return total or None
+
+    def estimate_load_ms(self):
+        """How long loading the model should take, or None when it must be downloaded first."""
+        measured = _last_load_seconds.get(self.model_path)
+        if measured:
+            return max(MIN_LOAD_ESTIMATE_MS, round(measured * 1000))
+        size = self._cached_weights_bytes()
+        if not size:
+            return None
+        return max(MIN_LOAD_ESTIMATE_MS, round(size / LOAD_BYTES_PER_SECOND * 1000))
 
     def _has_cached_model_files(self):
         if os.path.exists(self.model_path):
@@ -140,9 +184,18 @@ class Enhancer:
                     f"Downloading {model_name} for first-time setup. "
                     "This can take several minutes. Keep Escribolt open and connected to the internet."
                 )
-            self._emit_status(on_status, "loading-model", loading_message)
+            estimate_ms = self.estimate_load_ms() if cached else None
+            self._emit_status(
+                on_status,
+                "loading-model",
+                loading_message,
+                {"estimatedMs": estimate_ms} if estimate_ms else None,
+            )
             print(f"Loading model {self.model_path}...")
+            started = time.monotonic()
             self.model, self.tokenizer = self._load_fn(self.model_path)
+            if cached:
+                _last_load_seconds[self.model_path] = time.monotonic() - started
             self._emit_status(on_status, "model-loaded", "Local AI model is ready.")
             print("Model loaded.")
 
@@ -185,7 +238,8 @@ class Enhancer:
         try:
             mx = importlib.import_module("mlx.core")
             metal = getattr(mx, "metal", None)
-            clear_cache = getattr(metal, "clear_cache", None) if metal is not None else None
+            # mx.clear_cache replaces the deprecated mx.metal.clear_cache.
+            clear_cache = getattr(mx, "clear_cache", None) or (getattr(metal, "clear_cache", None) if metal is not None else None)
             if callable(clear_cache):
                 clear_cache()
         except Exception:

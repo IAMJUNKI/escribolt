@@ -894,6 +894,7 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
   handleQuickNoteCompletion = () => {},
   pasteDictationTranscript,
   reportDictationPasteFailure = () => {},
+  isRoutePlanLocal = () => false,
   postToBackendAsync,
   getDictationFailureBannerMessage: getFailureBannerMessage = getDictationFailureBannerMessage,
   emitVoiceActionStatus = () => {},
@@ -1126,6 +1127,8 @@ async function runVoiceActionPipeline({ sessionId, actionMode, dashboardWasFocus
     const recordingStart = await postToBackendAsync('/start_recording', {
       selected_text: null,
       requested_mode: 'transcription',
+      // The backend unloads an idle speech model; this reloads it while the user speaks.
+      preload_local_stt: isRoutePlanLocal(plan),
     });
     if (sessionId !== getActiveSessionId()) return;
 
@@ -1422,6 +1425,7 @@ function createVoiceActionPipelineController({
       handleQuickNoteCompletion,
       pasteDictationTranscript,
       reportDictationPasteFailure,
+      isRoutePlanLocal,
       postToBackendAsync,
       getDictationFailureBannerMessage: getFailureBannerMessage,
       emitVoiceActionStatus,

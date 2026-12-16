@@ -64,7 +64,29 @@ def normalize_pro_llm_provider_id(value: Optional[str]) -> str:
 
 
 PRO_LLM_PROVIDER_ID = normalize_pro_llm_provider_id(os.getenv("ESCRIBOLT_PRO_LLM_PROVIDER_ID", "escribolt"))
-MODEL_IDLE_UNLOAD_SECONDS = max(0, int(os.getenv("ESCRIBOLT_MODEL_IDLE_UNLOAD_SECONDS", "0")))
+
+
+def _idle_seconds_from_env(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+# Unload a model left idle this long (0 keeps it loaded). Idle models get swapped out
+# under memory pressure, and running from swap is far slower than reloading. The speech
+# model reloads in about 0.35 s and a local dictation starts reloading it while the user
+# speaks, so it is freed after 5 minutes. The local LLM (2.3 GB) is also freed after 5 minutes
+# and loads again only when a request needs it; that takes 3-4.5 s, and the app shows a
+# countdown from the estimate the request's stream reports.
+# ESCRIBOLT_MODEL_IDLE_UNLOAD_SECONDS, the older setting, applies to both.
+MODEL_IDLE_UNLOAD_SECONDS = _idle_seconds_from_env("ESCRIBOLT_MODEL_IDLE_UNLOAD_SECONDS", 0)
+LOCAL_STT_IDLE_UNLOAD_SECONDS = _idle_seconds_from_env(
+    "ESCRIBOLT_LOCAL_STT_IDLE_UNLOAD_SECONDS", MODEL_IDLE_UNLOAD_SECONDS or 300,
+)
+LOCAL_LLM_IDLE_UNLOAD_SECONDS = _idle_seconds_from_env(
+    "ESCRIBOLT_LOCAL_LLM_IDLE_UNLOAD_SECONDS", MODEL_IDLE_UNLOAD_SECONDS or 300,
+)
 MODEL_IDLE_SWEEP_SECONDS = max(5, int(os.getenv("ESCRIBOLT_MODEL_IDLE_SWEEP_SECONDS", "30")))
 MEMORY_LOGGING_ENABLED = os.getenv("ESCRIBOLT_MEMORY_LOGGING", "1").strip().lower() not in {"0", "false", "no", "off"}
 ENDPOINT_MEMORY_LOGGING_ENABLED = os.getenv("ESCRIBOLT_ENDPOINT_MEMORY_LOGGING", "1").strip().lower() not in {"0", "false", "no", "off"}
@@ -200,6 +222,8 @@ class ActionResponse(BaseModel):
 
 class RecordingRequest(BaseModel):
     requested_mode: Optional[str] = None  # "agent" | "transcription"
+    # The app sets this when the local speech model will transcribe the recording.
+    preload_local_stt: bool = False
 
 
 def _resolve_mode(requested_mode: Optional[str]) -> str:
@@ -215,16 +239,23 @@ def mark_model_activity():
     _last_model_activity = time.monotonic()
 
 
+# Held while the job count changes and while idle models are unloaded, so a job never
+# starts halfway through an unload: it waits, then loads the model again.
+_model_activity_lock = Lock()
+
+
 def begin_model_activity():
     global _active_model_jobs
-    _active_model_jobs += 1
-    mark_model_activity()
+    with _model_activity_lock:
+        _active_model_jobs += 1
+        mark_model_activity()
 
 
 def end_model_activity():
     global _active_model_jobs
-    _active_model_jobs = max(0, _active_model_jobs - 1)
-    mark_model_activity()
+    with _model_activity_lock:
+        _active_model_jobs = max(0, _active_model_jobs - 1)
+        mark_model_activity()
 
 
 _local_stt_model_path = LOCAL_STT_MODEL
@@ -372,6 +403,26 @@ def _run_local_stt_warmup():
         end_model_activity()
 
 
+def _preload_local_stt():
+    begin_model_activity()
+    try:
+        preload = getattr(get_transcriber(), "preload", None)
+        if callable(preload) and preload():
+            print("[runtime-local-stt] reloaded the speech model while the user speaks")
+    except Exception as error:
+        # The transcription that follows loads the model itself and reports the error.
+        print(f"[runtime-local-stt] preload failed: {error}")
+    finally:
+        end_model_activity()
+
+
+def start_local_stt_preload():
+    """Load the speech model in the background if it was unloaded while idle."""
+    thread = Thread(target=_preload_local_stt, name="local-stt-preload", daemon=True)
+    thread.start()
+    return thread
+
+
 def start_local_stt_warmup(background=True):
     global _local_stt_warmup_thread
     current = get_local_stt_runtime_status()
@@ -410,6 +461,15 @@ def start_local_stt_warmup(background=True):
     return get_local_stt_runtime_status()
 
 
+
+
+def local_llm_progress_event(stage, message, details=None):
+    """A stream's progress event while the local LLM loads. estimatedMs drives the app's countdown."""
+    event = {"step": "model-setup", "stage": stage, "message": message}
+    estimated_ms = (details or {}).get("estimatedMs")
+    if isinstance(estimated_ms, (int, float)) and estimated_ms > 0:
+        event["estimatedMs"] = int(estimated_ms)
+    return event
 
 
 def get_enhancer():
@@ -480,7 +540,7 @@ def _run_local_llm_warmup():
     started = time.monotonic()
     model_path = get_local_llm_model_path()
 
-    def report_warmup_status(stage, message):
+    def report_warmup_status(stage, message, _details=None):
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
         _set_local_llm_status(
             status="warming",
@@ -620,19 +680,19 @@ def _get_model_load_state():
     }
 
 
-def release_model_resources(reason="manual"):
+def release_model_resources(reason="manual", release_transcriber=True, release_enhancer=True):
     released = {
         "transcriber": False,
         "enhancer": False,
     }
 
-    if transcriber is not None and hasattr(transcriber, "release_resources"):
+    if release_transcriber and transcriber is not None and hasattr(transcriber, "release_resources"):
         try:
             released["transcriber"] = bool(transcriber.release_resources())
         except Exception as error:
             print(f"[main] transcriber release failed: {error}")
 
-    if enhancer is not None and hasattr(enhancer, "unload_model"):
+    if release_enhancer and enhancer is not None and hasattr(enhancer, "unload_model"):
         try:
             released["enhancer"] = bool(enhancer.unload_model())
         except Exception as error:
@@ -654,18 +714,46 @@ def release_model_resources(reason="manual"):
     return released
 
 
+def _transcriber_holds_model():
+    if transcriber is None:
+        return False
+    has_model_in_memory = getattr(transcriber, "has_model_in_memory", None)
+    if callable(has_model_in_memory):
+        return bool(has_model_in_memory())
+    return bool(_get_model_load_state()["transcriber_loaded"])
+
+
+def release_idle_models(now=None):
+    """Unload each model idle past its limit. Returns what was released, or None when nothing was due."""
+    now = time.monotonic() if now is None else now
+    with _model_activity_lock:
+        if _active_model_jobs > 0:
+            return None
+        idle_for = now - _last_model_activity
+        release_stt = (
+            LOCAL_STT_IDLE_UNLOAD_SECONDS > 0
+            and idle_for >= LOCAL_STT_IDLE_UNLOAD_SECONDS
+            and _transcriber_holds_model()
+        )
+        release_llm = (
+            LOCAL_LLM_IDLE_UNLOAD_SECONDS > 0
+            and idle_for >= LOCAL_LLM_IDLE_UNLOAD_SECONDS
+            and _get_model_load_state()["enhancer_loaded"]
+        )
+        if not (release_stt or release_llm):
+            return None
+        # The runtime status stays "ready": the next job or preload loads the model again.
+        return release_model_resources(
+            reason=f"idle-{int(idle_for)}s",
+            release_transcriber=release_stt,
+            release_enhancer=release_llm,
+        )
+
+
 async def _resource_sweeper():
-    global _last_model_activity
     while True:
         await asyncio.sleep(MODEL_IDLE_SWEEP_SECONDS)
-        if _active_model_jobs > 0:
-            continue
-        idle_for = time.monotonic() - _last_model_activity
-        if idle_for < MODEL_IDLE_UNLOAD_SECONDS:
-            continue
-        released = release_model_resources(reason=f"idle-{int(idle_for)}s")
-        if any(released.values()):
-            _last_model_activity = time.monotonic()
+        release_idle_models()
 
 
 async def _memory_snapshot_loop():
@@ -692,13 +780,14 @@ async def on_startup():
         os.path.realpath(tempfile.gettempdir()),
         os.path.realpath(os.path.expanduser("~/.escribolt/recordings")),
     )
-    if MODEL_IDLE_UNLOAD_SECONDS <= 0:
-        print("[main] Idle model unloading disabled (ESCRIBOLT_MODEL_IDLE_UNLOAD_SECONDS <= 0).")
+    if LOCAL_STT_IDLE_UNLOAD_SECONDS <= 0 and LOCAL_LLM_IDLE_UNLOAD_SECONDS <= 0:
+        print("[main] Idle model unloading disabled.")
     elif _resource_sweeper_task is None:
         _resource_sweeper_task = asyncio.create_task(_resource_sweeper())
         print(
             "[main] Idle model sweeper enabled "
-            f"(idle={MODEL_IDLE_UNLOAD_SECONDS}s, sweep={MODEL_IDLE_SWEEP_SECONDS}s)."
+            f"(speech={LOCAL_STT_IDLE_UNLOAD_SECONDS}s, llm={LOCAL_LLM_IDLE_UNLOAD_SECONDS}s, "
+            f"sweep={MODEL_IDLE_SWEEP_SECONDS}s; 0 keeps a model loaded)."
         )
     if MEMORY_LOGGING_ENABLED and _memory_snapshot_task is None:
         _memory_snapshot_task = asyncio.create_task(_memory_snapshot_loop())
@@ -739,12 +828,96 @@ async def on_shutdown():
     release_model_resources(reason="shutdown")
 
 
+class ReleaseModelsRequest(BaseModel):
+    # "speech" and/or "llm"; empty releases both.
+    models: list[str] = []
+
+
 @app.post("/runtime/release_models")
-def release_models():
-    if _active_model_jobs > 0:
-        return {"status": "busy", "message": "Model operations are in progress. Try again shortly."}
-    released = release_model_resources(reason="manual-request")
-    return {"status": "ok", "released": released}
+def release_models(req: ReleaseModelsRequest = ReleaseModelsRequest()):
+    wanted = {name.strip().lower() for name in req.models} or {"speech", "llm"}
+    with _model_activity_lock:
+        if _active_model_jobs > 0:
+            return {"status": "busy", "message": "A model is in use. Try again when it finishes."}
+        released = release_model_resources(
+            reason="manual-request",
+            release_transcriber="speech" in wanted,
+            release_enhancer="llm" in wanted,
+        )
+    return {"status": "ok", "released": released, "memory": get_model_memory_status()}
+
+
+def _model_weight_bytes(model):
+    """Bytes held by an MLX model's weights, or None when they can't be measured."""
+    if model is None:
+        return None
+    try:
+        from mlx.utils import tree_flatten
+        parameters = model.parameters()
+        return int(sum(getattr(value, "nbytes", 0) for _, value in tree_flatten(parameters)))
+    except Exception:
+        return None
+
+
+def _mlx_memory_bytes():
+    """MLX memory in use plus its buffer cache: what the loaded models cost in total."""
+    try:
+        import mlx.core as mx
+        active = getattr(mx, "get_active_memory", None) or getattr(mx.metal, "get_active_memory")
+        cache = getattr(mx, "get_cache_memory", None) or getattr(mx.metal, "get_cache_memory")
+        return int(active()) + int(cache())
+    except Exception:
+        return None
+
+
+def _model_memory_entry(loaded, model, name, idle_limit, idle_for, in_use):
+    unloads_in = None
+    if loaded and idle_limit > 0 and not in_use:
+        unloads_in = max(0, int(round(idle_limit - idle_for)))
+    try:
+        from .local_models import model_id_for_repo
+        model_id = model_id_for_repo(name)
+    except Exception:
+        model_id = None
+    return {
+        "loaded": bool(loaded),
+        "model": name,
+        # The id the app's model tables use, e.g. "parakeet-v3"; None for a model not in the catalog.
+        "id": model_id,
+        "bytes": _model_weight_bytes(model) if loaded else 0,
+        "idleUnloadSeconds": idle_limit,
+        "inUse": bool(loaded and in_use),
+        # None while the model is in use, not loaded, or kept loaded (limit 0).
+        "unloadsInSeconds": unloads_in,
+    }
+
+
+def get_model_memory_status(now=None):
+    """What each local model holds in memory and when it will be unloaded if left idle."""
+    now = time.monotonic() if now is None else now
+    idle_for = max(0.0, now - _last_model_activity)
+    in_use = _active_model_jobs > 0
+    stt_model = getattr(transcriber, "_model", None) if transcriber is not None else None
+    llm_model = getattr(enhancer, "model", None) if enhancer is not None else None
+    # The sweeper runs every MODEL_IDLE_SWEEP_SECONDS, so an unload can land up to that much later.
+    return {
+        "speech": _model_memory_entry(
+            _transcriber_holds_model(), stt_model, get_local_stt_model_path(),
+            LOCAL_STT_IDLE_UNLOAD_SECONDS, idle_for, in_use,
+        ),
+        "llm": _model_memory_entry(
+            _get_model_load_state()["enhancer_loaded"], llm_model, get_local_llm_model_path(),
+            LOCAL_LLM_IDLE_UNLOAD_SECONDS, idle_for, in_use,
+        ),
+        "totalBytes": _mlx_memory_bytes(),
+        "sweepSeconds": MODEL_IDLE_SWEEP_SECONDS,
+    }
+
+
+@app.get("/runtime/models/memory")
+@app.post("/runtime/models/memory")
+def runtime_model_memory():
+    return {"status": "ok", "ok": True, "memory": get_model_memory_status()}
 
 
 @app.get("/runtime/health")
@@ -887,6 +1060,10 @@ def start_recording(req: RecordingRequest = RecordingRequest()):
     mode = _resolve_mode(req.requested_mode)
     print(f"Detected mode: {mode}")
     _last_mode = mode
+
+    if req.preload_local_stt:
+        # The speech model may have been unloaded while idle: reload it while the user speaks.
+        start_local_stt_preload()
 
     # 2. Record User Voice (blocks until manual stop or timeout)
     audio_file = recorder.record()
@@ -1221,15 +1398,20 @@ async def stream_summary(req: LocalCompletionRequest):
             queue = asyncio.Queue()
             loop = asyncio.get_event_loop()
 
-            def report_local_llm_status(stage, message):
+            def report_local_llm_status(stage, message, details=None):
+                is_ready = stage == "model-loaded"
                 _set_local_llm_status(
-                    status="warming",
-                    available=False,
-                    warming=True,
+                    status="ready" if is_ready else "warming",
+                    available=is_ready,
+                    warming=not is_ready,
                     message=message,
-                    stage=stage,
+                    stage="ready" if is_ready else stage,
                     model=get_local_llm_model_path(),
                     **_enhancer_runtime_flags(),
+                )
+                asyncio.run_coroutine_threadsafe(
+                    queue.put(("progress", local_llm_progress_event(stage, message, details))),
+                    loop,
                 )
 
             def generate_to_queue():
@@ -1256,13 +1438,13 @@ async def stream_summary(req: LocalCompletionRequest):
                         if len(buffer) >= 5 or (time.time() - last_emit > 0.1):
                             combined = "".join(buffer)
                             if combined:
-                                asyncio.run_coroutine_threadsafe(queue.put(combined), loop)
+                                asyncio.run_coroutine_threadsafe(queue.put(("chunk", combined)), loop)
                             buffer = []
                             last_emit = time.time()
                     
                     # Final flush
                     if buffer:
-                        asyncio.run_coroutine_threadsafe(queue.put("".join(buffer)), loop)
+                        asyncio.run_coroutine_threadsafe(queue.put(("chunk", "".join(buffer))), loop)
                         
                 finally:
                     asyncio.run_coroutine_threadsafe(queue.put(None), loop)
@@ -1271,11 +1453,15 @@ async def stream_summary(req: LocalCompletionRequest):
             task = asyncio.create_task(asyncio.to_thread(generate_to_queue))
 
             while True:
-                chunk = await queue.get()
-                if chunk is None:
+                item = await queue.get()
+                if item is None:
                     yield f"data: {json_mod.dumps({'event': 'done'})}\n\n"
                     break
-                yield f"data: {json_mod.dumps({'event': 'chunk', 'text': chunk})}\n\n"
+                event_type, value = item
+                if event_type == "progress":
+                    yield f"data: {json_mod.dumps({'event': 'progress', **value})}\n\n"
+                else:
+                    yield f"data: {json_mod.dumps({'event': 'chunk', 'text': value})}\n\n"
 
             await task
         finally:
@@ -2092,7 +2278,7 @@ async def chat_stream_endpoint(req: ChatStreamRequest):
                         buffer = []
                         last_emit = time.time()
 
-                        def report_local_llm_status(stage, message):
+                        def report_local_llm_status(stage, message, details=None):
                             is_ready = stage == "model-loaded"
                             _set_local_llm_status(
                                 status="ready" if is_ready else "warming",
@@ -2104,7 +2290,7 @@ async def chat_stream_endpoint(req: ChatStreamRequest):
                                 **_enhancer_runtime_flags(),
                             )
                             asyncio.run_coroutine_threadsafe(
-                                queue.put(("progress", {"step": "model-setup", "message": message})),
+                                queue.put(("progress", local_llm_progress_event(stage, message, details))),
                                 loop,
                             )
                         

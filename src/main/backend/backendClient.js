@@ -235,6 +235,7 @@ async function runLocalStreamingPromptCompletion({
   prompt,
   selectedText = null,
   onChunk = null,
+  onProgress = null,
   ensureBackendReady,
   httpModule = http,
   backendHost = '127.0.0.1',
@@ -278,6 +279,14 @@ async function runLocalStreamingPromptCompletion({
               if (payload.event === 'chunk') {
                 fullText += payload.text;
                 if (onChunk) onChunk(payload.text);
+              } else if (payload.event === 'progress' && onProgress) {
+                // The local model is loading (after an idle unload); estimatedMs drives a countdown.
+                onProgress({
+                  step: payload.step || 'model-setup',
+                  stage: payload.stage || '',
+                  message: payload.message || '',
+                  ...(Number(payload.estimatedMs) > 0 ? { estimatedMs: Number(payload.estimatedMs) } : {}),
+                });
               }
             } catch (_error) {
               // Ignore malformed stream lines.
@@ -584,11 +593,13 @@ function createBackendClientController({
     prompt,
     selectedText = null,
     onChunk = null,
+    onProgress = null,
   } = {}) {
     return runLocalStreamingPromptCompletion({
       prompt,
       selectedText,
       onChunk,
+      onProgress,
       ensureBackendReady,
       httpModule,
       backendHost,

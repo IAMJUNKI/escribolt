@@ -18,6 +18,7 @@ import { PermissionToast, usePermissionPrompts } from './components/PermissionTo
 import LiveTranscriptView, { LIVE_TRANSCRIPT_EVENT, type LiveTranscriptUpdate } from './components/LiveTranscriptPanel';
 import { SpeakerParagraphs, parseSpeakerTranscript, renameSpeakerInTranscript } from './components/SpeakerTranscript';
 import CopyTextButton from './components/CopyTextButton';
+import SummaryProgress, { type LocalModelLoad } from './components/SummaryProgress';
 import DictationHistoryPanel from './components/DictationHistory';
 import { MeetingAskBar, MeetingChatArea, MeetingChatEmptyState, MeetingFloatingBadge, MeetingRecordButton, meetingAskPlaceholder } from './components/MeetingChat';
 import HoverTooltip from './components/HoverTooltip';
@@ -482,71 +483,20 @@ const markdownComponents = {
     li: MarkdownListItem,
 };
 
-function RecordingSummaryAnimation({ streamingSummaryText }: { streamingSummaryText: string }) {
-    const hasLivePreview = streamingSummaryText.trim().length > 0;
-
-    if (hasLivePreview) {
-        return (
-            <div className="w-full min-h-[220px] text-left es-summary-animation-shell" aria-live="polite">
-                <div className="es-md-prose es-writing-text max-w-none [&>*:first-child]:mt-0 [&>*:first-child]:pt-0">
-                    <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={markdownComponents} urlTransform={markdownUrlTransform}>
-                        {streamingSummaryText}
-                    </ReactMarkdown>
-                </div>
-            </div>
-        );
-    }
-
+function RecordingSummaryAnimation({ streamingSummaryText, modelLoad = null }: {
+    streamingSummaryText: string;
+    // Set while the local AI model loads after an idle unload.
+    modelLoad?: LocalModelLoad | null;
+}) {
+    const hasText = streamingSummaryText.trim().length > 0;
     return (
-        <div className="h-full min-h-[360px] flex flex-col items-center justify-center es-summary-animation-shell" aria-live="polite">
-            <div className="w-full flex-1 min-h-[260px] flex flex-col items-center justify-center text-center">
-                <svg className="es-summary-animation-svg" viewBox="0 0 640 300" role="img" aria-labelledby="recording-summary-animation-title">
-                    <title id="recording-summary-animation-title">Generating summary</title>
-                    <g className="es-summary-wave-stack">
-                        <path className="es-summary-wave es-summary-wave-one" d="M48 92 C86 48 112 138 150 96 S216 50 250 98 S316 148 356 98" />
-                        <path className="es-summary-wave es-summary-wave-two" d="M44 148 C82 112 116 184 154 148 S218 110 252 150 S318 190 360 148" />
-                        <path className="es-summary-wave es-summary-wave-three" d="M54 204 C92 158 118 248 156 204 S222 156 258 206 S320 246 366 204" />
-                    </g>
-
-                    <g className="es-summary-bridge-lines">
-                        <path d="M358 98 C388 98 398 86 424 84" />
-                        <path d="M362 148 C392 148 402 148 428 148" />
-                        <path d="M368 204 C396 204 404 212 430 216" />
-                    </g>
-
-                    <g className="es-summary-doc">
-                        <path className="es-summary-doc-page" d="M430 54 H548 L594 100 V238 C594 252 586 260 572 260 H430 C416 260 408 252 408 238 V76 C408 62 416 54 430 54 Z" />
-                        <path className="es-summary-doc-fold" d="M548 56 V100 H592" />
-                        <path className="es-summary-doc-line es-summary-doc-line-one" d="M452 112 H548" />
-                        <path className="es-summary-doc-line es-summary-doc-line-two" d="M452 142 H560" />
-                        <path className="es-summary-doc-line es-summary-doc-line-three" d="M452 202 H552" />
-                        <path className="es-summary-doc-line es-summary-doc-line-four" d="M452 232 H534" />
-                        <path className="es-summary-check-box es-summary-check-box-one" d="M442 166 H462 V186 H442 Z" />
-                        <path className="es-summary-check-mark es-summary-check-mark-one" d="M446 176 L452 182 L462 170" />
-                        <path className="es-summary-check-box es-summary-check-box-two" d="M442 214 H462 V234 H442 Z" />
-                        <path className="es-summary-check-mark es-summary-check-mark-two" d="M446 224 L452 230 L462 218" />
-                        <path className="es-summary-doc-line es-summary-doc-task-one" d="M478 176 H560" />
-                        <path className="es-summary-doc-line es-summary-doc-task-two" d="M478 224 H544" />
-                    </g>
-
-                    <g transform="translate(502 156)">
-                        <g className="es-summary-orbit es-summary-orbit-one">
-                            <circle cx="0" cy="-126" r="5" />
-                            <circle cx="88" cy="48" r="4" />
-                            <path d="M-108 50 L-101 50 M-104.5 46.5 L-104.5 53.5" />
-                        </g>
-                        <g className="es-summary-orbit es-summary-orbit-two">
-                            <circle cx="-92" cy="-70" r="4" />
-                            <path d="M116 -28 L124 -28 M120 -32 L120 -24" />
-                            <circle cx="-36" cy="116" r="3.5" />
-                        </g>
-                    </g>
-                </svg>
-                <div className="mt-3 text-xs font-semibold uppercase tracking-[0.18em] es-summary-animation-status">
-                    Analyzing transcript...
-                </div>
+        <SummaryProgress hasText={hasText} modelLoad={modelLoad}>
+            <div className="es-md-prose es-writing-text max-w-none [&>*:first-child]:mt-0 [&>*:first-child]:pt-0">
+                <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={markdownComponents} urlTransform={markdownUrlTransform}>
+                    {streamingSummaryText}
+                </ReactMarkdown>
             </div>
-        </div>
+        </SummaryProgress>
     );
 }
 
@@ -924,6 +874,9 @@ type ChatStreamEventV2 = {
     type: 'progress' | 'delta' | 'completed' | 'failed' | 'cancelled';
     step?: string;
     message?: string;
+    // Progress while the local AI model loads after an idle unload.
+    estimatedMs?: number;
+    startedAt?: number;
     text?: string;
 };
 
@@ -1545,9 +1498,14 @@ export default function DashboardApp() {
             const step = String(payload.step || '').trim();
             const message = String(payload.message || '').trim();
             if (step && message) {
-                const existingIndex = next.progressSteps.findIndex((entry) => entry.step === step);
-                if (existingIndex >= 0) next.progressSteps[existingIndex] = { step, message };
-                else next.progressSteps.push({ step, message });
+                const estimatedMs = Number(payload.estimatedMs);
+                const startedAt = Number(payload.startedAt);
+                const entry: ProgressStep = estimatedMs > 0 && startedAt > 0
+                    ? { step, message, estimatedMs, startedAt }
+                    : { step, message };
+                const existingIndex = next.progressSteps.findIndex((existing) => existing.step === step);
+                if (existingIndex >= 0) next.progressSteps[existingIndex] = entry;
+                else next.progressSteps.push(entry);
             }
         } else if (payload.type === 'delta') {
             next.messages = next.messages.map((message) => (
@@ -1757,10 +1715,13 @@ export default function DashboardApp() {
         streamingSummaryFrameRef.current = window.requestAnimationFrame(flushStreamingSummaryBuffer);
     }, [flushStreamingSummaryBuffer]);
 
+    const [summaryModelLoad, setSummaryModelLoad] = useState<(LocalModelLoad & { recordingId: string }) | null>(null);
+
     const resetStreamingSummaryPreview = useCallback(() => {
         cancelStreamingSummaryFrame();
         streamingSummaryBufferRef.current = '';
         setStreamingSummaryText('');
+        setSummaryModelLoad(null);
     }, [cancelStreamingSummaryFrame]);
 
     const [unreadRecordingIds, setUnreadRecordingIds] = useState<Set<string>>(() => {
@@ -2199,12 +2160,25 @@ export default function DashboardApp() {
 
     useEffect(() => {
         const handleSummaryChunk = (_event: any, { chunk }: { chunk: string }) => {
+            setSummaryModelLoad(null);
             streamingSummaryBufferRef.current += chunk;
             scheduleStreamingSummaryFlush();
         };
+        // The local AI model loading after an idle unload: count its estimate down until it is ready.
+        const handleSummaryProgress = (_event: any, progress: any = {}) => {
+            const estimatedMs = Number(progress.estimatedMs);
+            const startedAt = Number(progress.startedAt);
+            if (progress.stage === 'loading-model' && estimatedMs > 0 && startedAt > 0 && progress.recordingId) {
+                setSummaryModelLoad({ recordingId: String(progress.recordingId), estimatedMs, startedAt });
+            } else if (progress.stage === 'model-loaded') {
+                setSummaryModelLoad(null);
+            }
+        };
         ipcRenderer.on('recordings:summary-chunk', handleSummaryChunk);
+        ipcRenderer.on('recordings:summary-progress', handleSummaryProgress);
         return () => {
             ipcRenderer.removeListener('recordings:summary-chunk', handleSummaryChunk);
+            ipcRenderer.removeListener('recordings:summary-progress', handleSummaryProgress);
             cancelStreamingSummaryFrame();
             streamingSummaryBufferRef.current = '';
         };
@@ -6389,6 +6363,7 @@ export default function DashboardApp() {
             resetStreamingSummaryPreview();
         } finally {
             setSummarizingRecordingId(null);
+            setSummaryModelLoad(null);
         }
     }, [recordingDraftDirty, recordingTranscriptDraft, refreshRecordings, resetStreamingSummaryPreview, selectedRecording, summarizingRecordingId]);
 
@@ -11350,7 +11325,10 @@ export default function DashboardApp() {
                                                                     Summary will be available when the meeting ends
                                                                 </div>
                                                             ) : summarizingRecordingId === selectedRecording.id ? (
-                                                                <RecordingSummaryAnimation streamingSummaryText={streamingSummaryText} />
+                                                                <RecordingSummaryAnimation
+                                                                    streamingSummaryText={streamingSummaryText}
+                                                                    modelLoad={summaryModelLoad?.recordingId === selectedRecording.id ? summaryModelLoad : null}
+                                                                />
                                                             ) : selectedRecording.summary ? (
                                                                 <div className="es-md-prose es-writing-text max-w-none [&>*:first-child]:mt-0 [&>*:first-child]:pt-0">
                                                                     <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={markdownComponents} urlTransform={markdownUrlTransform}>

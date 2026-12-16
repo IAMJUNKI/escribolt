@@ -24,7 +24,7 @@ const LOCAL_STT_MODELS = [
     vendor: 'NVIDIA',
     downloadBytes: 2509044141,
     // One line under the name in Settings: what it is good at and its catch.
-    summary: 'Fastest. Ignores your dictionary words, and may slip into English on mixed speech.',
+    summary: 'Fastest. Ignores your dictionary words.',
     // Same labels, in the same order, for every speech model: they are the table's columns.
     stats: [
       { label: 'Speed', value: '≈50× real time' },
@@ -43,7 +43,7 @@ const LOCAL_STT_MODELS = [
     path: 'mlx-community/whisper-large-v3-turbo-4bit',
     vendor: 'OpenAI',
     downloadBytes: 464282421,
-    summary: 'Most languages, smallest download. Uses your dictionary words to spell names right.',
+    summary: 'Most languages, less space on disk.',
     stats: [
       { label: 'Speed', value: '≈10× real time' },
       { label: 'Languages', value: '99' },

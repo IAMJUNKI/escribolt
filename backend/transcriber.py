@@ -1,3 +1,4 @@
+import contextlib
 import fnmatch
 import functools
 import gc
@@ -880,12 +881,75 @@ class Transcriber:
         )
         return {"text": "" if is_silence else result.text, "language": result.language}
 
+    @staticmethod
+    def _mlx_core():
+        try:
+            return importlib.import_module("mlx.core")
+        except Exception:
+            return None
+
+    @classmethod
+    def _clear_mlx_cache(cls):
+        """Hand MLX's cache of freed GPU buffers back to the system. Returns True when it ran."""
+        mx = cls._mlx_core()
+        clear_cache = getattr(mx, "clear_cache", None) or getattr(getattr(mx, "metal", None), "clear_cache", None)
+        if not callable(clear_cache):
+            return False
+        try:
+            clear_cache()
+            return True
+        except Exception as error:
+            print(f"[transcriber] MLX cache clear skipped: {error}")
+            return False
+
+    @classmethod
+    @contextlib.contextmanager
+    def _model_memory_scope(cls):
+        """Keep the model's memory in RAM while it runs, then free MLX's buffer cache.
+
+        Idle, macOS may swap the model out under memory pressure. Run from swap, a
+        transcription keeps paging its weights in and out: a Parakeet session left
+        idle for an hour went from 0.6 s to 17 s for the same clip. Wiring the memory
+        for the call (as mlx_audio does for Voxtral and mlx-lm for its models) pages
+        it in once. MLX also keeps the buffers a call freed (0.7 GB after a 9 s
+        Parakeet clip) and hands them to the next call: once swapped out, reusing
+        them is slow too. Clearing that cache takes about 2 ms.
+        """
+        mx = cls._mlx_core()
+        old_limit = None
+        try:
+            metal = getattr(mx, "metal", None)
+            if callable(getattr(mx, "set_wired_limit", None)) and metal is not None and metal.is_available():
+                device_info = getattr(mx, "device_info", None) or metal.device_info
+                old_limit = mx.set_wired_limit(device_info()["max_recommended_working_set_size"])
+        except Exception as error:
+            print(f"[transcriber] MLX wired limit skipped: {error}")
+            old_limit = None
+        try:
+            yield
+        finally:
+            if old_limit is not None:
+                try:
+                    # The limit must not change while an evaluation is still running.
+                    mx.synchronize()
+                    mx.set_wired_limit(old_limit)
+                except Exception as error:
+                    print(f"[transcriber] MLX wired limit restore failed: {error}")
+            cls._clear_mlx_cache()
+
     def _transcribe_audio(self, audio_path, language=None, warmup=False, on_status=None, initial_prompt=None, with_segments=False, include_language=False):
         model = self._ensure_model(on_status=on_status)
         generate = getattr(model, "generate", None)
         if not callable(generate):
             raise TranscriberRuntimeError("mlx_audio STT model.generate is unavailable")
 
+        with self._model_memory_scope():
+            return self._run_model(
+                generate, audio_path, language=language, warmup=warmup, on_status=on_status,
+                initial_prompt=initial_prompt, with_segments=with_segments, include_language=include_language,
+            )
+
+    def _run_model(self, generate, audio_path, language=None, warmup=False, on_status=None, initial_prompt=None, with_segments=False, include_language=False):
         if self._is_parakeet_model():
             return self._transcribe_parakeet(
                 generate, audio_path, warmup=warmup, on_status=on_status,
@@ -1005,6 +1069,32 @@ class Transcriber:
     def has_warmup_ran(self):
         return self._warmup_ran
 
+    def has_model_in_memory(self):
+        return self._model is not None
+
+    def preload(self, on_status: Optional[Callable[[str, str], None]] = None):
+        """Load the model if it is not in memory, without running it. True when this call loaded it.
+
+        After an idle unload, MLX's kernels are still compiled, so the reload is the
+        whole cost (about 0.35 s for Parakeet) and the next transcription runs at full speed.
+        """
+        with self._lock:
+            if self._model is not None and self._loaded_model_path == self.model_path:
+                return False
+            try:
+                model = self._ensure_model(on_status=on_status)
+                # MLX loads weights lazily: without this, the first transcription would read them.
+                mx = self._mlx_core()
+                parameters = getattr(model, "parameters", None)
+                if mx is not None and callable(parameters):
+                    mx.eval(parameters())
+            except TranscriberRuntimeError:
+                raise
+            except Exception as error:
+                self._mark_runtime_failure(error)
+                raise TranscriberRuntimeError(self._runtime_failure) from error
+            return True
+
     def warm(self, on_status: Optional[Callable[[str, str], None]] = None):
         with self._lock:
             self._ensure_runtime(on_status=on_status)
@@ -1080,25 +1170,15 @@ class Transcriber:
         local readiness flags and any available MLX Metal cache.
         """
         with self._lock:
-            released = bool(self._model_ready or self._warmup_ran)
+            released = bool(self._model is not None or self._model_ready or self._warmup_ran)
             self._model_ready = False
             self._warmup_ran = False
 
             self._model = None
             self._loaded_model_path = None
 
-            try:
-                mx = importlib.import_module("mlx.core")
-                metal = getattr(mx, "metal", None)
-                clear_cache = getattr(metal, "clear_cache", None) if metal is not None else None
-                if callable(clear_cache):
-                    clear_cache()
-                    released = True
-            except Exception:
-                # Runtime-specific cache API can vary; ignore when unavailable.
-                pass
-
             gc.collect()
+            self._clear_mlx_cache()
             return released
 
 if __name__ == "__main__":

@@ -348,11 +348,15 @@ function registerChatStreamIpc({
     if (type === 'progress') {
       const step = String(detail.step || '').trim();
       const message = String(detail.message || '').trim();
+      if (Number(detail.estimatedMs) > 0) {
+        detail = { ...detail, estimatedMs: Number(detail.estimatedMs), startedAt: Date.now() };
+      }
       if (step && message) {
         const next = [...run.progressSteps];
-        const existingIndex = next.findIndex((entry) => entry.step === step);
-        if (existingIndex >= 0) next[existingIndex] = { step, message };
-        else next.push({ step, message });
+        const entry = detail.estimatedMs ? { step, message, estimatedMs: detail.estimatedMs, startedAt: detail.startedAt } : { step, message };
+        const existingIndex = next.findIndex((existing) => existing.step === step);
+        if (existingIndex >= 0) next[existingIndex] = entry;
+        else next.push(entry);
         run.progressSteps = next;
       }
     } else if (type === 'delta') {
@@ -679,7 +683,12 @@ function registerChatStreamIpc({
                     if (parsed.text) receivedText = true;
                     event.sender.send('chat:chunk', parsed.text);
                   } else if (parsed.event === 'progress') {
-                    event.sender.send('chat:progress', { step: parsed.step || 'llm', message: parsed.message || '' });
+                    event.sender.send('chat:progress', {
+                      step: parsed.step || 'llm',
+                      message: parsed.message || '',
+                      // Set while the local model loads after an idle unload: drives a countdown.
+                      ...(Number(parsed.estimatedMs) > 0 ? { estimatedMs: Number(parsed.estimatedMs) } : {}),
+                    });
                   } else if (parsed.event === 'done') {
                     if (!doneSent) {
                       doneSent = true;

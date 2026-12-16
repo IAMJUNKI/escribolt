@@ -2749,6 +2749,11 @@ app.whenReady().then(async () => {
         });
       }
     },
+    sendSummaryProgress: (progress) => {
+      if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+        dashboardWindow.webContents.send('recordings:summary-progress', progress);
+      }
+    },
     normalizeGlobalAskHistoryMessages,
     normalizeGlobalAskModelSelection,
     normalizeGlobalAskContextSelection,

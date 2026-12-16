@@ -92,6 +92,30 @@ test('batch dictation reports the raw transcript, route and paste result to hist
   });
 });
 
+test('a local dictation asks the backend to reload an unloaded speech model while recording', async () => {
+  const { isRoutePlanLocal } = require('../ai/routing');
+  const recordingRequests = async (route) => {
+    const requests = [];
+    const { deps } = batchPipelineDeps({
+      getSttRoutingPreview: () => ({ route }),
+      isRoutePlanLocal,
+      postToBackendAsync: async (path, payload) => {
+        requests.push({ path, payload });
+        return { status: 'success', audio_file: '/tmp/dictation.wav' };
+      },
+    });
+    await runVoiceActionPipeline({ sessionId: 's1', actionMode: 'transcription' }, deps);
+    return requests.filter((request) => request.path === '/start_recording');
+  };
+
+  const local = await recordingRequests({ prefersBatch: true, mode: 'local', provider: 'local' });
+  assert.equal(local.length, 1);
+  assert.equal(local[0].payload.preload_local_stt, true);
+
+  const cloud = await recordingRequests({ prefersBatch: true, mode: 'pro', provider: 'deepgram' });
+  assert.equal(cloud[0].payload.preload_local_stt, false);
+});
+
 test('quick-note captures are reported to history too', async () => {
   const notes = [];
   const { deps, outcomes } = batchPipelineDeps({ handleQuickNoteCompletion: (text) => notes.push(text) });

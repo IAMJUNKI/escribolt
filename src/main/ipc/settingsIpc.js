@@ -136,6 +136,8 @@ function updateUiSettings({
   warmLocalSttRuntimeIfNeeded,
 }) {
   const settings = getSettings();
+  const sttRouteWasLocal = isCurrentSttRouteLocal();
+  const previousLocalSttModel = settings.localSttModel;
 
   if (Object.prototype.hasOwnProperty.call(patch, 'mode') && ['local', 'byok', 'pro'].includes(patch.mode)) {
     if (patch.mode === 'pro' && !getAuthState().isLoggedIn) {
@@ -442,7 +444,9 @@ function updateUiSettings({
   syncRecordModeWidget(getTrayRecordModeStatus());
   const latestUiSettings = getUiSettings();
   broadcastUiSettingsUpdated(latestUiSettings);
-  if (isCurrentSttRouteLocal()) {
+  // Warm only when this change moves speech to this Mac or picks another speech model.
+  // Any other change (a toggle, the sidebar width) would reload a model the idle timer unloaded.
+  if (isCurrentSttRouteLocal() && (!sttRouteWasLocal || settings.localSttModel !== previousLocalSttModel)) {
     warmLocalSttRuntimeIfNeeded('settings-update');
   }
   return latestUiSettings;

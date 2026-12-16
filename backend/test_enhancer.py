@@ -1,7 +1,43 @@
 import unittest
 from unittest.mock import patch
 
+import backend.enhancer as enhancer_module
 from backend.enhancer import Enhancer, strip_think_blocks
+
+
+class LoadEstimateTests(unittest.TestCase):
+    """After an idle unload the local model loads on demand; the app counts this estimate down."""
+
+    def setUp(self):
+        enhancer_module._last_load_seconds.clear()
+        self.addCleanup(enhancer_module._last_load_seconds.clear)
+        self.enhancer = Enhancer("mlx-community/Qwen3.5-4B-MLX-4bit")
+        self.enhancer._generate_fn = lambda *args, **kwargs: ""
+
+    def test_first_estimate_comes_from_the_weights_size(self):
+        with patch.object(self.enhancer, "_cached_weights_bytes", return_value=2200 * 2**20):
+            self.assertEqual(self.enhancer.estimate_load_ms(), 4000)  # 2200 MB at 550 MB/s
+        with patch.object(self.enhancer, "_cached_weights_bytes", return_value=None):
+            self.assertIsNone(self.enhancer.estimate_load_ms())  # not downloaded: no countdown
+
+    def test_cached_load_reports_the_estimate_then_measures_the_real_time(self):
+        clock = iter([100.0, 103.25])
+        self.enhancer._load_fn = lambda _path: (object(), object())
+        statuses = []
+        with patch.object(self.enhancer, "_has_cached_model_files", return_value=True), \
+                patch.object(self.enhancer, "_cached_weights_bytes", return_value=2200 * 2**20), \
+                patch("backend.enhancer.time.monotonic", side_effect=lambda: next(clock)):
+            self.enhancer.load_model(on_status=lambda stage, message, details=None: statuses.append((stage, details)))
+        self.assertIn(("loading-model", {"estimatedMs": 4000}), statuses)
+        self.assertEqual(self.enhancer.estimate_load_ms(), 3250)  # the next load uses the measured time
+
+    def test_a_download_reports_no_estimate(self):
+        self.enhancer._load_fn = lambda _path: (object(), object())
+        statuses = []
+        with patch.object(self.enhancer, "_has_cached_model_files", return_value=False):
+            self.enhancer.load_model(on_status=lambda stage, message, details=None: statuses.append((stage, details)))
+        self.assertIn(("loading-model", None), statuses)
+        self.assertEqual(enhancer_module._last_load_seconds, {})
 
 
 class EnhancerLoadStatusTests(unittest.TestCase):
@@ -16,7 +52,7 @@ class EnhancerLoadStatusTests(unittest.TestCase):
         statuses = []
 
         with patch.object(enhancer, "_has_cached_model_files", return_value=False):
-            enhancer.load_model(on_status=lambda stage, message: statuses.append((stage, message)))
+            enhancer.load_model(on_status=lambda stage, message, *_details: statuses.append((stage, message)))
 
         loading_message = next(message for stage, message in statuses if stage == "loading-model")
         self.assertIn("Downloading Qwen", loading_message)
@@ -28,7 +64,7 @@ class EnhancerLoadStatusTests(unittest.TestCase):
         statuses = []
 
         with patch.object(enhancer, "_has_cached_model_files", return_value=True):
-            enhancer.load_model(on_status=lambda stage, message: statuses.append((stage, message)))
+            enhancer.load_model(on_status=lambda stage, message, *_details: statuses.append((stage, message)))
 
         loading_message = next(message for stage, message in statuses if stage == "loading-model")
         self.assertIn("Loading cached Qwen", loading_message)
@@ -41,7 +77,7 @@ class EnhancerLoadStatusTests(unittest.TestCase):
         statuses = []
 
         with patch.object(enhancer, "_has_cached_model_files", return_value=False):
-            enhancer.load_model(on_status=lambda stage, message: statuses.append((stage, message)))
+            enhancer.load_model(on_status=lambda stage, message, *_details: statuses.append((stage, message)))
 
         loading_message = next(message for stage, message in statuses if stage == "loading-model")
         self.assertIn("Downloading Qwen 3.5 (about 3 GB)", loading_message)

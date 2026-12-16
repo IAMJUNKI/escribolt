@@ -8,6 +8,7 @@ import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import HoverTooltip from './HoverTooltip';
 import ComposerModelPicker from './ComposerModelPicker';
+import LocalModelLoadCountdown from './LocalModelLoadCountdown';
 import { ipcRenderer, openExternal } from '../electronBridge';
 import { classifyMarkdownUrl, markdownUrlTransform } from '../security/urlPolicy';
 
@@ -61,6 +62,9 @@ export interface GlobalAskSendPayload {
 export interface ProgressStep {
     step: string;
     message: string;
+    // Set while the local AI model loads after an idle unload.
+    estimatedMs?: number;
+    startedAt?: number;
 }
 
 export interface GlobalAskTabProps {
@@ -1232,9 +1236,17 @@ export default function GlobalAskTab({
                                                 ) : (
                                                     <span className="w-1 h-1 rounded-full bg-[#4CAE6B] shrink-0 opacity-60" />
                                                 )}
-                                                <span className={`text-xs ${isLast && isLoading && !isStreaming ? 'text-[var(--general-text)] font-medium' : 'opacity-70'}`}>
-                                                    {stepEntry.message}
-                                                </span>
+                                                {isLast && isLoading && !isStreaming && stepEntry.estimatedMs && stepEntry.startedAt ? (
+                                                    <LocalModelLoadCountdown
+                                                        estimatedMs={stepEntry.estimatedMs}
+                                                        startedAt={stepEntry.startedAt}
+                                                        className="text-xs text-[var(--general-text)] font-medium"
+                                                    />
+                                                ) : (
+                                                    <span className={`text-xs ${isLast && isLoading && !isStreaming ? 'text-[var(--general-text)] font-medium' : 'opacity-70'}`}>
+                                                        {stepEntry.message}
+                                                    </span>
+                                                )}
                                             </div>
                                         );
                                     })

@@ -451,18 +451,21 @@ async function runLocalStreamingRecordingSummary({
   summaryLanguage,
   summaryPreferences,
   onChunk,
+  onProgress = null,
   runLocalStreamingPromptCompletion,
 } = {}) {
   return runLocalStreamingPromptCompletion({
     prompt: buildRecordingSummaryPrompt({ summaryLanguage, summaryPreferences }),
     selectedText: transcript || null,
     onChunk,
+    onProgress,
   });
 }
 
 async function executeRecordingSummary({
   transcript,
   onChunk = null,
+  onProgress = null,
   onRoute = null,
   summaryLanguage,
   summaryPreferences,
@@ -495,7 +498,9 @@ async function executeRecordingSummary({
 
   if (plan.route.mode === 'local') {
     if (onChunk) {
-      const summaryText = await runLocalStreaming({ transcript, summaryLanguage, summaryPreferences, onChunk: emitSummaryChunk });
+      const summaryText = await runLocalStreaming({
+        transcript, summaryLanguage, summaryPreferences, onChunk: emitSummaryChunk, onProgress,
+      });
       return finishSummaryStream(summaryText);
     }
     return runLocal({ transcript, summaryLanguage, summaryPreferences });
@@ -665,20 +670,22 @@ function createRecordingSummaryController({
     });
   }
 
-  async function controllerRunLocalStreamingRecordingSummary({ transcript, summaryLanguage, summaryPreferences, onChunk }) {
+  async function controllerRunLocalStreamingRecordingSummary({ transcript, summaryLanguage, summaryPreferences, onChunk, onProgress = null }) {
     return runLocalStreamingRecordingSummary({
       transcript,
       summaryLanguage,
       summaryPreferences,
       onChunk,
+      onProgress,
       runLocalStreamingPromptCompletion,
     });
   }
 
-  async function controllerExecuteRecordingSummary({ transcript, onChunk = null, onRoute = null }) {
+  async function controllerExecuteRecordingSummary({ transcript, onChunk = null, onProgress = null, onRoute = null }) {
     return executeRecordingSummary({
       transcript,
       onChunk,
+      onProgress,
       onRoute,
       summaryLanguage: normalizeRecordingSummaryLanguageCode(getSummaryLanguage()),
       summaryPreferences: normalizeRecordingSummaryPreferences(getSummaryPreferences()),

@@ -242,6 +242,7 @@ function registerMainIpcHandlers({
   executeRecordingSummary,
   updateRecordingSummary,
   sendSummaryChunk,
+  sendSummaryProgress,
   normalizeGlobalAskHistoryMessages,
   normalizeGlobalAskModelSelection,
   normalizeGlobalAskContextSelection,
@@ -554,6 +555,7 @@ function registerMainIpcHandlers({
     executeRecordingSummary,
     updateRecordingSummary,
     sendSummaryChunk,
+    sendSummaryProgress,
   });
 
   registerGlobalAskIpc({
@@ -598,6 +600,7 @@ function registerMainIpcHandlers({
     buildLocalAiRuntimePayload,
     refreshLocalLlmRuntimeStatus,
     updateLocalLlmRuntimeStatus,
+    postToBackendAsync,
   });
 
   registerChatsIpc({

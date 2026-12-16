@@ -220,6 +220,7 @@ async function generateRecordingSummary(payload = {}, {
   executeRecordingSummary,
   updateRecordingSummary,
   sendSummaryChunk = () => {},
+  sendSummaryProgress = () => {},
 } = {}) {
   const recordingId = payload.id;
   const shouldStream = payload.stream === true;
@@ -249,6 +250,10 @@ async function generateRecordingSummary(payload = {}, {
         ...executeOptions,
         onChunk: (chunk) => {
           sendSummaryChunk({ recordingId, chunk });
+        },
+        // The local model is loading after an idle unload: the dashboard shows a countdown.
+        onProgress: (progress) => {
+          sendSummaryProgress({ recordingId, ...progress, startedAt: Date.now() });
         },
       });
     } else {
@@ -296,6 +301,7 @@ function registerRecordingsIpc({
   executeRecordingSummary,
   updateRecordingSummary,
   sendSummaryChunk,
+  sendSummaryProgress,
 } = {}) {
   ipcMain.removeHandler('recordings:get-all');
   ipcMain.handle('recordings:get-all', () => getAllRecordings({
@@ -353,6 +359,7 @@ function registerRecordingsIpc({
     executeRecordingSummary,
     updateRecordingSummary,
     sendSummaryChunk,
+    sendSummaryProgress,
   }));
 }
 

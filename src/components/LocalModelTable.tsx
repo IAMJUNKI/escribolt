@@ -1,11 +1,48 @@
 import React from 'react';
-import { AlertTriangle, HelpCircle, Download, Loader2, Trash2 } from 'lucide-react';
+import { AlertTriangle, Download, Loader2, Trash2 } from 'lucide-react';
 import HoverTooltip from './HoverTooltip';
 import StopDownloadButton from './StopDownloadButton';
 import { formatModelBytes, isDownloading, localModelDownloadPercent, type LocalModel } from '../utils/localModels';
 
-/** Model, one column per stat, size, action. */
-const GRID = 'grid grid-cols-[minmax(0,1fr)_112px_100px_118px_96px_104px] gap-x-3';
+/**
+ * Model, one column per stat, size, action. Widths in px; the model column takes the rest
+ * but never less than MODEL_MIN_WIDTH, so a narrow window drops columns instead of squeezing them.
+ */
+const STAT_WIDTHS = [112, 100, 118];
+const SIZE_WIDTH = 96;
+const ACTION_WIDTH = 104;
+const MODEL_MIN_WIDTH = 220;
+const COLUMN_GAP = 12;
+const ROW_PADDING_X = 32;
+const GRID = 'grid gap-x-3';
+
+/** Which columns fit in `width`: Size goes first, then the stats from the last one; the first stat (Speed) stays. */
+function fitColumns(width: number, statCount: number): { stats: number; size: boolean } {
+    const needed = (stats: number, size: boolean) => {
+        const widths = [MODEL_MIN_WIDTH, ...STAT_WIDTHS.slice(0, stats), ...(size ? [SIZE_WIDTH] : []), ACTION_WIDTH];
+        return ROW_PADDING_X + widths.reduce((sum, w) => sum + w, 0) + COLUMN_GAP * (widths.length - 1);
+    };
+    // Not measured yet (or in tests): show everything.
+    if (!width) return { stats: statCount, size: true };
+    if (needed(statCount, true) <= width) return { stats: statCount, size: true };
+    let stats = statCount;
+    while (stats > 1 && needed(stats, false) > width) stats -= 1;
+    return { stats, size: false };
+}
+
+function useWidth(ref: React.RefObject<HTMLElement | null>): number {
+    const [width, setWidth] = React.useState(0);
+    React.useLayoutEffect(() => {
+        const element = ref.current;
+        if (!element) return undefined;
+        setWidth(element.getBoundingClientRect().width);
+        if (typeof ResizeObserver === 'undefined') return undefined;
+        const observer = new ResizeObserver((entries) => setWidth(entries[0].contentRect.width));
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, [ref]);
+    return width;
+}
 
 const smallButton = 'inline-flex h-7 items-center gap-1.5 rounded-full border es-global-outline px-2.5 text-xs font-medium es-general-item-hover es-general-text disabled:cursor-not-allowed disabled:opacity-50';
 const smallPrimaryButton = 'inline-flex h-7 items-center gap-1.5 rounded-full bg-emerald-600 px-2.5 text-xs font-semibold text-white disabled:opacity-50';
@@ -117,26 +154,52 @@ export default function LocalModelTable({
     onDownload,
     onRemove,
     onCancel,
+    renderMemory,
+    columnHints,
 }: {
     /** Names the radio group, e.g. "Speech model". */
     label: string;
+    /** What a column measures, shown on hovering its title, keyed by column label. */
+    columnHints?: Record<string, string>;
     models: LocalModel[];
     busyId: string | null;
     onSelect: (model: LocalModel) => void;
     onDownload: (model: LocalModel) => void;
     onRemove: (model: LocalModel) => void;
     onCancel: (model: LocalModel) => void;
+    /** A line under the model while it is loaded in memory. */
+    renderMemory?: (model: LocalModel) => React.ReactNode;
 }) {
-    const columns = models[0]?.stats.map((stat) => stat.label) || [];
+    const allColumns = models[0]?.stats.map((stat) => stat.label) || [];
     const busy = busyId !== null;
+    const containerRef = React.useRef<HTMLDivElement>(null);
+    const fit = fitColumns(useWidth(containerRef), allColumns.length);
+    const columns = allColumns.slice(0, fit.stats);
+    const dataColumnCount = columns.length + (fit.size ? 1 : 0);
+    const gridStyle: React.CSSProperties = {
+        gridTemplateColumns: [
+            `minmax(${MODEL_MIN_WIDTH}px,1fr)`,
+            ...STAT_WIDTHS.slice(0, columns.length).map((w) => `${w}px`),
+            ...(fit.size ? [`${SIZE_WIDTH}px`] : []),
+            `${ACTION_WIDTH}px`,
+        ].join(' '),
+    };
 
     return (
-        <div className="overflow-x-auto rounded-2xl border es-global-outline">
-            <div className="min-w-[640px]" role="radiogroup" aria-label={label}>
-                <div className={`${GRID} es-surface px-4 py-2 text-[11px] font-medium uppercase tracking-wide es-general-secondary-text`} aria-hidden="true">
+        <div ref={containerRef} className="overflow-x-auto rounded-2xl border es-global-outline">
+            <div role="radiogroup" aria-label={label}>
+                <div style={gridStyle} className={`${GRID} es-surface px-4 py-2 text-[11px] font-medium uppercase tracking-wide es-general-secondary-text`} aria-hidden="true">
                     <div>Model</div>
-                    {columns.map((column) => <div key={column}>{column}</div>)}
-                    <div>Size</div>
+                    {columns.map((column) => (
+                        <div key={column}>
+                            {columnHints?.[column] ? (
+                                <HoverTooltip multiline label={columnHints[column]}>
+                                    <span className="cursor-help underline decoration-dotted underline-offset-2">{column}</span>
+                                </HoverTooltip>
+                            ) : column}
+                        </div>
+                    ))}
+                    {fit.size ? <div>Size</div> : null}
                     <div />
                 </div>
                 {models.map((model) => {
@@ -145,6 +208,7 @@ export default function LocalModelTable({
                     return (
                         <div
                             key={model.id}
+                            style={gridStyle}
                             className={`${GRID} gap-y-1 border-t es-global-outline px-4 py-3 ${model.selected ? 'bg-emerald-600/5' : ''}`}
                             data-testid={`local-model-${model.id}`}
                         >
@@ -171,26 +235,20 @@ export default function LocalModelTable({
                                     <span className="shrink-0 rounded-full border es-global-outline px-1.5 py-px text-[11px] font-medium es-general-secondary-text">Recommended</span>
                                 ) : null}
                             </button>
-                            {model.stats.map((stat) => (
-                                <div key={stat.label} className="flex items-center gap-1 self-center text-sm tabular-nums es-general-text">
-                                    {stat.value}
+                            {model.stats.slice(0, columns.length).map((stat) => (
+                                <div key={stat.label} className="self-center truncate text-sm tabular-nums es-general-text">
                                     {stat.label === 'Languages' && model.languages?.length ? (
                                         <HoverTooltip multiline label={languageList(model.languages)}>
-                                            <span
-                                                className="inline-flex es-general-secondary-text"
-                                                tabIndex={0}
-                                                role="img"
-                                                aria-label={`Languages: ${languageList(model.languages)}`}
-                                            >
-                                                <HelpCircle size={13} />
-                                            </span>
+                                            <span className="cursor-help underline decoration-dotted underline-offset-2">{stat.value}</span>
                                         </HoverTooltip>
-                                    ) : null}
+                                    ) : stat.value}
                                 </div>
                             ))}
-                            <div className="self-center text-sm tabular-nums es-general-text">
-                                {formatModelBytes(model.downloaded === true && model.sizeOnDiskBytes ? model.sizeOnDiskBytes : model.downloadBytes)}
-                            </div>
+                            {fit.size ? (
+                                <div className="self-center text-sm tabular-nums es-general-text">
+                                    {formatModelBytes(model.downloaded === true && model.sizeOnDiskBytes ? model.sizeOnDiskBytes : model.downloadBytes)}
+                                </div>
+                            ) : null}
                             <div className="row-span-2 flex items-center justify-end">
                                 <RowAction
                                     model={model}
@@ -201,8 +259,9 @@ export default function LocalModelTable({
                                 />
                             </div>
 
-                            <div className="col-span-4 pl-[26px] text-xs leading-relaxed es-general-secondary-text">
+                            <div style={{ gridColumn: `span ${dataColumnCount} / span ${dataColumnCount}` }} className="pl-[26px] text-xs leading-relaxed es-general-secondary-text">
                                 <span>{model.vendor} · {model.summary}</span>
+                                {renderMemory ? renderMemory(model) : null}
                                 {model.unsupportedLanguage ? (
                                     <span className="mt-1 flex items-start gap-1.5 text-amber-600" role="note">
                                         <AlertTriangle size={12} className="mt-0.5 shrink-0" />

@@ -86,7 +86,54 @@ test('each kind is one comparison table: the numbers across, the model in use ch
 
     expect(within(screen.getByTestId('local-model-qwen')).getByText('32K tokens')).toBeTruthy();
     // Space used by every model on this Mac: 0.46 + 3.06 + 4.30 GB.
-    expect(screen.getByText('7.8 GB used on this Mac')).toBeTruthy();
+    expect(screen.getByText('7.8 GB on disk')).toBeTruthy();
+});
+
+function memoryEntry(fields: Record<string, any>) {
+    return { loaded: false, model: '', id: null, bytes: 0, idleUnloadSeconds: 300, inUse: false, unloadsInSeconds: null, ...fields };
+}
+
+test('the loaded model shows its memory on its own row and can be unloaded there', async () => {
+    let memory = {
+        speech: memoryEntry({ loaded: true, model: 'mlx-community/whisper-large-v3-turbo-4bit', id: 'whisper-turbo', bytes: 1_300_000_000, unloadsInSeconds: 268 }),
+        llm: memoryEntry({ model: 'mlx-community/Qwen3.5-4B-MLX-4bit', id: 'qwen35' }),
+        totalBytes: 1_350_000_000,
+    };
+    const unloadCalls: any[] = [];
+    renderPage(payload(), {
+        'runtime:model-memory': () => ({ status: 'success', memory }),
+        'runtime:unload-models': (models) => {
+            unloadCalls.push(models);
+            memory = { ...memory, speech: memoryEntry({ model: memory.speech.model, id: 'whisper-turbo' }), totalBytes: 0 };
+            return { status: 'success', memory };
+        },
+    });
+
+    const whisper = await screen.findByTestId('local-model-whisper-turbo');
+    await within(whisper).findByText('In memory · 1.3 GB · unloads in 4:28');
+    // Only the loaded model gets the line, and the header adds up what is loaded.
+    expect(within(screen.getByTestId('local-model-qwen35')).queryByText(/In memory/)).toBeNull();
+    expect(within(screen.getByTestId('local-model-parakeet-v3')).queryByText(/In memory/)).toBeNull();
+    expect(screen.getByTestId('model-memory-total').textContent).toContain('1.3 GB in memory');
+
+    fireEvent.click(within(whisper).getByRole('button', { name: 'Unload Whisper from memory' }));
+    await within(whisper).findByText("Unloaded. It loads again when it's needed.");
+    expect(unloadCalls).toEqual([['speech']]);
+    expect(screen.getByTestId('model-memory-total').textContent).toContain('Nothing in memory');
+});
+
+test('a refused unload says why', async () => {
+    const memory = {
+        speech: memoryEntry({ loaded: true, model: 'w', id: 'whisper-turbo', bytes: 1_300_000_000, unloadsInSeconds: 100 }),
+        llm: memoryEntry({}),
+        totalBytes: 1_300_000_000,
+    };
+    renderPage(payload(), {
+        'runtime:model-memory': () => ({ status: 'success', memory }),
+        'runtime:unload-models': () => ({ status: 'busy', message: 'A model is in use. Try again when it finishes.' }),
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Unload Whisper from memory' }));
+    await screen.findByText('A model is in use. Try again when it finishes.');
 });
 
 test('picking a downloaded model saves it; one not downloaded must be downloaded first', async () => {
@@ -145,11 +192,34 @@ test('a speech model that cannot transcribe the picked language says so', async 
     expect(within(parakeet).getByRole('note').textContent).toContain("Doesn't transcribe Japanese");
 });
 
-test('a model with a fixed set of languages lists them behind a help icon', async () => {
+test('a model with a fixed set of languages lists them on hovering the count', async () => {
     renderPage(payload());
     const parakeet = await screen.findByTestId('local-model-parakeet-v3');
-    expect(within(parakeet).getByRole('img', { name: 'Languages: English, German, Spanish' })).toBeTruthy();
-    expect(within(screen.getByTestId('local-model-whisper-turbo')).queryByRole('img', { name: /Languages/ })).toBeNull();
+    fireEvent.mouseEnter(within(parakeet).getByText('25 European').parentElement as HTMLElement);
+    expect(await screen.findByText('English, German, Spanish')).toBeTruthy();
+});
+
+test('a narrow table drops Size first, then the last stat, then Languages; Speed stays', async () => {
+    const widthSpy = jest.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
+    const columnsAt = async (width: number) => {
+        widthSpy.mockReturnValue({ width } as DOMRect);
+        renderPage(payload());
+        const parakeet = await screen.findByTestId('local-model-parakeet-v3');
+        const shown = ['Speed', 'Languages', 'English errors', 'Size'].filter((title) => screen.queryAllByText(title).length > 0);
+        const values = ['≈50× real time', '25 European', '6.3%', '2.5 GB'].filter((value) => within(parakeet).queryAllByText(value).length > 0);
+        cleanup();
+        return { shown, values };
+    };
+    try {
+        expect((await columnsAt(900)).shown).toEqual(['Speed', 'Languages', 'English errors', 'Size']);
+        expect((await columnsAt(800)).shown).toEqual(['Speed', 'Languages', 'English errors']);
+        expect((await columnsAt(700)).shown).toEqual(['Speed', 'Languages']);
+        const narrow = await columnsAt(500);
+        expect(narrow.shown).toEqual(['Speed']);
+        expect(narrow.values).toEqual(['≈50× real time']);
+    } finally {
+        widthSpy.mockRestore();
+    }
 });
 
 test('Request a model opens the website form, with nothing about this Mac in the link', async () => {

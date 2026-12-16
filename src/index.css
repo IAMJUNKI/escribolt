@@ -67,220 +67,76 @@ body {
     }
 }
 
-/* ── Recording Summary Animation ───────────────────── */
+/* ── Recording summary in progress ─────────────────── */
+/* Same language as chat's "Thinking…": a pulsing dot, a shimmering status line,
+   and placeholder lines shaped like the summary, in theme colors. */
 
-.es-summary-animation-shell {
-    color: var(--general-text, #1f2937);
+.es-summary-progress-dot {
+    width: 7px;
+    height: 7px;
+    flex-shrink: 0;
+    border-radius: 9999px;
+    background-color: #4CAE6B;
+    animation: es-summary-progress-pulse 1.4s ease-in-out infinite;
 }
 
-.es-summary-animation-svg {
-    width: min(100%, 720px);
-    max-width: 720px;
-    height: auto;
-    overflow: visible;
+.es-summary-progress-text {
+    background: linear-gradient(90deg, var(--general-text) 40%, var(--general-secondary-text) 50%, var(--general-text) 60%);
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: es-summary-progress-shimmer 4.8s ease-in-out infinite;
 }
 
-.es-summary-wave {
-    fill: none;
-    stroke: var(--general-eye-catch, #0078D4);
-    stroke-width: 4;
-    stroke-linecap: round;
-    stroke-dasharray: 22 18;
-    animation: es-summary-wave-flow 1.8s linear infinite;
+.es-summary-skeleton-line {
+    border-radius: 9999px;
+    background: linear-gradient(
+        90deg,
+        color-mix(in srgb, var(--general-text) 7%, transparent) 25%,
+        color-mix(in srgb, var(--general-text) 13%, transparent) 50%,
+        color-mix(in srgb, var(--general-text) 7%, transparent) 75%
+    );
+    background-size: 200% 100%;
+    animation: es-summary-progress-shimmer 2.4s ease-in-out infinite;
 }
 
-.es-summary-wave-one {
-    opacity: 0.84;
+.es-summary-skeleton-bullet {
+    width: 5px;
+    height: 5px;
+    flex-shrink: 0;
+    border-radius: 9999px;
+    background-color: color-mix(in srgb, var(--general-text) 13%, transparent);
 }
 
-.es-summary-wave-two {
-    stroke: #f59e0b;
-    opacity: 0.7;
-    animation-delay: -0.45s;
-}
+@keyframes es-summary-progress-shimmer {
+    0% {
+        background-position: -200% 0;
+    }
 
-.es-summary-wave-three {
-    stroke: #10b981;
-    opacity: 0.62;
-    animation-delay: -0.9s;
-}
-
-.es-summary-bridge-lines path {
-    fill: none;
-    stroke: var(--global-outlines, #d6d3d1);
-    stroke-width: 2.5;
-    stroke-linecap: round;
-    stroke-dasharray: 8 12;
-    animation: es-summary-bridge-flow 2.4s linear infinite;
-}
-
-.es-summary-doc {
-    animation: es-summary-soft-float 3.2s ease-in-out infinite;
-    transform-box: fill-box;
-    transform-origin: center;
-}
-
-.es-summary-doc-page,
-.es-summary-doc-fold,
-.es-summary-doc-line,
-.es-summary-check-box,
-.es-summary-check-mark {
-    fill: none;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-}
-
-.es-summary-doc-page {
-    fill: rgba(128, 128, 128, 0.035);
-    stroke: var(--general-text, #1f2937);
-    stroke-width: 3;
-    stroke-dasharray: 640;
-    stroke-dashoffset: 640;
-    animation: es-summary-stroke-draw 3s ease-in-out infinite alternate;
-}
-
-.es-summary-doc-fold {
-    stroke: var(--general-secondary-text, #78716c);
-    stroke-width: 2.5;
-    stroke-dasharray: 120;
-    stroke-dashoffset: 120;
-    animation: es-summary-stroke-draw 2.8s ease-in-out infinite alternate;
-    animation-delay: 0.2s;
-}
-
-.es-summary-doc-line,
-.es-summary-check-box {
-    stroke: var(--general-secondary-text, #78716c);
-    stroke-width: 3;
-    stroke-dasharray: 130;
-    stroke-dashoffset: 130;
-    animation: es-summary-stroke-draw 2.6s ease-in-out infinite alternate;
-}
-
-.es-summary-doc-line-two,
-.es-summary-check-box-one,
-.es-summary-check-mark-one,
-.es-summary-doc-task-one {
-    animation-delay: 0.24s;
-}
-
-.es-summary-doc-line-three,
-.es-summary-check-box-two,
-.es-summary-check-mark-two,
-.es-summary-doc-task-two {
-    animation-delay: 0.48s;
-}
-
-.es-summary-doc-line-four {
-    animation-delay: 0.72s;
-}
-
-.es-summary-check-mark {
-    stroke: var(--general-eye-catch, #0078D4);
-    stroke-width: 4;
-    stroke-dasharray: 32;
-    stroke-dashoffset: 32;
-    animation: es-summary-stroke-draw 2.2s ease-in-out infinite alternate;
-}
-
-.es-summary-orbit {
-    transform-box: fill-box;
-    transform-origin: center;
-    animation: es-summary-node-orbit 8s linear infinite;
-}
-
-.es-summary-orbit-two {
-    animation-duration: 11s;
-    animation-direction: reverse;
-}
-
-.es-summary-orbit circle {
-    fill: var(--general-eye-catch, #0078D4);
-    opacity: 0.82;
-    animation: es-summary-node-pulse 1.8s ease-in-out infinite;
-}
-
-.es-summary-orbit-two circle {
-    fill: #10b981;
-}
-
-.es-summary-orbit path {
-    fill: none;
-    stroke: #f59e0b;
-    stroke-width: 3;
-    stroke-linecap: round;
-    opacity: 0.86;
-    animation: es-summary-node-pulse 1.8s ease-in-out infinite;
-}
-
-.es-summary-animation-status {
-    color: var(--general-secondary-text, #78716c);
-}
-
-@keyframes es-summary-wave-flow {
-    to {
-        stroke-dashoffset: -80;
+    100% {
+        background-position: 200% 0;
     }
 }
 
-@keyframes es-summary-bridge-flow {
-    to {
-        stroke-dashoffset: -40;
-    }
-}
-
-@keyframes es-summary-stroke-draw {
-    to {
-        stroke-dashoffset: 0;
-    }
-}
-
-@keyframes es-summary-soft-float {
+@keyframes es-summary-progress-pulse {
 
     0%,
     100% {
-        transform: translateY(0) scale(1);
+        opacity: 0.35;
     }
 
     50% {
-        transform: translateY(-5px) scale(1.01);
-    }
-}
-
-@keyframes es-summary-node-orbit {
-    to {
-        transform: rotate(360deg);
-    }
-}
-
-@keyframes es-summary-node-pulse {
-
-    0%,
-    100% {
-        opacity: 0.46;
-        transform: scale(0.92);
-    }
-
-    50% {
-        opacity: 0.96;
-        transform: scale(1.12);
+        opacity: 1;
     }
 }
 
 @media (prefers-reduced-motion: reduce) {
 
-    .es-summary-animation-svg *,
-    .es-summary-doc,
-    .es-summary-orbit {
-        animation: none !important;
-    }
-
-    .es-summary-doc-page,
-    .es-summary-doc-fold,
-    .es-summary-doc-line,
-    .es-summary-check-box,
-    .es-summary-check-mark {
-        stroke-dashoffset: 0;
+    .es-summary-progress-dot,
+    .es-summary-progress-text,
+    .es-summary-skeleton-line {
+        animation: none;
     }
 }
 

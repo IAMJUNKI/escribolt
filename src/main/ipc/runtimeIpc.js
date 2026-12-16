@@ -101,6 +101,36 @@ async function warmLocalLlm({
   }
 }
 
+const MODEL_MEMORY_UNAVAILABLE = 'Model memory is unavailable while the local AI service is starting.';
+
+async function getModelMemory({ postToBackendAsync } = {}) {
+  try {
+    const result = await postToBackendAsync('/runtime/models/memory', {});
+    return { status: 'success', memory: result && result.memory ? result.memory : null };
+  } catch (error) {
+    return { status: 'error', memory: null, message: MODEL_MEMORY_UNAVAILABLE };
+  }
+}
+
+// models: 'speech' and/or 'llm'. The backend refuses while a model is in use.
+async function unloadModels(models, { postToBackendAsync } = {}) {
+  const wanted = (Array.isArray(models) ? models : [])
+    .filter((name) => name === 'speech' || name === 'llm');
+  try {
+    const result = await postToBackendAsync('/runtime/release_models', { models: wanted });
+    if (result && result.status === 'busy') {
+      return { status: 'busy', message: result.message, memory: null };
+    }
+    return {
+      status: 'success',
+      released: result && result.released ? result.released : {},
+      memory: result && result.memory ? result.memory : null,
+    };
+  } catch (error) {
+    return { status: 'error', memory: null, message: MODEL_MEMORY_UNAVAILABLE };
+  }
+}
+
 function registerRuntimeIpc({
   ipcMain,
   getSttRoutingPreview,
@@ -113,7 +143,12 @@ function registerRuntimeIpc({
   buildLocalAiRuntimePayload,
   refreshLocalLlmRuntimeStatus,
   updateLocalLlmRuntimeStatus,
+  postToBackendAsync,
 } = {}) {
+  ipcMain.removeHandler('runtime:model-memory');
+  ipcMain.handle('runtime:model-memory', async () => getModelMemory({ postToBackendAsync }));
+  ipcMain.removeHandler('runtime:unload-models');
+  ipcMain.handle('runtime:unload-models', async (_event, models) => unloadModels(models, { postToBackendAsync }));
   ipcMain.removeHandler('get-stt-routing-preview');
   ipcMain.handle('get-stt-routing-preview', (_event, options = {}) => getSttRoutingPreview(options));
   ipcMain.removeHandler('runtime:local-stt-status');
@@ -146,6 +181,8 @@ function registerRuntimeIpc({
 
 module.exports = {
   getLocalLlmStatus,
+  getModelMemory,
+  unloadModels,
   getLocalSttStatus,
   registerRuntimeIpc,
   warmLocalLlm,

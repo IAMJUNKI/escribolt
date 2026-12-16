@@ -3,6 +3,7 @@ import { ExternalLink, HardDrive } from 'lucide-react';
 import type { UiSettings } from '../types';
 import { SettingsPage, SettingsSection } from '../components/SettingsLayout';
 import LocalModelTable from '../components/LocalModelTable';
+import { ModelMemoryLine, ModelMemoryTotal, useModelMemory } from '../components/ModelMemory';
 import Modal from '../components/Modal';
 import { ipcRenderer, openExternal } from '../electronBridge';
 import {
@@ -40,6 +41,7 @@ export default function SettingsLocalModelsPage({ settings, updateSettings }: Se
     const [message, setMessage] = React.useState('');
     const [pendingRemoval, setPendingRemoval] = React.useState<Removable | null>(null);
     const mounted = React.useRef(true);
+    const memory = useModelMemory();
 
     const refresh = React.useCallback(async () => {
         try {
@@ -114,16 +116,28 @@ export default function SettingsLocalModelsPage({ settings, updateSettings }: Se
             + leftovers.reduce((sum, model) => sum + model.sizeOnDiskBytes, 0)
         : 0;
 
-    const table = (kind: 'stt' | 'llm', label: string) => (
+    const table = (kind: 'stt' | 'llm', label: string, columnHints: Record<string, string>) => (
         <div className="pt-3">
             <LocalModelTable
                 label={label}
+                columnHints={columnHints}
                 models={payload ? payload[kind] : []}
                 busyId={busyId}
                 onSelect={(model) => { void select(model); }}
                 onDownload={(model) => { void download(model); }}
                 onRemove={(model) => setPendingRemoval(model)}
                 onCancel={(model) => { void cancelDownload(model); }}
+                renderMemory={(model) => (
+                    <ModelMemoryLine
+                        memory={memory}
+                        kind={kind === 'stt' ? 'speech' : 'llm'}
+                        modelId={model.id}
+                        modelLabel={model.shortLabel}
+                        onUnloadResult={(result) => {
+                            if (result.status !== 'success') setMessage(result.message || `Couldn't unload ${model.shortLabel}. Try again.`);
+                        }}
+                    />
+                )}
             />
         </div>
     );
@@ -138,10 +152,15 @@ export default function SettingsLocalModelsPage({ settings, updateSettings }: Se
         <SettingsPage
             title="On-device models"
             description="The models behind workflows set to On this Mac in AI Engine. Each downloads once, then runs offline."
-            headerAction={usedBytes > 0 ? (
-                <span className="inline-flex items-center gap-1.5 pt-2 text-xs es-general-secondary-text">
-                    <HardDrive size={13} /> {formatModelBytes(usedBytes)} used on this Mac
-                </span>
+            headerAction={usedBytes > 0 || memory.status ? (
+                <div className="flex items-center gap-4 pt-2">
+                    {usedBytes > 0 ? (
+                        <span className="inline-flex items-center gap-1.5 text-xs es-general-secondary-text">
+                            <HardDrive size={13} /> {formatModelBytes(usedBytes)} on disk
+                        </span>
+                    ) : null}
+                    <ModelMemoryTotal memory={memory} />
+                </div>
             ) : null}
         >
             {!payload ? (
@@ -155,18 +174,18 @@ export default function SettingsLocalModelsPage({ settings, updateSettings }: Se
 
                     <SettingsSection title="Speech to text">
                         <p className="text-xs es-general-secondary-text">Transcribes Dictation and Meetings.</p>
-                        {table('stt', 'Speech model')}
-                        <p className="pt-2 text-[11px] leading-relaxed es-general-secondary-text">
-                            Speed measured on an M4 Mac with 16 GB, on 10–70 second dictations. English errors: word error rate on the Open ASR Leaderboard.
-                        </p>
+                        {table('stt', 'Speech model', {
+                            Speed: 'Measured on an M4 Mac with 16 GB, on 10–70 second dictations.',
+                            'English errors': 'Word error rate on the Open ASR Leaderboard.',
+                        })}
                     </SettingsSection>
 
                     <SettingsSection title="AI model">
                         <p className="text-xs es-general-secondary-text">Runs Chats and Summaries.</p>
-                        {table('llm', 'AI model')}
-                        <p className="pt-2 text-[11px] leading-relaxed es-general-secondary-text">
-                            Speed measured on an M4 Mac with 16 GB, writing a summary. Context: how much text it reads at once.
-                        </p>
+                        {table('llm', 'AI model', {
+                            Speed: 'Measured on an M4 Mac with 16 GB, writing a summary.',
+                            Context: 'How much text it reads at once.',
+                        })}
                         {leftovers.map((leftover) => (
                             <div key={leftover.id} className="mt-3 flex items-center justify-between gap-3 rounded-xl border es-global-outline px-4 py-2.5" data-testid={`leftover-${leftover.id}`}>
                                 <span className="text-xs es-general-secondary-text">

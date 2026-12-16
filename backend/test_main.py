@@ -112,6 +112,194 @@ class MainBackendTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
 
 
+class FakeIdleTranscriber:
+    def __init__(self):
+        self.in_memory = True
+        self.releases = 0
+
+    def has_model_in_memory(self):
+        return self.in_memory
+
+    def is_model_loaded(self):
+        return self.in_memory
+
+    def release_resources(self):
+        self.releases += 1
+        released, self.in_memory = self.in_memory, False
+        return released
+
+
+class FakeIdleEnhancer:
+    def __init__(self):
+        self.model = object()
+        self.unloads = 0
+
+    def unload_model(self):
+        self.unloads += 1
+        self.model = None
+        return True
+
+
+class IdleModelUnloadTests(unittest.TestCase):
+    def setUp(self):
+        self.transcriber = FakeIdleTranscriber()
+        self.enhancer = FakeIdleEnhancer()
+        for name, value in {
+            "transcriber": self.transcriber,
+            "enhancer": self.enhancer,
+            "_active_model_jobs": 0,
+            "_last_model_activity": 1000.0,
+            "LOCAL_STT_IDLE_UNLOAD_SECONDS": 300,
+            "LOCAL_LLM_IDLE_UNLOAD_SECONDS": 0,
+            "_emit_memory_event": lambda *_args, **_kwargs: None,
+        }.items():
+            patcher = patch.object(backend_main, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_speech_model_is_unloaded_after_five_idle_minutes_and_the_llm_kept(self):
+        self.assertIsNone(backend_main.release_idle_models(now=1000.0 + 299))
+        released = backend_main.release_idle_models(now=1000.0 + 300)
+        self.assertEqual(released, {"transcriber": True, "enhancer": False})
+        self.assertEqual(self.enhancer.unloads, 0)
+        # Already unloaded: later sweeps do nothing (and log nothing).
+        self.assertIsNone(backend_main.release_idle_models(now=1000.0 + 900))
+        self.assertEqual(self.transcriber.releases, 1)
+
+    def test_nothing_is_unloaded_while_a_model_job_runs(self):
+        backend_main._active_model_jobs = 1
+        self.assertIsNone(backend_main.release_idle_models(now=1000.0 + 3600))
+        self.assertEqual(self.transcriber.releases, 0)
+
+    def test_llm_is_unloaded_when_its_limit_is_set(self):
+        with patch.object(backend_main, "LOCAL_LLM_IDLE_UNLOAD_SECONDS", 600):
+            self.assertEqual(backend_main.release_idle_models(now=1000.0 + 300), {"transcriber": True, "enhancer": False})
+            self.assertEqual(backend_main.release_idle_models(now=1000.0 + 600), {"transcriber": False, "enhancer": True})
+
+    def test_a_job_resets_the_idle_clock(self):
+        backend_main.begin_model_activity()
+        backend_main.end_model_activity()
+        self.assertIsNone(backend_main.release_idle_models(now=1000.0 + 300))
+        self.assertEqual(backend_main._active_model_jobs, 0)
+
+
+class ModelMemoryStatusTests(unittest.TestCase):
+    def setUp(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        self.transcriber = FakeIdleTranscriber()
+        self.transcriber._model = nn.Linear(64, 32)  # (64*32 + 32) float32 = 8320 bytes
+        self.enhancer = FakeIdleEnhancer()
+        self.enhancer.model = nn.Linear(16, 8)  # (16*8 + 8) float32 = 544 bytes
+        mx.eval(self.transcriber._model.parameters(), self.enhancer.model.parameters())
+        for name, value in {
+            "transcriber": self.transcriber,
+            "enhancer": self.enhancer,
+            "_active_model_jobs": 0,
+            "_last_model_activity": 1000.0,
+            "LOCAL_STT_IDLE_UNLOAD_SECONDS": 300,
+            "LOCAL_LLM_IDLE_UNLOAD_SECONDS": 300,
+            "_emit_memory_event": lambda *_args, **_kwargs: None,
+        }.items():
+            patcher = patch.object(backend_main, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_status_reports_each_models_weights_and_time_until_unload(self):
+        status = backend_main.get_model_memory_status(now=1000.0 + 120)
+        self.assertEqual(status["speech"]["bytes"], 8320)
+        self.assertEqual(status["llm"]["bytes"], 544)
+        self.assertEqual(status["speech"]["unloadsInSeconds"], 180)
+        self.assertEqual(status["llm"]["unloadsInSeconds"], 180)
+        self.assertTrue(status["llm"]["loaded"])
+        self.assertFalse(status["llm"]["inUse"])
+
+    def test_status_names_the_catalog_id_of_each_model(self):
+        with patch.object(backend_main, "get_local_llm_model_path", lambda: "mlx-community/Qwen3.5-4B-MLX-4bit"):
+            self.assertEqual(backend_main.get_model_memory_status(now=1000.0)["llm"]["id"], "qwen35")
+        with patch.object(backend_main, "get_local_stt_model_path", lambda: "someone/unknown-model"):
+            self.assertIsNone(backend_main.get_model_memory_status(now=1000.0)["speech"]["id"])
+
+    def test_status_has_no_countdown_while_a_model_is_in_use_or_kept_loaded(self):
+        backend_main._active_model_jobs = 1
+        status = backend_main.get_model_memory_status(now=1000.0 + 120)
+        self.assertTrue(status["speech"]["inUse"])
+        self.assertIsNone(status["speech"]["unloadsInSeconds"])
+        backend_main._active_model_jobs = 0
+        with patch.object(backend_main, "LOCAL_LLM_IDLE_UNLOAD_SECONDS", 0):
+            self.assertIsNone(backend_main.get_model_memory_status(now=1000.0)["llm"]["unloadsInSeconds"])
+
+    def test_unload_endpoint_releases_only_the_model_asked_for(self):
+        result = backend_main.release_models(backend_main.ReleaseModelsRequest(models=["llm"]))
+        self.assertEqual(result["released"], {"transcriber": False, "enhancer": True})
+        self.assertFalse(result["memory"]["llm"]["loaded"])
+        self.assertEqual(result["memory"]["llm"]["bytes"], 0)
+        self.assertTrue(result["memory"]["speech"]["loaded"])
+        self.assertEqual(self.transcriber.releases, 0)
+
+    def test_unload_endpoint_refuses_while_a_model_is_in_use(self):
+        backend_main._active_model_jobs = 1
+        result = backend_main.release_models(backend_main.ReleaseModelsRequest(models=["speech"]))
+        self.assertEqual(result["status"], "busy")
+        self.assertEqual(self.transcriber.releases, 0)
+
+
+class LocalLlmLoadProgressTests(unittest.TestCase):
+    def test_idle_limits_default_to_five_minutes_for_both_models(self):
+        if os.environ.get("ESCRIBOLT_MODEL_IDLE_UNLOAD_SECONDS") or os.environ.get("ESCRIBOLT_LOCAL_STT_IDLE_UNLOAD_SECONDS") \
+                or os.environ.get("ESCRIBOLT_LOCAL_LLM_IDLE_UNLOAD_SECONDS"):
+            self.skipTest("idle limits set in the environment")
+        self.assertEqual(backend_main.LOCAL_STT_IDLE_UNLOAD_SECONDS, 300)
+        self.assertEqual(backend_main.LOCAL_LLM_IDLE_UNLOAD_SECONDS, 300)
+
+    def test_summary_stream_reports_the_model_loading_before_the_text(self):
+        class LoadingEnhancer:
+            model = None
+
+            def stream_completion(self, messages, max_tokens=2048, on_status=None):
+                on_status("loading-model", "Loading cached Qwen 3.5 model.", {"estimatedMs": 4000})
+                on_status("model-loaded", "Local AI model is ready.")
+                yield "Ship on Friday."
+
+        from fastapi.testclient import TestClient
+
+        with patch.object(backend_main, "get_enhancer", return_value=LoadingEnhancer()), \
+                patch.object(backend_main, "_BACKEND_AUTH_TOKEN", None), \
+                patch.object(backend_main, "_set_local_llm_status", lambda **_kwargs: {}):
+            response = TestClient(backend_main.app).post("/stream_summary", json={"prompt": "Summarize", "selected_text": "notes"})
+        events = [json.loads(line.removeprefix("data: ")) for line in response.text.splitlines() if line.startswith("data: ")]
+        self.assertEqual(events[0], {
+            "event": "progress", "step": "model-setup", "stage": "loading-model",
+            "message": "Loading cached Qwen 3.5 model.", "estimatedMs": 4000,
+        })
+        self.assertEqual(events[1]["stage"], "model-loaded")
+        self.assertNotIn("estimatedMs", events[1])
+        self.assertEqual([e for e in events if e["event"] == "chunk"], [{"event": "chunk", "text": "Ship on Friday."}])
+        self.assertEqual(events[-1], {"event": "done"})
+
+
+class RecordingPreloadTests(unittest.TestCase):
+    def _start_recording(self, payload):
+        class FakeRecorder:
+            def record(self):
+                return "/tmp/escribolt-test-dictation.wav"
+
+        from fastapi.testclient import TestClient
+
+        with patch.object(backend_main, "recorder", FakeRecorder()), \
+                patch.object(backend_main, "start_local_stt_preload") as preload:
+            response = TestClient(backend_main.app).post("/start_recording", json=payload)
+        self.assertEqual(response.json()["status"], "success")
+        return preload.call_count
+
+    def test_local_dictation_reloads_the_speech_model_while_recording(self):
+        self.assertEqual(self._start_recording({"requested_mode": "transcription", "preload_local_stt": True}), 1)
+
+    def test_other_recordings_leave_the_speech_model_alone(self):
+        self.assertEqual(self._start_recording({"requested_mode": "transcription"}), 0)
+
+
 class SafeAudioPathTests(unittest.TestCase):
     """P0-1: audio_path passed to /transcribe_file must resolve inside an allowed dir."""
 
