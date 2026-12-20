@@ -28,6 +28,7 @@ const dashboardPolicy = {
     'get-stt-routing-preview', 'get-ui-settings', 'input-monitoring:get-state', 'input-monitoring:open-settings',
     'input-monitoring:recheck', 'input-monitoring:request-access',
     'local-models:cancel', 'local-models:delete', 'local-models:download', 'local-models:list', 'logout',
+    'mcp:connect-client', 'mcp:disconnect-client', 'mcp:get-status',
     'meeting-prompt:request-permissions', 'microphone:get-access-status',
     'microphone:open-settings', 'microphone:request-access', 'permissions:get-host-app', 'pro:get-model-options',
     'record-mode:abort-session', 'record-mode:can-start', 'record-mode:consume-pending-command',

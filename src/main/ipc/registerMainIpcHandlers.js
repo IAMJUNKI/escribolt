@@ -41,6 +41,9 @@ const {
   registerLocalModelsIpc,
 } = require('./localModelsIpc');
 const {
+  registerMcpIpc,
+} = require('./mcpIpc');
+const {
   registerSettingsIpc,
 } = require('./settingsIpc');
 const {
@@ -289,6 +292,12 @@ function registerMainIpcHandlers({
   exportNoteAppleNotes,
   exportRecordingMarkdown,
   exportRecordingAppleNotes,
+  applyCompanionServerState,
+  isCompanionCliServerRunning,
+  getCompanionCliServerSocketPath,
+  appDir,
+  resourcesPath,
+  isDev,
 } = {}) {
   registerChatStreamIpc({
     ipcMain,
@@ -415,6 +424,7 @@ function registerMainIpcHandlers({
     setSelectedTheme,
     sendMainWindowTheme,
     setLoginItemSettings,
+    applyCompanionServerState,
     applyMeetingPromptWatcherState,
     stickyNoteDefaultPlacementSet,
     stickyNoteColorIdSet,
@@ -662,6 +672,17 @@ function registerMainIpcHandlers({
     exportNoteAppleNotes,
     exportRecordingMarkdown,
     exportRecordingAppleNotes,
+  });
+
+  registerMcpIpc({
+    ipcMain,
+    fs,
+    appDir,
+    resourcesPath,
+    isDev,
+    getSettings,
+    isCompanionCliServerRunning,
+    getCompanionCliServerSocketPath,
   });
 }
 

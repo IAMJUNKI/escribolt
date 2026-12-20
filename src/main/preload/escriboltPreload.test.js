@@ -65,6 +65,9 @@ test('dashboard exposes only its approved IPC capabilities', async () => {
   await bridge.request('sync:delete-remote-copy', { entityType: 'notes', localId: 'note-1' });
   await bridge.request('sync:v2:duplicate-to-current-account', { entityType: 'note', id: 'note-1' });
   await bridge.request('sync:review-legacy', { action: 'acknowledge' });
+  await bridge.request('mcp:get-status');
+  await bridge.request('mcp:connect-client', { clientId: 'claude-desktop' });
+  await bridge.request('mcp:disconnect-client', { clientId: 'claude-desktop' });
   assert.deepEqual(invocations.map(([channel]) => channel), [
     'auth:start-login',
     'routing:v2:resolve',
@@ -75,6 +78,9 @@ test('dashboard exposes only its approved IPC capabilities', async () => {
     'sync:delete-remote-copy',
     'sync:v2:duplicate-to-current-account',
     'sync:review-legacy',
+    'mcp:get-status',
+    'mcp:connect-client',
+    'mcp:disconnect-client',
   ]);
   assert.throws(() => bridge.command('window-move', { x: 1, y: 2 }), /not allowed on dashboard/);
 });

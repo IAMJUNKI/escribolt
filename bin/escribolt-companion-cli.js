@@ -1,17 +1,15 @@
 #!/usr/bin/env node
 
-const crypto = require('crypto');
-const net = require('net');
-const fs = require('fs');
-const path = require('path');
-const os = require('os');
-const readline = require('readline');
+const { sendCompanionRequest } = require('./companion-socket-client');
+const { runMcpStdioServer } = require('./escribolt-mcp-server');
 
-const companionHome = path.resolve(process.env.ESCRIBOLT_COMPANION_HOME || path.join(os.homedir(), '.escribolt'));
-const socketPath = path.join(companionHome, 'escribolt-companion-cli.sock');
-const tokenPath = path.join(companionHome, 'companion-cli.token');
 const args = process.argv.slice(2);
-const MAX_RESPONSE_BYTES = 1024 * 1024;
+
+if (args[0] === 'mcp') {
+  runMcpStdioServer();
+} else {
+  runCli();
+}
 
 function fail(error, message, extra = {}) {
   console.error(JSON.stringify({ error, message, ...extra }));
@@ -39,7 +37,10 @@ function printHelp() {
   console.log(`Escribolt Companion CLI
 
 Usage:
+  escribolt-companion-cli mcp
   escribolt-companion-cli status
+  escribolt-companion-cli recent [--since <iso>] [--until <iso>] [--limit <1-100>]
+  escribolt-companion-cli folders list
   escribolt-companion-cli notes list [--limit <1-500>]
   escribolt-companion-cli notes get --id <uuid>
   escribolt-companion-cli recordings list [--limit <1-500>]
@@ -48,6 +49,7 @@ Usage:
   escribolt-companion-cli chats list [--limit <1-500>]
   escribolt-companion-cli chats get --id <uuid> [--full]
   escribolt-companion-cli spaces search --id <folder-id> --query <text>
+  escribolt-companion-cli search --query <text> [--limit <1-25>]
 
 The deprecated "notes transcript get" alias remains available for compatibility.`);
 }
@@ -59,6 +61,20 @@ function parseRequest() {
   }
   const [group, action, third] = args;
   if (group === 'status' && !action) return { command: 'status', payload: {} };
+  if (group === 'recent' && (!action || action.startsWith('--'))) {
+    const since = option('--since');
+    const until = option('--until');
+    const rawLimit = option('--limit');
+    return {
+      command: 'activity.recent',
+      payload: {
+        ...(since ? { since } : {}),
+        ...(until ? { until } : {}),
+        ...(rawLimit ? { limit: parseLimit() } : {}),
+      },
+    };
+  }
+  if ((group === 'folders' || group === 'spaces') && action === 'list') return { command: 'folders.list', payload: {} };
   if (group === 'notes' && action === 'list') return { command: 'notes.list', payload: { limit: parseLimit() } };
   if (group === 'notes' && action === 'get') return { command: 'notes.get', payload: { id: option('--id', { required: true }) } };
   if (group === 'notes' && action === 'transcript' && third === 'get') {
@@ -89,56 +105,24 @@ function parseRequest() {
       },
     };
   }
+  if (group === 'search') {
+    const rawLimit = option('--limit');
+    return {
+      command: 'search',
+      payload: {
+        query: option('--query', { required: true }),
+        ...(rawLimit ? { limit: parseLimit() } : {}),
+      },
+    };
+  }
   fail('invalid_args', `Unknown command: ${args.join(' ')}`);
 }
 
-const { command, payload } = parseRequest();
-if (!fs.existsSync(tokenPath)) fail('no_token', 'Auth token file not found. Is Escribolt running?');
-if (!fs.existsSync(socketPath)) fail('no_socket', 'Unix socket not found. Is Escribolt running?');
-const token = fs.readFileSync(tokenPath, 'utf8').trim();
-if (!token) fail('no_token', 'Auth token file is empty. Restart Escribolt.');
-
-const requestId = crypto.randomUUID();
-const client = net.createConnection(socketPath);
-client.setTimeout(5_000, () => client.destroy(new Error('Companion request timed out')));
-client.on('connect', () => {
-  client.write(`${JSON.stringify({
-    token,
-    requestId,
-    protocolVersions: [2, 1],
-    clientVersion: '2',
-  })}\n`);
-});
-
-let authenticated = false;
-const rl = readline.createInterface({ input: client, terminal: false });
-rl.on('line', (line) => {
-  if (Buffer.byteLength(line, 'utf8') > MAX_RESPONSE_BYTES) {
-    client.destroy();
-    fail('response_too_large', 'Companion response exceeds the 1 MiB limit');
-  }
-  let response;
-  try {
-    response = JSON.parse(line.trim());
-  } catch (_error) {
-    client.destroy();
-    fail('parse_error', 'Failed to parse companion response');
-  }
-  if (!authenticated) {
-    if (response.status !== 'authenticated') {
-      client.end();
-      fail('auth_failed', response.message || 'Authentication failed');
-    }
-    authenticated = true;
-    client.write(`${JSON.stringify({ command, payload, requestId, protocolVersion: 2 })}\n`);
-    return;
-  }
-  if (response.requestId && response.requestId !== requestId) return;
+async function runCli() {
+  const { command, payload } = parseRequest();
+  const response = await sendCompanionRequest(command, payload);
   const isError = !!response.error || (response.status && !['ok', 'success'].includes(response.status));
   const output = JSON.stringify(response, null, 2);
   if (isError) console.error(output); else console.log(output);
-  client.end();
   process.exit(isError ? 1 : 0);
-});
-
-client.on('error', (error) => fail('socket_error', error.message));
+}

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlignLeft, Lightbulb, BookOpen, Cloud, Ear, FileText, HardDrive, KeyRound, Keyboard, Lock, Mic, Search, Settings, Sparkles, Trash2, User, Plus, X, ExternalLink, ChevronDown, PanelLeft, PanelLeftInactive, SlidersHorizontal, Loader2, MessageCircle, Send, Upload, Unlink, Folder as FolderGlyph, FolderPlus, MoreHorizontal, Pin, PinOff, Pencil, RefreshCw, SpellCheck, History as HistoryIcon } from 'lucide-react';
+import { AlignLeft, Lightbulb, BookOpen, Cloud, Ear, FileText, HardDrive, KeyRound, Keyboard, Lock, Mic, Plug, Search, Settings, Sparkles, Trash2, User, Plus, X, ExternalLink, ChevronDown, PanelLeft, PanelLeftInactive, SlidersHorizontal, Loader2, MessageCircle, Send, Upload, Unlink, Folder as FolderGlyph, FolderPlus, MoreHorizontal, Pin, PinOff, Pencil, RefreshCw, SpellCheck, History as HistoryIcon } from 'lucide-react';
 import {
     Briefcase, Building, Clipboard, Calendar, LayoutList, Award, Trophy, Target, Star, Bookmark, Tag,
     Code, Terminal, Cpu, Database, Globe, Wifi, Key, Shield, Unlock, PenTool, Paintbrush,
@@ -42,6 +42,7 @@ import type {
 import { formatDurationCompactMs, formatDurationMs, formatTimestampLabel, formatTimeCompact } from './utils/format';
 import { localLlmShortLabel } from './utils/localModels';
 import SettingsGeneralPage from './pages/SettingsGeneralPage';
+import SettingsMcpPage from './pages/SettingsMcpPage';
 import SettingsAIEnginePage from './pages/SettingsAIEnginePage';
 import SettingsLocalModelsPage from './pages/SettingsLocalModelsPage';
 import LocalModelDownloadsWidget from './components/LocalModelDownloadsWidget';
@@ -272,6 +273,7 @@ const DEFAULT_SETTINGS: UiSettings = {
     onboardingCompleted: false,
     productTourVersionSeen: 0,
     launchAtLogin: false,
+    mcpServerEnabled: true,
     quickNotePopupEnabled: true,
     meetingPromptEnabled: false,
     meetingPromptConsentGranted: false,
@@ -676,6 +678,9 @@ function normalizeSettings(loaded: Partial<UiSettings> = {}): UiSettings {
         theme: themePreference,
         effectiveTheme: normalizeEffectiveTheme((loaded as any).effectiveTheme, themePreference),
         productTourVersionSeen: normalizeProductTourVersionSeen(loaded),
+        mcpServerEnabled: typeof loaded.mcpServerEnabled === 'boolean'
+            ? !!loaded.mcpServerEnabled
+            : true,
         quickNotePopupEnabled: typeof loaded.quickNotePopupEnabled === 'boolean'
             ? !!loaded.quickNotePopupEnabled
             : DEFAULT_SETTINGS.quickNotePopupEnabled,
@@ -908,7 +913,7 @@ function resolveMeetingTranscriptForCopy(
     return String(recording.transcript || '');
 }
 
-const SETTINGS_TAB_KEYS = ['general', 'account', 'dictation', 'recordings', 'dictionary', 'history', 'quickNotes', 'ai', 'localModels', 'apiKeys', 'shortcuts'] as const;
+const SETTINGS_TAB_KEYS = ['general', 'account', 'dictation', 'recordings', 'dictionary', 'history', 'quickNotes', 'ai', 'localModels', 'apiKeys', 'mcp', 'shortcuts'] as const;
 type SettingsTabKey = typeof SETTINGS_TAB_KEYS[number];
 type SettingsTabMeta = {
     key: SettingsTabKey;
@@ -1802,6 +1807,12 @@ export default function DashboardApp() {
                 label: 'API Keys',
                 icon: KeyRound,
                 visible: showAiEngineInSettings && isByokSettingsMode,
+            },
+            {
+                key: 'mcp',
+                label: 'MCP & AI Tools',
+                icon: Plug,
+                visible: true,
             },
             {
                 key: 'shortcuts',
@@ -11667,6 +11678,11 @@ export default function DashboardApp() {
                                             onOpenAIEngine={() => setActiveSettingsTab('ai')}
                                             openPlanTable={openPlanTableRequested}
                                             onPlanTableOpened={handlePlanTableOpened}
+                                        />
+                                    ) : activeSettingsTab === 'mcp' ? (
+                                        <SettingsMcpPage
+                                            settings={settings}
+                                            updateSettings={updateSettings}
                                         />
                                     ) : activeSettingsTab === 'shortcuts' ? (
                                         <SettingsShortcutsPage

@@ -107,6 +107,7 @@ function updateUiSettings({
   setSelectedTheme,
   sendMainWindowTheme,
   setLoginItemSettings,
+  applyCompanionServerState = () => {},
   applyMeetingPromptWatcherState,
   stickyNoteDefaultPlacementSet,
   stickyNoteColorIdSet,
@@ -161,6 +162,10 @@ function updateUiSettings({
   if (Object.prototype.hasOwnProperty.call(patch, 'launchAtLogin')) {
     settings.launchAtLogin = !!patch.launchAtLogin;
     setLoginItemSettings({ openAtLogin: settings.launchAtLogin, app });
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'mcpServerEnabled')) {
+    settings.mcpServerEnabled = !!patch.mcpServerEnabled;
+    applyCompanionServerState(settings.mcpServerEnabled);
   }
   if (Object.prototype.hasOwnProperty.call(patch, 'quickNotePopupEnabled')) {
     settings.quickNotePopupEnabled = !!patch.quickNotePopupEnabled;
@@ -465,6 +470,7 @@ function registerSettingsIpc({
   setSelectedTheme,
   sendMainWindowTheme,
   setLoginItemSettings,
+  applyCompanionServerState = () => {},
   applyMeetingPromptWatcherState,
   stickyNoteDefaultPlacementSet,
   stickyNoteColorIdSet,
@@ -525,6 +531,7 @@ function registerSettingsIpc({
     setSelectedTheme,
     sendMainWindowTheme,
     setLoginItemSettings,
+    applyCompanionServerState,
     applyMeetingPromptWatcherState,
     stickyNoteDefaultPlacementSet,
     stickyNoteColorIdSet,

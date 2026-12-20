@@ -164,6 +164,7 @@ function createDefaultSettings({
     onboardingCompleted: false,
     productTourVersionSeen: 0,
     launchAtLogin: false,
+    mcpServerEnabled: true,
     quickNotePopupEnabled: true,
     meetingPromptEnabled: false,
     meetingPromptConsentGranted: false,
@@ -257,6 +258,10 @@ function createUserSettingsSchema({
     launchAtLogin: {
       type: 'boolean',
       default: defaultSettings.launchAtLogin,
+    },
+    mcpServerEnabled: {
+      type: 'boolean',
+      default: defaultSettings.mcpServerEnabled,
     },
     quickNotePopupEnabled: {
       type: 'boolean',
@@ -858,6 +863,7 @@ function buildUiSettingsSnapshot({
       ? Math.max(0, Math.floor(Number(settings.productTourVersionSeen)))
       : defaultSettings.productTourVersionSeen,
     launchAtLogin: settings.launchAtLogin,
+    mcpServerEnabled: settings.mcpServerEnabled !== false,
     quickNotePopupEnabled: settings.quickNotePopupEnabled !== false,
     meetingPromptEnabled: settings.meetingPromptEnabled === true && settings.meetingPromptConsentGranted === true,
     meetingPromptConsentGranted: settings.meetingPromptConsentGranted === true,

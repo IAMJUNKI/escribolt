@@ -2395,8 +2395,18 @@ const companionCliServerController = createCompanionCliServerController({
 });
 const {
   cleanupCompanionCliServer,
+  getCompanionCliServerSocketPath,
   initializeCompanionCliServer,
+  isCompanionCliServerRunning,
 } = companionCliServerController;
+
+function applyCompanionServerState(enabled) {
+  if (enabled) {
+    initializeCompanionCliServer();
+  } else {
+    cleanupCompanionCliServer();
+  }
+}
 
 const BOOTSTRAP_IPC_CHANNELS = [
   'pro:get-model-options',
@@ -2467,7 +2477,9 @@ app.whenReady().then(async () => {
   if (!ensureLocalStateDbAvailableOrExit()) {
     return;
   }
-  initializeCompanionCliServer();
+  if (settings.mcpServerEnabled !== false) {
+    initializeCompanionCliServer();
+  }
   installAgentSkillsFromModule({
     fs,
     path,
@@ -2624,6 +2636,12 @@ app.whenReady().then(async () => {
     setLoginItemSettings: ({ openAtLogin }) => {
       app.setLoginItemSettings({ openAtLogin });
     },
+    applyCompanionServerState,
+    isCompanionCliServerRunning,
+    getCompanionCliServerSocketPath,
+    appDir: PUBLIC_DIR,
+    resourcesPath: process.resourcesPath,
+    isDev,
     applyMeetingPromptWatcherState: (options = {}) => {
       if (options.detectionDisabled === false) {
         setMeetingPromptDetectionDisabled(false);

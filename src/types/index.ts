@@ -55,6 +55,30 @@ export interface CustomByokProvider {
 
 export type RecordingSummaryStyle = 'concise' | 'standard' | 'detailed';
 
+export type McpClientConnectionStatus = 'connected' | 'outdated' | 'not_connected' | 'invalid_config';
+
+export interface McpClientInfo {
+    id: string;
+    name: string;
+    description: string;
+    configPath: string;
+    detected: boolean;
+    status: McpClientConnectionStatus;
+    configuredCommand?: string;
+    error?: string;
+    restartHint: string;
+}
+
+export interface McpStatusSnapshot {
+    enabled: boolean;
+    running: boolean;
+    binaryPath: string;
+    socketPath: string;
+    appNeedsApplicationsInstall?: boolean;
+    configSnippet: string;
+    clients: McpClientInfo[];
+}
+
 export interface UiSettings {
     mode: AppMode;
     theme: ThemePreference;
@@ -62,6 +86,7 @@ export interface UiSettings {
     onboardingCompleted: boolean;
     productTourVersionSeen: number;
     launchAtLogin: boolean;
+    mcpServerEnabled?: boolean;
     quickNotePopupEnabled: boolean;
     meetingPromptEnabled: boolean;
     meetingPromptConsentGranted?: boolean;
