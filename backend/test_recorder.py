@@ -1,5 +1,7 @@
+import ctypes
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -9,6 +11,9 @@ from backend.recorder import AudioRecorder
 
 
 class FakeInputStream:
+    # The tests hand frames to _audio_callback themselves; the reader finds none.
+    read_available = 0
+
     def __init__(self):
         self.active = False
         self.closed = False
@@ -150,6 +155,147 @@ class AudioRecorderPreTriggerTests(unittest.TestCase):
 
         self.assertIsNone(self.recorder._stream)
         self.assertEqual(self.recorder.last_error_code, "mic_start_failed")
+
+
+class AudioRecorderDeviceChangeTests(unittest.TestCase):
+    """PortAudio keeps the devices it saw when initialized, so earbuds taken out stayed the microphone."""
+
+    def setUp(self):
+        self.connected = "Earbuds"  # the default input as macOS has it
+        self.seen = "Earbuds"  # the default input as PortAudio last read it
+        self.opened = []
+        self.streams = []
+        for name, replacement in (
+            ("_initialized", 1),
+            ("_terminate", self.terminate),
+            ("_initialize", self.initialize),
+            ("InputStream", self.open_stream),
+        ):
+            patcher = patch(f"backend.recorder.sd.{name}", replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.recorder = AudioRecorder()
+        self.addCleanup(self.recorder.disarm)
+
+    def terminate(self):
+        self.assertFalse(
+            any(not stream.closed for stream in self.streams), "refreshed while a stream was open"
+        )
+
+    def initialize(self):
+        self.seen = self.connected
+
+    def open_stream(self, **_kwargs):
+        self.opened.append(self.seen)
+        if self.seen != self.connected:
+            raise RuntimeError("Error opening InputStream: Internal PortAudio error [PaErrorCode -9986]")
+        stream = FakeInputStream()
+        self.streams.append(stream)
+        return stream
+
+    def test_dictation_follows_the_microphone_when_it_changes(self):
+        for microphone in ("Earbuds", "MacBook Pro Microphone", "Earbuds"):
+            self.connected = microphone
+            self.assertTrue(self.recorder.arm())
+            self.assertEqual(self.opened[-1], microphone)
+            self.recorder.disarm()
+        self.assertEqual(len(self.opened), 3)  # no failed attempt on the way
+
+    def test_retry_uses_the_microphone_macos_switched_to_meanwhile(self):
+        def switch_after_first_refresh():
+            self.initialize()
+            self.connected = "MacBook Pro Microphone"
+
+        with patch("backend.recorder.sd._initialize", switch_after_first_refresh):
+            self.assertTrue(self.recorder.arm())
+
+        self.assertEqual(self.opened, ["Earbuds", "MacBook Pro Microphone"])
+
+    def test_arming_twice_leaves_the_open_stream_alone(self):
+        self.assertTrue(self.recorder.arm())
+        self.assertTrue(self.recorder.arm())
+
+        self.assertEqual(len(self.opened), 1)
+
+
+class BufferedInputStream(FakeInputStream):
+    """Stands in for PortAudio's blocking stream: audio piles up in real time, whatever Python is doing."""
+
+    def __init__(self, samplerate):
+        super().__init__()
+        self.samplerate = samplerate
+        self.started_at = None
+        self.stopped_at = None
+        self.frames_read = 0
+
+    def start(self):
+        super().start()
+        self.started_at = time.monotonic()
+
+    def stop(self):
+        if self.stopped_at is None:
+            self.stopped_at = time.monotonic()
+        super().stop()
+
+    @property
+    def read_available(self):
+        if self.started_at is None:
+            return 0
+        until = self.stopped_at if self.stopped_at is not None else time.monotonic()
+        return int((until - self.started_at) * self.samplerate) - self.frames_read
+
+    def read(self, frames):
+        start = self.frames_read
+        self.frames_read += frames
+        return self.samples(start, frames).reshape(-1, 1), False
+
+    @staticmethod
+    def samples(start, count):
+        """Each sample says when it was captured, so a skipped stretch shows up."""
+        return ((np.arange(start, start + count) % 20000) / 32767.0).astype(np.float32)
+
+
+def hold_gil(seconds):
+    """Keep every Python thread waiting, as a backend held up mid-dictation would."""
+    # PyDLL calls keep the GIL, unlike time.sleep.
+    ctypes.PyDLL(None).usleep(int(seconds * 1_000_000))
+
+
+class AudioRecorderStallTests(unittest.TestCase):
+    """A dictation once lost 6 s of words when the backend stalled while recording."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def record_with_stall(self, before, stall, after):
+        stream = BufferedInputStream(16000)
+        with patch("backend.recorder.sd.InputStream", return_value=stream):
+            recorder = AudioRecorder(output_filename=f"{self.temp_dir.name}/dictation.wav")
+            recorder.vad.is_speech = lambda *_args: True
+            result = {}
+            thread = threading.Thread(target=lambda: result.setdefault("path", recorder.record()))
+            thread.start()
+            time.sleep(before)
+            hold_gil(stall)
+            time.sleep(after)
+            recorder.stop()
+            thread.join(timeout=5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(result.get("path"))
+        return np.concatenate(recorder.speech_chunks).ravel()
+
+    def test_audio_captured_while_python_is_held_up_is_kept(self):
+        for _run in range(3):
+            recorded = self.record_with_stall(before=0.3, stall=0.8, after=0.3)
+
+            expected = (BufferedInputStream.samples(0, len(recorded)) * 32767).astype(np.int16)
+            # Every sample from the first one on, in order: nothing skipped during the stall.
+            self.assertTrue(np.array_equal(recorded, expected))
+            # The whole 1.4 s the key was held, the stalled 0.8 s included.
+            self.assertGreaterEqual(len(recorded) / 16000.0, 1.35)
 
 
 if __name__ == "__main__":

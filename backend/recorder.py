@@ -34,6 +34,22 @@ _TRANSIENT_PORTAUDIO_ERROR_MARKERS = (
 )
 _STREAM_RETRY_DELAY_SECONDS = 0.15
 
+# The microphone is read in PortAudio's blocking mode. Its own native thread
+# fills a ring buffer, and a Python thread drains it. With a Python callback
+# instead, every 30 ms block needed the GIL in time: when the backend was held
+# up for a few seconds, CoreAudio dropped the audio of that stretch and the
+# dictation lost its words (a 34 s clip went from "It's all about finding that
+# rhythm ... seeing where the day takes us. No big deal" to "It's all about No
+# big deal"). On macOS the ring holds about twice the requested latency, so
+# 8 s keeps about 16 s of audio (1 MB) while Python is stalled. Reads still
+# arrive every ~90 ms.
+_CAPTURE_BUFFER_LATENCY_SECONDS = 8.0
+# How often the reader looks for new audio.
+_CAPTURE_POLL_SECONDS = 0.01
+# After the user stops, the reader keeps going this long so the last block the
+# device was still filling reaches the recording.
+_CAPTURE_TAIL_SECONDS = 0.1
+
 
 class AudioRecorder:
     def __init__(
@@ -81,6 +97,9 @@ class AudioRecorder:
         
         # The microphone stream will be started on-demand in record()
         self._stream = None
+        # The thread that drains the stream's buffer into _audio_callback.
+        self._reader_thread = None
+        self._reader_stop = None
         self._armed = False
         self.last_error_code = None
         self.last_error_message = ''
@@ -106,6 +125,24 @@ class AudioRecorder:
     def _is_transient_portaudio_error(error):
         message = str(error or "")
         return any(marker in message for marker in _TRANSIENT_PORTAUDIO_ERROR_MARKERS)
+
+    @staticmethod
+    def _refresh_input_devices():
+        """Make PortAudio see the microphones connected right now.
+
+        PortAudio lists the devices, and the default one, only when it is
+        initialized. Without this, removing earbuds leaves every dictation
+        opening the missing device, and connecting some leaves it on the old
+        microphone. It takes about 2 ms, but invalidates open streams: call it
+        only while none is open.
+        """
+        try:
+            # Zero if an earlier refresh terminated but could not initialize.
+            if sd._initialized:
+                sd._terminate()
+            sd._initialize()
+        except Exception as error:
+            print(f"[mic] Could not refresh the audio devices: {error}")
 
     @staticmethod
     def _describe_input_device():
@@ -158,6 +195,7 @@ class AudioRecorder:
             # close it before opening a fresh stream so device changes and
             # failed starts cannot leave a stale handle behind.
             if self._stream is not None:
+                self._stop_reader()
                 old_stream = self._stream
                 self._stream = None
                 self._close_stream_instance(old_stream, log_prefix="[mic] ")
@@ -165,16 +203,21 @@ class AudioRecorder:
             last_error = None
             for attempt in range(2):
                 stream = None
+                # Before the retry too: macOS may only now have switched devices.
+                self._refresh_input_devices()
                 try:
+                    # No callback: PortAudio buffers the audio natively and
+                    # _read_stream drains it (see _CAPTURE_BUFFER_LATENCY_SECONDS).
                     stream = sd.InputStream(
                         samplerate=self.samplerate,
                         channels=self.channels,
-                        callback=self._audio_callback,
                         blocksize=self.chunk_size,
+                        latency=_CAPTURE_BUFFER_LATENCY_SECONDS,
                         dtype='float32'
                     )
                     stream.start()
                     self._stream = stream
+                    self._start_reader(stream)
                     print("Microphone stream initialized and started.")
                     return True
                 except Exception as error:
@@ -198,9 +241,61 @@ class AudioRecorder:
             self._set_error("mic_start_failed", message)
             return False
 
+    def _start_reader(self, stream):
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=self._read_stream, args=(stream, stop_event), name="mic-reader", daemon=True,
+        )
+        self._reader_thread = thread
+        self._reader_stop = stop_event
+        thread.start()
+
+    def _stop_reader(self, tail_seconds=0.0):
+        """Stop the reader after it has handed every buffered block to _audio_callback.
+
+        With tail_seconds, it first keeps reading that long, for the audio the
+        device captured just before the stop but had not delivered yet.
+        """
+        thread, stop_event = self._reader_thread, self._reader_stop
+        self._reader_thread = None
+        self._reader_stop = None
+        if thread is None:
+            return
+        if tail_seconds > 0 and thread.is_alive():
+            time.sleep(tail_seconds)
+        stop_event.set()
+        if thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _read_stream(self, stream, stop_event):
+        """Hand the stream's audio to _audio_callback in 30 ms blocks until stopped.
+
+        Only whole blocks are read, so a read never waits. Once stopped, the
+        blocks already buffered are read before returning.
+        """
+        chunk = self.chunk_size
+        while True:
+            stopping = stop_event.is_set()
+            try:
+                backlog = stream.read_available
+                if backlog >= self.samplerate:
+                    # Python was held up; this audio would have been lost with a callback.
+                    print(f"[mic] Catching up on {backlog / self.samplerate:.1f}s of buffered audio")
+                while stream.read_available >= chunk:
+                    data, overflowed = stream.read(chunk)
+                    self._audio_callback(data, chunk, None, "input overflow" if overflowed else None)
+            except Exception as error:
+                if not stop_event.is_set():
+                    print(f"[mic] Reading the microphone stream failed: {error}")
+                return
+            if stopping:
+                return
+            stop_event.wait(_CAPTURE_POLL_SECONDS)
+
     def _stop_stream(self):
         """Stop the microphone stream to release hardware device and hide orange dot."""
         with self._stream_lock:
+            self._stop_reader()
             stream = self._stream
             self._stream = None
             if stream is not None:
@@ -371,9 +466,11 @@ class AudioRecorder:
                     self._set_error("no_speech_timeout", "No speech detected before timeout.")
                     break
                      
-                time.sleep(0.1)
+                self.stop_event.wait(0.1)
         finally:
             with self._lifecycle_lock:
+                # The audio the reader has not handed over yet belongs to this recording.
+                self._stop_reader(tail_seconds=_CAPTURE_TAIL_SECONDS)
                 self.is_recording = False
                 self._armed = False
                 self._stop_stream()
@@ -444,7 +541,9 @@ class AudioRecorder:
 
                 time.sleep(0.01)
 
-            # Final drain
+            # Final drain, after the reader has queued the audio it still held.
+            with self._lifecycle_lock:
+                self._stop_reader(tail_seconds=_CAPTURE_TAIL_SECONDS)
             try:
                 while True:
                     chunk = self._streaming_queue.get_nowait()
