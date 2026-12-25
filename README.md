@@ -1,6 +1,6 @@
 # Escribolt
 
-Open-source, local-first dictation and bot-free meeting recording for macOS, with AI chat over your notes. Runs offline on Apple Silicon or with your own API keys.
+Open-source, local-first dictation and bot-free meeting recording for macOS, with AI chat over your notes and a local MCP server for Claude, Cursor and Codex. Runs offline on Apple Silicon or with your own API keys.
 
 [![Latest release](https://img.shields.io/github/v/release/IAMJUNKI/escribolt?label=release)](https://github.com/IAMJUNKI/escribolt/releases/latest)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue)](./LICENSE)
@@ -14,8 +14,9 @@ Open-source, local-first dictation and bot-free meeting recording for macOS, wit
 ## Why Escribolt
 
 - **Open source (AGPL-3.0).** Read the code that handles your microphone and meetings.
-- **Runs fully on your Mac.** Whisper Large v3 Turbo and a quantized Qwen 2.5 model run locally through MLX. After a one-time model download, no account, API key, or internet connection is needed.
+- **Runs fully on your Mac.** Speech models (Whisper or Parakeet) and a Qwen 3.5 language model run locally through MLX. After a one-time model download, no account, API key, or internet connection is needed.
 - **No meeting bot.** Records your mic and macOS system audio directly, so nobody sees a bot join Zoom, Meet, Teams, or Slack Huddles.
+- **Works with your AI tools.** Claude, Cursor, Codex and other apps can search your notes and meetings through a local, read-only MCP server.
 - **Bring your own keys, 0% markup.** Use OpenAI, Anthropic, Gemini, Groq, Deepgram, xAI, or any OpenAI-compatible server and pay your provider directly.
 - **Free without an account.** Local and BYOK use are free forever. Paid plans only add managed cloud processing and sync.
 
@@ -43,8 +44,17 @@ Ask questions across your notes, meetings, and folders, and use `@` mentions to 
 
 <p align="center"><img src="docs/images/ask-citations.webp" alt="Ask answering a question about launch risks with numbered citations and a Sources row" width="720"></p>
 
+### Your notes in Claude, Cursor and Codex (local MCP)
+
+Escribolt includes a read-only MCP server that runs on your Mac while the app is open. Connected AI apps can search and read your notes, spaces, meeting recordings, transcripts, and chats, so you can ask things like "Find the meeting where we discussed pricing and list what we decided."
+
+- **One-click setup** in Settings > MCP & AI Tools for Claude Desktop, Claude Code, Codex, Cursor, Antigravity, VS Code, OpenCode, Windsurf, and LM Studio. For any other MCP client that uses stdio, copy the JSON. No separate Node.js install is needed.
+- **Read-only.** Connected apps can't edit or delete anything, and they never see your dictation history, API keys, or account credentials.
+- **You choose what connects.** The server itself is local, but a connected app that uses a cloud model sends what it reads to its own provider. You can turn the server off at any time.
+
 ### Also included
 
+- **On-device models:** compare, download, switch, and unload models in Settings > On-device models. Idle models leave memory on their own.
 - **Quick Notes:** capture a thought with `Command+Control+N` in a sticky note.
 - **Exports:** clean Markdown to Obsidian, Apple Notes, HTML, or PDF.
 - **Companion CLI & native macOS helpers:** Swift helpers for the global `fn` key and system audio loopback.
@@ -57,7 +67,7 @@ Each workflow (dictation, meetings, chats, summaries) can run **On this Mac** or
 
 | | On this Mac | Your own keys (BYOK) | Escribolt PRO |
 | --- | --- | --- | --- |
-| **Speech-to-text** | Local Whisper. Audio never leaves the Mac. | Sent straight to your provider (Deepgram, OpenAI, or Groq). | Deepgram Nova-3 through Escribolt. Audio is not kept after processing. |
+| **Speech-to-text** | Local Whisper or Parakeet. Audio never leaves the Mac. | Sent straight to your provider (Deepgram, OpenAI, or Groq). | Deepgram Nova-3 through Escribolt. Audio is not kept after processing. |
 | **Summaries & chats** | Local Qwen model. | Sent straight to your LLM provider, with only the context you select. | Escribolt's managed models. Not kept after delivery. |
 | **Cost** | Free | Free (your provider bills you) | Paid plan or free starter credits |
 
@@ -66,14 +76,16 @@ API keys are encrypted in the macOS Keychain and sent only to their own provider
 ## Requirements & Known Limitations
 
 - **macOS 13.5 or later on Apple Silicon** (M1 or newer). Intel Macs are not supported.
-- Running on this Mac downloads two models the first time each is used, about **4.5 GB** in total:
+- Running on this Mac downloads two models the first time each is used, about **3.5 GB** in total with the defaults:
 
   | Model | Used for | Download |
   | --- | --- | --- |
-  | Whisper Large v3 Turbo (4-bit, MLX) | Speech-to-text: dictation and meeting transcripts | ~0.45 GB |
-  | Qwen 2.5 7B Instruct (4-bit, MLX) | AI: summaries and Ask chats | ~4 GB |
+  | Whisper Large v3 Turbo (4-bit, MLX), default | Speech-to-text in 99 languages | ~0.46 GB |
+  | Parakeet TDT 0.6B v3 (MLX), optional | Faster speech-to-text in 25 European languages; doesn't use your Dictionary words | ~2.5 GB |
+  | Qwen 3.5 4B (4-bit, MLX), default | AI: summaries and Ask chats | ~3.1 GB |
+  | Qwen 2.5 7B Instruct (4-bit, MLX), optional | AI: the previous default | ~4.3 GB |
 
-  Dictation-only use needs just the Whisper model. Using your own keys or PRO for a workflow skips that workflow's download.
+  Dictation-only use needs just a speech model. Using your own keys or PRO for a workflow skips that workflow's download.
 - When running on this Mac, transcripts appear after the meeting ends (no live transcript) and speakers are labelled *You* and *Them* rather than numbered.
 
 ## Documentation & Guides
@@ -190,7 +202,7 @@ venv/bin/python -m pytest backend
 
 ```text
 backend/        Local Python backend for transcription, recording, and model workflows
-bin/            Companion CLI used by local assistant integrations
+bin/            Companion CLI and local MCP server
 native/         Swift sources for macOS helper binaries
 public/         Electron main process and shared runtime modules
 src/            React renderer app
